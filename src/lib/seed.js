@@ -154,7 +154,6 @@ export const seedActivity = [
 
 export const seedSettings = {
   company: 'Yindu Arts Ygr',
-  tagline: 'Crafting since 1988',
   email: 'operations@yinduarts.example',
   phone: '+91 98290 00000',
   address: 'Jaipur, Rajasthan, India',

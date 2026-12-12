@@ -49,7 +49,6 @@ export default function Settings({ go }) {
           <p className="mt-1 text-[11px] text-muted">Used on printed QR labels and exports.</p>
           <div className="mt-4 grid gap-3.5 sm:grid-cols-2">
             <Field label="Company name" className="sm:col-span-2"><input className={inputCls} disabled={!manageable} value={form.company} onChange={(e) => setForm({ ...form, company: e.target.value })} /></Field>
-            <Field label="Tagline"><input className={inputCls} disabled={!manageable} value={form.tagline} onChange={(e) => setForm({ ...form, tagline: e.target.value })} /></Field>
             <Field label="Phone"><input className={inputCls} disabled={!manageable} value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></Field>
             <Field label="Email"><input className={inputCls} disabled={!manageable} value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></Field>
             <Field label="Address"><input className={inputCls} disabled={!manageable} value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} /></Field>

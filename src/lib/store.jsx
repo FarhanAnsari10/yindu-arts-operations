@@ -48,6 +48,7 @@ function loadDB() {
         for (const m of fresh.models) if (!parsed.models.some((x) => x.modelNo === m.modelNo)) parsed.models.unshift(m)
         parsed.settings = { ...fresh.settings, ...(parsed.settings || {}) }
         if (['YINDU ARTS YGR COMPANY', 'Yindu Arts', 'YINDU ARTS'].includes(parsed.settings.company)) parsed.settings.company = fresh.settings.company
+        delete parsed.settings.tagline
         for (const k of ['orders', 'dispatches', 'allocations', 'excelRecords', 'activity']) if (!Array.isArray(parsed[k])) parsed[k] = fresh[k]
         return parsed
       }

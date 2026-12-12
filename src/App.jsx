@@ -115,7 +115,6 @@ function Shell() {
           <div className="brand-mark overflow-hidden border-0 bg-white"><img src="/yindu-arts-logo.png" alt="Yindu Arts Ygr emblem" className="h-full w-full object-contain" /></div>
           <div className="min-w-0">
             <div className="truncate font-display text-[15px] leading-tight tracking-wide">Yindu Arts Ygr</div>
-            <div className="mt-1 truncate text-[8px] font-semibold uppercase tracking-[.22em] text-[#b5aaa0]">{db.settings.tagline}</div>
           </div>
           <button className="ml-auto rounded-lg p-2 text-stone-400 hover:bg-white/10 lg:hidden" onClick={() => setMenuOpen(false)} aria-label="Close menu"><X size={18} /></button>
         </div>
