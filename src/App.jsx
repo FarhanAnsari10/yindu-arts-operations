@@ -112,10 +112,10 @@ function Shell() {
     <div className="app-shell min-h-screen bg-paper text-ink">
       <aside className={`fixed inset-y-0 left-0 z-40 flex w-[248px] flex-col bg-[#141414] text-white transition-transform duration-300 lg:translate-x-0 ${menuOpen ? 'translate-x-0' : '-translate-x-full'}`}>
         <div className="flex h-[88px] items-center gap-3 border-b border-white/[0.08] px-6">
-          <div className="brand-mark overflow-hidden border-0 bg-white"><img src="/yindu-arts-logo.png" alt="Yindu Arts emblem" className="h-full w-full object-contain" /></div>
+          <div className="brand-mark overflow-hidden border-0 bg-white"><img src="/yindu-arts-logo.png" alt="Yindu Arts Ygr emblem" className="h-full w-full object-contain" /></div>
           <div className="min-w-0">
-            <div className="truncate font-display text-[17px] leading-tight tracking-wide">YINDU ARTS</div>
-            <div className="mt-1 truncate text-[8px] font-semibold uppercase tracking-[.22em] text-[#b5aaa0]">YGR · {db.settings.tagline}</div>
+            <div className="truncate font-display text-[15px] leading-tight tracking-wide">Yindu Arts Ygr</div>
+            <div className="mt-1 truncate text-[8px] font-semibold uppercase tracking-[.22em] text-[#b5aaa0]">{db.settings.tagline}</div>
           </div>
           <button className="ml-auto rounded-lg p-2 text-stone-400 hover:bg-white/10 lg:hidden" onClick={() => setMenuOpen(false)} aria-label="Close menu"><X size={18} /></button>
         </div>
@@ -169,7 +169,7 @@ function Shell() {
           <div className="flex items-center gap-3">
             <button onClick={() => setMenuOpen(true)} aria-label="Open menu" className="rounded-lg p-2 hover:bg-[#eee8df] lg:hidden"><Menu size={19} /></button>
             <div className="hidden items-center gap-2 text-[11px] text-muted sm:flex"><span>Workspace</span><ChevronRight size={13} /><span className="font-medium text-ink">{currentLabel}</span></div>
-            <div className="font-display text-lg sm:hidden">Yindu Arts</div>
+            <div className="font-display text-lg sm:hidden">Yindu Arts Ygr</div>
           </div>
           <div className="flex items-center gap-2 sm:gap-3">
             <div className="hidden h-9 w-[230px] items-center gap-2 rounded-xl border border-line bg-white/70 px-3 md:flex">

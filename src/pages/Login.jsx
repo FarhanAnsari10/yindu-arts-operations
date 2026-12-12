@@ -29,10 +29,10 @@ export default function Login() {
         <div className="absolute -right-24 -top-24 h-80 w-80 rounded-full border-white/[0.06]" />
         <div className="absolute -bottom-32 -left-16 h-96 w-96 rounded-full bg-[#d96b27]/15 blur-3xl" />
         <div className="relative flex items-center gap-3">
-          <img src="/yindu-arts-logo.png" alt="Yindu Arts" className="h-12 w-12 rounded-2xl bg-white object-contain p-1" />
+          <img src="/yindu-arts-logo.png" alt="Yindu Arts Ygr" className="h-12 w-12 rounded-2xl bg-white object-contain p-1" />
           <div>
-            <div className="font-display text-[19px] tracking-wide">YINDU ARTS</div>
-            <div className="text-[9px] font-semibold uppercase tracking-[.24em] text-white/50">YGR Company · Internal ERP</div>
+            <div className="font-display text-[19px] tracking-wide">Yindu Arts Ygr</div>
+            <div className="text-[9px] font-semibold uppercase tracking-[.24em] text-white/50">Internal ERP</div>
           </div>
         </div>
         <div className="relative max-w-[560px]">
@@ -55,8 +55,8 @@ export default function Login() {
       <main className="flex items-center justify-center bg-paper px-5 py-10">
         <div className="w-full max-w-[460px] animate-in">
           <div className="mb-7 text-center lg:hidden">
-            <img src="/yindu-arts-logo.png" alt="Yindu Arts" className="mx-auto h-14 w-14 rounded-2xl object-contain" />
-            <div className="mt-3 font-display text-[24px]">YINDU ARTS <span className="text-clay">YGR</span></div>
+            <img src="/yindu-arts-logo.png" alt="Yindu Arts Ygr" className="mx-auto h-14 w-14 rounded-2xl object-contain" />
+            <div className="mt-3 font-display text-[24px]">Yindu Arts <span className="text-clay">Ygr</span></div>
             <p className="mt-1 text-[10px] font-semibold uppercase tracking-[.2em] text-[#a49b92]">Inventory, Catalogue &amp; Orders</p>
           </div>
 

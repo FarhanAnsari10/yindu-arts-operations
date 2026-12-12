@@ -1,4 +1,4 @@
-# Yindu Arts ERP backend
+# Yindu Arts Ygr ERP backend
 
 FastAPI service for the production path: model catalogue, image storage, QR lookup, DINOv2 visual similarity, and Excel records.
 

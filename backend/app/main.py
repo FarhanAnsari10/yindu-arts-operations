@@ -71,10 +71,10 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Yindu Arts ERP API",
+    title="Yindu Arts Ygr ERP API",
     version="1.0.0",
     lifespan=lifespan,
-    description="Model catalogue, QR lookup, DINOv2 image similarity, and Excel records for Yindu Arts.",
+    description="Model catalogue, QR lookup, DINOv2 image similarity, and Excel records for Yindu Arts Ygr.",
 )
 app.add_middleware(
     CORSMiddleware,
@@ -251,7 +251,7 @@ def generate_qr_id(db: Session, supplied: str | None) -> str:
 @app.get("/")
 def root() -> dict[str, Any]:
     return {
-        "service": "Yindu Arts ERP API",
+        "service": "Yindu Arts Ygr ERP API",
         "version": "1.0.0",
         "docs": "/docs",
         "health": "/health",

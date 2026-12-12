@@ -1,4 +1,4 @@
-# YINDU ARTS YGR — Backend Architecture (Production Path)
+# Yindu Arts Ygr — Backend Architecture (Production Path)
 
 The current app runs fully local (browser storage + inbuilt AI engine chain: CLIP ViT-B/32 → DINOv2 Small) at ₹0. This document is the
 production design implemented by the FastAPI service in `backend/`: same entities, same

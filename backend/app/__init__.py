@@ -1,1 +1,1 @@
-"""Yindu Arts ERP backend application package."""
+"""Yindu Arts Ygr ERP backend application package."""

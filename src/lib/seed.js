@@ -1,4 +1,4 @@
-// Seed data for Yindu Arts ERP (demo dataset — replaced by real records via Excel import / registration).
+// Seed data for Yindu Arts Ygr ERP (demo dataset — replaced by real records via Excel import / registration).
 // NOTE: No company Excel workbook was present in the repo, so these are clearly-labelled sample
 // records shaped like the existing UI mockups. Real workbooks map flexibly in the Excel importer.
 
@@ -153,7 +153,7 @@ export const seedActivity = [
 ]
 
 export const seedSettings = {
-  company: 'YINDU ARTS YGR COMPANY',
+  company: 'Yindu Arts Ygr',
   tagline: 'Crafting since 1988',
   email: 'operations@yinduarts.example',
   phone: '+91 98290 00000',
