@@ -1,0 +1,10 @@
+# Heavy production dependencies: PostgreSQL driver + real DINOv2 inference.
+# Install these in Docker (see docker-compose.yml), or locally on a supported
+# Python version. Without them the API still runs and clearly labels results
+# as using the deterministic Pillow fallback.
+psycopg2-binary>=2.9
+pgvector>=0.3
+torch>=2.2
+transformers>=4.40
+# Optional alternative engine (AI_ENGINE=openclip). Uncomment only if needed:
+# open-clip-torch>=2.24

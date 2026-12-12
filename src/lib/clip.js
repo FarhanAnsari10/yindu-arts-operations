@@ -1,0 +1,143 @@
+// Inbuilt AI image engine — runs 100% in the browser, no paid API, no server required.
+// Engine chain (auto-fallback): CLIP ViT-B/32 (OpenCLIP-compatible, 512-dim)
+//   -> DINOv2 Small (384-dim, Xenova quantized, then onnx-community mirror)
+// Embeddings are generated ONCE per photo per model and cached in localStorage, keyed by model,
+// so CLIP and DINOv2 vectors never mix. Production path (FastAPI + PostgreSQL/pgvector) reuses
+// the same approach with DINOv2 as primary — see backend/.
+export const ENGINE_MODELS = [
+  { id: 'Xenova/clip-vit-base-patch32', label: 'CLIP ViT-B/32 (OpenCLIP-compatible)', dim: 512 },
+  { id: 'Xenova/dinov2-small', label: 'DINOv2 Small', dim: 384 },
+  { id: 'onnx-community/dinov2-small-ONNX', label: 'DINOv2 Small (ONNX)', dim: 384 },
+]
+export const CLIP_MODEL_ID = ENGINE_MODELS[0].id
+export const CLIP_DIM = 512
+const CACHE_KEY = 'yindu-clip-embeddings-v1'
+
+let active = null // {id,label,dim,extractor}
+let loadPromise = null
+let engineState = { status: 'idle', progress: 0, file: '', error: '', modelId: '', modelLabel: '', dim: 0, attempted: [] }
+const listeners = new Set()
+const notify = () => listeners.forEach((f) => f({ ...engineState }))
+export const subscribeEngine = (f) => { listeners.add(f); return () => listeners.delete(f) }
+export const getEngineState = () => ({ ...engineState })
+export const getActiveModel = () => (active ? { id: active.id, label: active.label, dim: active.dim } : null)
+
+export async function loadClipEngine(opts = {}) {
+  if (active && !opts.forceModelId) return active.extractor
+  if (loadPromise && !opts.forceModelId) return loadPromise
+  loadPromise = (async () => {
+    const { pipeline, env } = await import('@huggingface/transformers')
+    // Single-threaded WASM: runs in any browser/host without COOP/COEP cross-origin isolation.
+    try { if (env?.backends?.onnx?.wasm) env.backends.onnx.wasm.numThreads = 1 } catch { /* defaults apply */ }
+    const order = opts.forceModelId
+      ? [...ENGINE_MODELS.filter((m) => m.id === opts.forceModelId), ...ENGINE_MODELS.filter((m) => m.id !== opts.forceModelId)]
+      : ENGINE_MODELS
+    const errors = []
+    for (const model of order) {
+      engineState = { status: 'loading', progress: 0, file: '', error: '', modelId: model.id, modelLabel: model.label, dim: model.dim, attempted: errors.map((e) => e.id) }
+      notify()
+      try {
+        const extractor = await pipeline('image-feature-extraction', model.id, {
+          progress_callback: (p) => {
+            if (p.status === 'progress') engineState = { ...engineState, status: 'loading', progress: Math.round(p.progress || 0), file: p.file || '' }
+            else if (p.status === 'ready') engineState = { ...engineState, status: 'loading', progress: 100, file: '' }
+            notify()
+          },
+        })
+        active = { ...model, extractor }
+        engineState = { status: 'ready', progress: 100, file: '', error: '', modelId: model.id, modelLabel: model.label, dim: model.dim, attempted: errors.map((e) => e.id) }
+        notify()
+        return extractor
+      } catch (e) {
+        errors.push({ id: model.id, error: String(e?.message || e) })
+        engineState = { ...engineState, attempted: errors.map((x) => x.id) }
+        notify()
+      }
+    }
+    engineState = { status: 'error', progress: 0, file: '', error: errors.map((e) => `${e.id}: ${e.error}`).join(' | '), modelId: '', modelLabel: '', dim: 0, attempted: errors.map((e) => e.id) }
+    notify()
+    throw new Error(`All AI engines failed — ${engineState.error}`)
+  })().finally(() => { loadPromise = null })
+  return loadPromise
+}
+
+const hashKey = (src) => {
+  let h = 5381
+  const s = String(src)
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0
+  return `${h.toString(36)}-${s.length}`
+}
+const cacheKey = (src, modelId) => `${modelId}::${hashKey(src)}`
+
+function readCache() { try { return JSON.parse(localStorage.getItem(CACHE_KEY) || '{}') } catch { return {} } }
+function writeCache(c) { try { localStorage.setItem(CACHE_KEY, JSON.stringify(c)) } catch { /* quota — session-only */ } }
+export function cachedEmbedding(src, modelId) {
+  const cache = readCache()
+  if (modelId) return cache[cacheKey(src, modelId)] || null
+  for (const m of ENGINE_MODELS) { const v = cache[cacheKey(src, m.id)]; if (v) return v }
+  return null
+}
+export const embeddingExists = (src, modelId) => !!cachedEmbedding(src, modelId)
+export function clearEmbeddingCache() { try { localStorage.removeItem(CACHE_KEY) } catch { /* ignore */ } }
+export function cachedEmbeddingCount() { return Object.keys(readCache()).length }
+
+export async function embedImage(src, modelId) {
+  const wanted = modelId || active?.id
+  if (wanted) { const hit = cachedEmbedding(src, wanted); if (hit) return hit }
+  const extractor = await loadClipEngine(modelId ? { forceModelId: modelId } : {})
+  const hit2 = cachedEmbedding(src, active.id)
+  if (hit2) return hit2
+  const out = await extractor(src) // Tensor [1, dim]
+  let vec = Array.from(out.data || []).slice(0, active.dim)
+  const norm = Math.sqrt(vec.reduce((s, v) => s + v * v, 0)) || 1
+  vec = vec.map((v) => Math.round((v / norm) * 1e5) / 1e5)
+  const cache = readCache()
+  cache[cacheKey(src, active.id)] = vec
+  writeCache(cache)
+  return vec
+}
+
+/** Cosine similarity. Vectors are L2-normalized, so this is a dot product in [-1, 1]. Dims must match. */
+export function cosine(a, b) {
+  if (!a || !b || a.length !== b.length) return 0
+  let dot = 0
+  for (let i = 0; i < a.length; i++) dot += a[i] * b[i]
+  return dot
+}
+
+/** Index every catalogue photo once with the active engine; cached photos are skipped. Returns newly embedded count. */
+export async function indexCatalogue(models, onItem) {
+  let done = 0
+  for (const m of models) {
+    for (const src of m.photos || []) {
+      if (!embeddingExists(src, active?.id)) { await embedImage(src); done++ }
+      onItem?.(m, src)
+    }
+  }
+  return done
+}
+
+// --- Colour-histogram fallback (used only if every AI model fails to fetch, e.g. offline) ---
+export async function histogramSignature(src) {
+  const img = await new Promise((res, rej) => {
+    const i = new Image(); i.crossOrigin = 'anonymous'
+    i.onload = () => res(i); i.onerror = rej; i.src = src
+  })
+  const c = document.createElement('canvas'); c.width = c.height = 32
+  const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0, 32, 32)
+  const d = ctx.getImageData(0, 0, 32, 32).data
+  const hist = new Array(64).fill(0)
+  for (let i = 0; i < d.length; i += 4) { hist[((d[i] >> 6) << 4) | ((d[i + 1] >> 6) << 2) | (d[i + 2] >> 6)]++ }
+  const total = d.length / 4
+  return hist.map((v) => v / total)
+}
+export function histogramScore(a, b) {
+  if (!a || !b) return 0
+  let inter = 0
+  for (let i = 0; i < a.length; i++) inter += Math.min(a[i], b[i])
+  return Math.round(inter * 100)
+}
+
+export const filesToDataURLs = (files) => Promise.all([...files].map((f) => new Promise((res, rej) => {
+  const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f)
+})))

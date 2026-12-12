@@ -1,0 +1,22 @@
+node_modules/
+dist/
+.vscode/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+
+# Python / backend local artifacts
+__pycache__/
+*.py[cod]
+backend/.venv/
+backend/storage/
+backend/*.db
+backend/*.sqlite3
+coverage/
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

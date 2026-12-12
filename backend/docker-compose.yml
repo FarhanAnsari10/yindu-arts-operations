@@ -1,0 +1,38 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: yindu
+      POSTGRES_PASSWORD: yindu
+      POSTGRES_DB: yindu
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U yindu -d yindu"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg2://yindu:yindu@db:5432/yindu
+      VECTOR_DIM: "384"
+      AI_ENGINE: dinov2
+      DINOV2_MODEL: facebook/dinov2-small
+      STORAGE_DIR: /app/storage
+      APP_URL: http://127.0.0.1:5173
+      # API_KEY: set-a-private-random-key-before-any-shared-network-use
+    volumes:
+      - api_storage:/app/storage
+    ports:
+      - "8000:8000"
+
+volumes:
+  pgdata:
+  api_storage:
