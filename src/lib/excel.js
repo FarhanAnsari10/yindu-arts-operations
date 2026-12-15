@@ -68,15 +68,76 @@ const display = (v) => {
   return iso && typeof v !== 'number' ? iso : String(v)
 }
 
+const ALL_ALIAS_SET = new Set(Object.values(ALIASES).flat())
+
+function detectHeaderRowIndex(matrix) {
+  let bestIdx = 0
+  let bestHits = -1
+  let firstNonEmpty = 0
+  let sawNonEmpty = false
+  const limit = Math.min(matrix.length, 25)
+  for (let i = 0; i < limit; i++) {
+    const row = matrix[i] || []
+    const nonEmpty = row.filter((c) => c !== null && c !== undefined && String(c).trim() !== '')
+    if (!nonEmpty.length) continue
+    if (!sawNonEmpty) {
+      firstNonEmpty = i
+      sawNonEmpty = true
+    }
+    const hits = nonEmpty.reduce((acc, c) => acc + (ALL_ALIAS_SET.has(normalizeHeader(c)) ? 1 : 0), 0)
+    const bestNonEmpty = (matrix[bestIdx] || []).filter((c) => c !== null && c !== undefined && String(c).trim() !== '').length
+    if (hits > bestHits || (hits === bestHits && hits > 0 && nonEmpty.length > bestNonEmpty)) {
+      bestHits = hits
+      bestIdx = i
+    }
+  }
+  return bestHits > 0 ? bestIdx : firstNonEmpty
+}
+
 /** Parse a .xlsx/.xls/.csv File into sheets of row objects, preserving sheet name + Excel row number. */
 export async function parseWorkbook(file) {
   const buf = await file.arrayBuffer()
   const wb = XLSX.read(buf, { type: 'array', cellDates: true })
   return wb.SheetNames.map((name) => {
     const ws = wb.Sheets[name]
-    const rows = XLSX.utils.sheet_to_json(ws, { defval: '', raw: true })
-    const headers = rows.length ? Object.keys(rows[0]) : []
-    return { name, headers, rowCount: rows.length, rows: rows.map((r, i) => ({ __row: i + 2, raw: r })) }
+    if (!ws || !ws['!ref']) return { name, headers: [], rowCount: 0, rows: [] }
+    const matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: true })
+    if (!matrix.length) return { name, headers: [], rowCount: 0, rows: [] }
+
+    const headerIdx = detectHeaderRowIndex(matrix)
+    const rawHeaders = (matrix[headerIdx] || []).map((h) => String(h ?? '').trim())
+    while (rawHeaders.length && !rawHeaders[rawHeaders.length - 1]) rawHeaders.pop()
+    if (!rawHeaders.length) return { name, headers: [], rowCount: 0, rows: [] }
+
+    const headers = []
+    const seen = new Set()
+    rawHeaders.forEach((h, idx) => {
+      let col = h || `Column ${idx + 1}`
+      if (seen.has(col)) col = `${col} (${idx + 1})`
+      seen.add(col)
+      headers.push(col)
+    })
+
+    const rows = []
+    for (let r = headerIdx + 1; r < matrix.length; r++) {
+      const vals = matrix[r] || []
+      const hasContent = vals.some((v) => v !== null && v !== undefined && String(v).trim() !== '')
+      if (!hasContent) continue
+      const obj = {}
+      const limit = Math.max(headers.length, vals.length)
+      for (let c = 0; c < limit; c++) {
+        const val = c < vals.length ? vals[c] : ''
+        let col = headers[c]
+        if (!col) {
+          if (val === null || val === undefined || String(val).trim() === '') continue
+          col = `Column ${c + 1}`
+          if (!headers.includes(col)) headers.push(col)
+        }
+        obj[col] = val
+      }
+      rows.push({ __row: r + 1, raw: obj })
+    }
+    return { name, headers, rowCount: rows.length, rows }
   })
 }
 
@@ -142,12 +203,40 @@ export function recognizedDateFields(records) {
 export const recordDateValue = (r, field) => r.dates?.[field] || (field === 'Order Date' ? r.orderDate : field === 'Material Dispatch Date' ? r.dispatchDate : null)
 
 export function exportRecordsToExcel(records, filename = 'yindu-records.xlsx') {
-  const rows = records.map((r) => ({
-    'Source Workbook': r.sourceFile, Worksheet: r.sheet, 'Excel Row': r.row,
-    'Model No': r.modelNo, 'Design Name': r.designName, Category: r.category || '', Maker: r.maker || '',
-    Material: r.material, Customer: r.customer, Qty: r.qty, Status: r.status,
-    'Order Date': r.orderDate || '', 'Material Dispatch Date': r.dispatchDate || '', ...r.raw,
-  }))
+  const baseHeaders = [
+    'Source Workbook', 'Worksheet', 'Excel Row',
+    'Model No', 'Design Name', 'Category', 'Maker',
+    'Material', 'Customer', 'Qty', 'Order Date', 'Material Dispatch Date', 'Status',
+  ]
+  const baseNorm = new Set(baseHeaders.map(normalizeHeader))
+  const extraHeaders = []
+  const seenExtra = new Set()
+  for (const r of records) {
+    for (const k of Object.keys(r.raw || {})) {
+      if (seenExtra.has(k) || baseNorm.has(normalizeHeader(k))) continue
+      seenExtra.add(k)
+      extraHeaders.push(k)
+    }
+  }
+  const rows = records.map((r) => {
+    const out = {
+      'Source Workbook': r.sourceFile || '',
+      Worksheet: r.sheet || '',
+      'Excel Row': r.row || '',
+      'Model No': r.modelNo || '',
+      'Design Name': r.designName || '',
+      Category: r.category || '',
+      Maker: r.maker || '',
+      Material: r.material || '',
+      Customer: r.customer || '',
+      Qty: r.qty ?? '',
+      'Order Date': r.orderDate || '',
+      'Material Dispatch Date': r.dispatchDate || '',
+      Status: r.status || '',
+    }
+    for (const h of extraHeaders) out[h] = r.raw?.[h] ?? ''
+    return out
+  })
   const ws = XLSX.utils.json_to_sheet(rows)
   const wb = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(wb, ws, 'Records')
@@ -159,6 +248,22 @@ export function exportRowsToExcel(rows, sheetName, filename) {
   const wb = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(wb, ws, sheetName)
   XLSX.writeFile(wb, filename)
+}
+
+export function exportModelsToExcel(models, filename = 'yindu-model-catalogue.xlsx') {
+  const rows = models.map((m) => ({
+    'Model No': m.modelNo,
+    'Design Name': m.name,
+    Category: m.category || '',
+    Maker: m.maker || '',
+    Material: m.material || '',
+    Cost: Number(m.cost || 0),
+    Description: m.description || '',
+    Photos: m.photoCount ?? (m.photos ? m.photos.length : 0),
+    'QR ID': m.qrId || '',
+    'Created At': m.createdAt || '',
+  }))
+  exportRowsToExcel(rows, 'Model Catalogue', filename)
 }
 
 export function downloadTemplate() {

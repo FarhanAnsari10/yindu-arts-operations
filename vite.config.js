@@ -19,11 +19,21 @@ export default defineConfig({
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'credentialless',
     },
+    proxy: {
+      '/health': { target: process.env.VITE_API_ORIGIN || 'http://127.0.0.1:8000', changeOrigin: true },
+      '/api': { target: process.env.VITE_API_ORIGIN || 'http://127.0.0.1:8000', changeOrigin: true },
+      '/storage': { target: process.env.VITE_API_ORIGIN || 'http://127.0.0.1:8000', changeOrigin: true },
+    },
   },
   preview: {
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'credentialless',
+    },
+    proxy: {
+      '/health': { target: process.env.VITE_API_ORIGIN || 'http://127.0.0.1:8000', changeOrigin: true },
+      '/api': { target: process.env.VITE_API_ORIGIN || 'http://127.0.0.1:8000', changeOrigin: true },
+      '/storage': { target: process.env.VITE_API_ORIGIN || 'http://127.0.0.1:8000', changeOrigin: true },
     },
   },
 })

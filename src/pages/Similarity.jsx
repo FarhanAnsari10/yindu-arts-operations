@@ -1,97 +1,293 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Cpu, Database, Download, ImagePlus, Loader2, Play, Search, Sparkles, Square, TriangleAlert, X } from 'lucide-react'
-import { CLIP_DIM, CLIP_MODEL_ID, cosine, embedImage, embeddingExists, filesToDataURLs, getActiveModel, getEngineState, histogramScore, histogramSignature, loadClipEngine, subscribeEngine } from '../lib/clip.js'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Columns2,
+  Cpu,
+  Crop,
+  Database,
+  Download,
+  Filter,
+  ImagePlus,
+  Layers,
+  Loader2,
+  Play,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  TriangleAlert,
+  Wand2,
+  X,
+} from 'lucide-react'
+import {
+  CLIP_DIM,
+  CLIP_MODEL_ID,
+  cosine,
+  embedImage,
+  embeddingExists,
+  filesToDataURLs,
+  getActiveModel,
+  getEngineState,
+  histogramScore,
+  histogramSignature,
+  loadClipEngine,
+  subscribeEngine,
+} from '../lib/clip.js'
+import {
+  apiRagIndexJobStatus,
+  apiRagSearch,
+  apiRagStartIndexJob,
+  apiRagStatus,
+  apiRagStopIndexJob,
+} from '../lib/api.js'
+import { CATEGORIES } from '../lib/seed.js'
 import { fmtINR, useStore } from '../lib/store.jsx'
 import { exportRowsToExcel } from '../lib/excel.js'
-import { Badge, EmptyState, Field, PageHeader, btnGhost, btnPrimary, inputCls } from '../components/ui.jsx'
+import { Badge, EmptyState, Field, Modal, PageHeader, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 
-export default function Similarity({ go, fromModelNo }) {
-  const { db, showToast, addActivity } = useStore()
+const PRESET_OPTIONS = [
+  { id: 'balanced', label: 'Balanced', hint: 'Best mix of shape & style' },
+  { id: 'exact', label: 'Exact Pattern', hint: 'Matches stitch & motif' },
+  { id: 'semantic', label: 'Style & Craft', hint: 'Matches look & materials' },
+]
+
+const SAMPLE_PROMPTS = [
+  'horse decoration',
+  'gold floral zardozi motif',
+  'mirror work border on silk',
+  'bridal red heavy beadwork',
+]
+
+export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
+  const { db, backend, refreshBackend, showToast, addActivity } = useStore()
   const [engine, setEngine] = useState(getEngineState())
+  const [ragInfo, setRagInfo] = useState(null)
+  const [indexJob, setIndexJob] = useState(null)
+
+  const [searchBackend, setSearchBackend] = useState('auto') // auto | rag | browser
+  const [ragMode, setRagMode] = useState('hybrid') // hybrid | openclip | multivector_llm
+  const [preset, setPreset] = useState('balanced') // balanced | exact | semantic
+  const [vectorStore, setVectorStore] = useState('chroma') // chroma | faiss
+  const [llmProvider, setLlmProvider] = useState('gemini') // gemini | grok
+  const [extractOnIndex, setExtractOnIndex] = useState(true)
+
+  const [textQuery, setTextQuery] = useState(initialQuery || '')
+  const [queryFile, setQueryFile] = useState(null)
   const [querySrc, setQuerySrc] = useState('')
   const [queryLabel, setQueryLabel] = useState('')
   const [pickModelNo, setPickModelNo] = useState('')
+
+  // Crop / Region-of-Interest (ROI)
+  const [cropMode, setCropMode] = useState(false)
+  const [cropBox, setCropBox] = useState(null)
+  const [dragRect, setDragRect] = useState(null)
+  const cropImgRef = useRef(null)
+  const dragStartRef = useRef(null)
+
+  // Filters & collapsible advanced engine settings
+  const [showFilters, setShowFilters] = useState(false)
+  const [showEngineSettings, setShowEngineSettings] = useState(false)
+  const [showTechStats, setShowTechStats] = useState(false)
+  const [filterCategory, setFilterCategory] = useState('')
+  const [filterMaker, setFilterMaker] = useState('')
+  const [minCost, setMinCost] = useState('')
+  const [maxCost, setMaxCost] = useState('')
+  const [minMatchPct, setMinMatchPct] = useState(0)
+  const [smartQuery, setSmartQuery] = useState(true)
+  const [rerank, setRerank] = useState(false)
+
   const [topK, setTopK] = useState(12)
   const [allPhotos, setAllPhotos] = useState(true)
   const [busy, setBusy] = useState('')
   const [progressText, setProgressText] = useState('')
   const [results, setResults] = useState(null)
+  const [queryMeta, setQueryMeta] = useState(null)
+  const [queryAnalysis, setQueryAnalysis] = useState(null)
+  const [searchTiming, setSearchTiming] = useState(null)
+  const [wasReranked, setWasReranked] = useState(false)
   const [usedEngine, setUsedEngine] = useState('')
+  const [compareIdx, setCompareIdx] = useState(-1)
+  const [dragOver, setDragOver] = useState(false)
   const [tick, setTick] = useState(0)
   const fileRef = useRef(null)
   const cancelRef = useRef(false)
 
+  const backendOnline = backend?.status === 'online'
+  const useBackendRag = searchBackend === 'rag' || (searchBackend === 'auto' && backendOnline)
+
+  const categoriesList = useMemo(
+    () => [
+      ...new Set([
+        ...CATEGORIES,
+        ...db.models.map((m) => m.category).filter(Boolean),
+        ...db.models.map((m) => m.aiMetadata?.category).filter(Boolean),
+      ]),
+    ],
+    [db.models],
+  )
+  const makersList = useMemo(() => [...new Set(db.models.map((m) => m.maker).filter(Boolean))].sort(), [db.models])
+
+  const fetchRagInfo = useCallback(async () => {
+    if (!backendOnline) return
+    try {
+      const info = await apiRagStatus()
+      setRagInfo(info)
+      if (info?.index_job) setIndexJob(info.index_job)
+    } catch {
+      /* ignore */
+    }
+  }, [backendOnline])
+
   useEffect(() => subscribeEngine(setEngine), [])
+  useEffect(() => {
+    fetchRagInfo()
+  }, [fetchRagInfo])
+
+  // Keyboard navigation in Compare modal
+  useEffect(() => {
+    if (compareIdx < 0 || !results?.length) return
+    const onKey = (e) => {
+      if (e.key === 'ArrowLeft') setCompareIdx((i) => Math.max(0, i - 1))
+      if (e.key === 'ArrowRight') setCompareIdx((i) => Math.min(results.length - 1, i + 1))
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [compareIdx, results])
+
+  // Poll background indexing job while running
+  useEffect(() => {
+    if (!backendOnline || !indexJob?.running) return
+    const id = setInterval(async () => {
+      try {
+        const res = await apiRagIndexJobStatus()
+        if (res?.job) setIndexJob(res.job)
+        if (res?.status) setRagInfo(res.status)
+        if (res?.job && !res.job.running) {
+          refreshBackend()
+          if (res.job.phase === 'done') {
+            showToast(`Indexing complete — ${res.job.processed} models updated`)
+          }
+        }
+      } catch {
+        /* ignore transient poll error */
+      }
+    }, 2000)
+    return () => clearInterval(id)
+  }, [backendOnline, indexJob?.running, refreshBackend, showToast])
+
+  useEffect(() => {
+    if (initialQuery) {
+      setTextQuery(initialQuery)
+    }
+  }, [initialQuery])
+
   useEffect(() => {
     if (!fromModelNo) return
     const m = db.models.find((x) => x.modelNo === fromModelNo)
-    if (m) { setQuerySrc(m.photos[0]); setQueryLabel(`${m.modelNo} — ${m.name}`); setPickModelNo(m.modelNo); setResults(null) }
+    if (m) {
+      setQueryFile(null)
+      setQuerySrc(m.photos[0])
+      setQueryLabel(`${m.modelNo} — ${m.name}`)
+      setPickModelNo(m.modelNo)
+      setCropBox(null)
+      setCropMode(false)
+      setResults(null)
+      setQueryMeta(null)
+      setQueryAnalysis(null)
+    }
   }, [fromModelNo, db.models])
 
-  const allPhotoList = useMemo(() => db.models.flatMap((m) => (m.photos || []).map((src) => ({ model: m, src }))), [db.models])
-  const indexedCount = useMemo(() => { void tick; return allPhotoList.filter((p) => embeddingExists(p.src, engine.modelId || undefined)).length }, [allPhotoList, tick, engine.modelId])
+  const excelOnlyModels = useMemo(
+    () =>
+      db.models.filter((m) => {
+        const photos = m.photos || []
+        return photos.length > 0 && !photos.some((p) => String(p).includes('picsum.photos'))
+      }),
+    [db.models],
+  )
+  const allPhotoList = useMemo(() => excelOnlyModels.flatMap((m) => (m.photos || []).map((src) => ({ model: m, src }))), [excelOnlyModels])
+  const indexedCount = useMemo(() => {
+    void tick
+    return allPhotoList.filter((p) => embeddingExists(p.src, engine.modelId || undefined)).length
+  }, [allPhotoList, tick, engine.modelId])
 
   const loadEngine = async () => {
-    setBusy('Loading inbuilt AI model…')
-    try { await loadClipEngine(); const am = getActiveModel(); showToast(`AI engine ready — ${am?.label || 'model'} (${am?.dim || ''}-dim)`); addActivity('AI engine loaded', am ? `${am.id} · ${am.dim}-dim` : CLIP_MODEL_ID) }
-    catch (e) { showToast(`AI engine failed to load: ${e?.message || e}`) }
-    finally { setBusy(''); setTick((t) => t + 1) }
+    setBusy('Loading browser AI model…')
+    try {
+      await loadClipEngine()
+      const am = getActiveModel()
+      showToast(`AI engine ready — ${am?.label || 'model'}`)
+      addActivity('AI engine loaded', am ? `${am.id} · ${am.dim}-dim` : CLIP_MODEL_ID)
+    } catch (e) {
+      showToast(`AI engine failed to load: ${e?.message || e}`)
+    } finally {
+      setBusy('')
+      setTick((t) => t + 1)
+    }
   }
 
   const buildIndex = async () => {
     cancelRef.current = false
-    setBusy('Indexing catalogue photos — embeddings are generated once and stored.')
-      let n = 0
-      let processed = 0
-      try {
+    setBusy('Indexing catalogue photos for offline search…')
+    let n = 0
+    let processed = 0
+    try {
       await loadClipEngine()
       const activeId = getActiveModel()?.id
       const engineLabel = getActiveModel()?.label || 'AI engine'
-      const targets = allPhotos ? db.models : db.models.map((m) => ({ ...m, photos: m.photos.slice(0, 1) }))
+      const targets = allPhotos ? excelOnlyModels : excelOnlyModels.map((m) => ({ ...m, photos: m.photos.slice(0, 1) }))
       const total = targets.reduce((s, m) => s + m.photos.length, 0)
       for (const m of targets) {
         for (const src of m.photos) {
           if (cancelRef.current) throw new Error('cancelled')
-          if (!embeddingExists(src, activeId)) { await embedImage(src, activeId); n++ }
-          setProgressText(`Embedded ${++processed} / ${total} photos (stored)`)
+          if (!embeddingExists(src, activeId)) {
+            await embedImage(src, activeId)
+            n++
+          }
+          setProgressText(`Indexed ${++processed} / ${total} photos`)
         }
       }
-      showToast(`Index built — ${n} new embedding(s) stored`)
+      showToast(`Index updated — ${n} new photo(s) indexed`)
       addActivity('AI index built', `${n} new embeddings · ${engineLabel}`)
-    } catch (e) { if (e.message !== 'cancelled') showToast(`Indexing stopped: ${e?.message || e}`); else showToast('Indexing cancelled — stored embeddings are kept') }
-    finally { setBusy(''); setProgressText(''); setTick((t) => t + 1) }
+    } catch (e) {
+      if (e.message !== 'cancelled') showToast(`Indexing stopped: ${e?.message || e}`)
+      else showToast('Indexing paused — progress saved')
+    } finally {
+      setBusy('')
+      setProgressText('')
+      setTick((t) => t + 1)
+    }
   }
 
-  const runSearch = async () => {
-    if (!querySrc) return showToast('Choose a photo first — upload one or pick a catalogue model.')
-    cancelRef.current = false
-    setBusy('Searching…'); setResults(null)
-    const pool = allPhotos ? allPhotoList : db.models.map((m) => ({ model: m, src: m.photos[0] }))
+  const startBackgroundIndex = async () => {
     try {
-      const qv = await embedImage(querySrc)
-      const am = getActiveModel()
-      const engineLabel = am?.label || 'AI engine'
-      setUsedEngine(engineLabel)
-      const scored = []
-      let i = 0
-      for (const p of pool) {
-        if (cancelRef.current) { setBusy(''); return }
-        i++
-        if (!embeddingExists(p.src, am?.id)) { await embedImage(p.src, am?.id); setTick((t) => t + 1) }
-        setProgressText(`Compared ${i} / ${pool.length} photographs`)
-        scored.push({ ...p, score: Math.max(0, cosine(qv, embeddingExists(p.src, am?.id))) })
-      }
-      finish(scored.map((s) => ({ ...s, pct: Math.round(s.score * 1000) / 10, engine: engineLabel })), engineLabel)
-    } catch (e) {
-      // Offline / every AI model failed → transparent histogram fallback so the page still works.
-      try {
-        setUsedEngine('histogram')
-        const qh = await histogramSignature(querySrc)
-        const scored = []
-        for (const p of pool) scored.push({ ...p, pct: histogramScore(qh, await histogramSignature(p.src)), engine: 'histogram' })
-        finish(scored, 'Colour-histogram fallback')
-      } catch (e2) { showToast(`Search failed: ${e2?.message || e2}`) }
-    } finally { setBusy(''); setProgressText('') }
+      const res = await apiRagStartIndexJob({
+        vectorStore,
+        extractMetadata: extractOnIndex,
+        llmProvider: llmProvider === 'auto' ? '' : llmProvider,
+        onlyMissingMetadata: true,
+        reindexDinov2: true,
+      })
+      if (res?.job) setIndexJob(res.job)
+      if (res?.status) setRagInfo(res.status)
+      showToast('Updating AI search index in the background…')
+      addActivity('AI index job started', `${vectorStore} · extractMetadata=${extractOnIndex}`)
+    } catch (err) {
+      showToast(`Could not start indexing job: ${err?.message || err}`)
+    }
+  }
+
+  const stopBackgroundIndex = async () => {
+    try {
+      const res = await apiRagStopIndexJob()
+      if (res?.job) setIndexJob(res.job)
+      showToast('Stopping indexing after current batch…')
+    } catch (err) {
+      showToast(`Failed to stop job: ${err?.message || err}`)
+    }
   }
 
   const finish = (scored, engineName = 'AI engine') => {
@@ -106,143 +302,999 @@ export default function Similarity({ go, fromModelNo }) {
     if (!ranked.length) showToast('No similar photographs found in the catalogue.')
   }
 
-  const pickFile = async (e) => {
-    const f = e.target.files?.[0]; e.target.value = ''
-    if (!f) return
-    try { const [url] = await filesToDataURLs([f]); setQuerySrc(url); setQueryLabel(f.name); setResults(null) } catch { showToast('Could not read that image.') }
+  const runSearch = async (overrideQuery, overrideRerank) => {
+    const activeText = typeof overrideQuery === 'string' ? overrideQuery : textQuery
+    const wantRerank = typeof overrideRerank === 'boolean' ? overrideRerank : rerank
+    if (useBackendRag) {
+      const hasFilters = Boolean(filterCategory || filterMaker || minCost !== '' || maxCost !== '')
+      if (!querySrc && !queryFile && !activeText.trim() && !hasFilters) {
+        return showToast('Upload a photo, type a description, or pick a filter to search.')
+      }
+      setBusy(
+        wantRerank && ragInfo?.gemini_api_key_set
+          ? 'Comparing & ranking top matches with Vision AI…'
+          : 'Searching catalogue…',
+      )
+      setResults(null)
+      setQueryMeta(null)
+      setQueryAnalysis(null)
+      setSearchTiming(null)
+      setWasReranked(false)
+      try {
+        const res = await apiRagSearch({
+          file: queryFile,
+          imageUrl: queryFile ? undefined : querySrc,
+          query: activeText.trim(),
+          vectorStore,
+          mode: ragMode,
+          preset,
+          llmProvider,
+          category: filterCategory,
+          maker: filterMaker,
+          minCost,
+          maxCost,
+          minScore: Number(minMatchPct || 0) / 100,
+          crop: cropBox,
+          smartQuery,
+          rerank: wantRerank && Boolean(ragInfo?.gemini_api_key_set),
+          sourceModelNo: queryFile ? '' : pickModelNo,
+          topK: Number(topK),
+        })
+        const engineLabel = `AI Hybrid (${res.preset || preset}${res.reranked ? ' + Re-ranked' : ''})`
+        setUsedEngine(engineLabel)
+        setQueryMeta(res.query_metadata || null)
+        setQueryAnalysis(res.query_analysis || null)
+        setSearchTiming(res.timing_ms || null)
+        setWasReranked(Boolean(res.reranked))
+        const mapped = (res.results || []).map((item) => ({
+          model: item.model,
+          src: item.matched_photo_url || item.model?.photos?.[0] || '',
+          pct: item.match_pct,
+          visualScore: item.visual_score,
+          openclipScore: item.openclip_score,
+          dinov2Score: item.dinov2_score,
+          metadataScore: item.metadata_score,
+          lexicalScore: item.lexical_score,
+          llmScore: item.llm_score,
+          matchReason: item.match_reason,
+          matchedAttrs: item.matched_attrs || [],
+          engine: engineLabel,
+        }))
+        setResults(mapped)
+        addActivity('AI visual search', `${mapped.length} matches · ${engineLabel}`)
+        if (res.warnings?.length) showToast(res.warnings[0])
+        else if (!mapped.length) showToast('No matching designs found — try relaxing filters or updating the AI index.')
+      } catch (err) {
+        showToast(`Search failed: ${err?.message || err}`)
+      } finally {
+        setBusy('')
+      }
+      return
+    }
+
+    if (!querySrc) return showToast('Upload a photo or select a model from your catalogue first.')
+    cancelRef.current = false
+    setBusy('Searching…')
+    setResults(null)
+    setQueryMeta(null)
+    setQueryAnalysis(null)
+    const pool = allPhotos ? allPhotoList : excelOnlyModels.map((m) => ({ model: m, src: m.photos[0] }))
+    try {
+      const qv = await embedImage(querySrc)
+      const am = getActiveModel()
+      const engineLabel = am?.label || 'Browser AI'
+      setUsedEngine(engineLabel)
+      const scored = []
+      let i = 0
+      for (const p of pool) {
+        if (cancelRef.current) {
+          setBusy('')
+          return
+        }
+        i++
+        if (!embeddingExists(p.src, am?.id)) {
+          await embedImage(p.src, am?.id)
+          setTick((t) => t + 1)
+        }
+        setProgressText(`Compared ${i} / ${pool.length} photos`)
+        scored.push({ ...p, score: Math.max(0, cosine(qv, embeddingExists(p.src, am?.id))) })
+      }
+      finish(
+        scored.map((s) => ({ ...s, pct: Math.round(s.score * 1000) / 10, engine: engineLabel })),
+        engineLabel,
+      )
+    } catch {
+      try {
+        setUsedEngine('histogram')
+        const qh = await histogramSignature(querySrc)
+        const scored = []
+        for (const p of pool) scored.push({ ...p, pct: histogramScore(qh, await histogramSignature(p.src)), engine: 'histogram' })
+        finish(scored, 'Colour-histogram fallback')
+      } catch (e2) {
+        showToast(`Search failed: ${e2?.message || e2}`)
+      }
+    } finally {
+      setBusy('')
+      setProgressText('')
+    }
   }
+
+  const handleFiles = async (files) => {
+    const f = files?.[0]
+    if (!f) return
+    try {
+      const [url] = await filesToDataURLs([f])
+      setQueryFile(f)
+      setQuerySrc(url)
+      setQueryLabel(f.name)
+      setPickModelNo('')
+      setCropBox(null)
+      setCropMode(false)
+      setResults(null)
+      setQueryMeta(null)
+      setQueryAnalysis(null)
+    } catch {
+      showToast('Could not read that image.')
+    }
+  }
+
+  const pickFile = async (e) => {
+    await handleFiles(e.target.files)
+    e.target.value = ''
+  }
+
   const pickCatalogue = (modelNo) => {
     setPickModelNo(modelNo)
+    setQueryFile(null)
+    setCropBox(null)
+    setCropMode(false)
     const m = db.models.find((x) => x.modelNo === modelNo)
-    if (m) { setQuerySrc(m.photos[0]); setQueryLabel(`${m.modelNo} — ${m.name}`); setResults(null) }
+    if (m) {
+      setQuerySrc(m.photos[0])
+      setQueryLabel(`${m.modelNo} — ${m.name}`)
+      setResults(null)
+      setQueryMeta(null)
+      setQueryAnalysis(null)
+    }
   }
+
+  // Interactive ROI Crop Handlers
+  const getNormPoint = (e) => {
+    const rect = cropImgRef.current?.getBoundingClientRect()
+    if (!rect || !rect.width || !rect.height) return null
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+    return { x, y }
+  }
+
+  const onCropPointerDown = (e) => {
+    if (!cropMode) return
+    e.preventDefault()
+    const pt = getNormPoint(e)
+    if (!pt) return
+    dragStartRef.current = pt
+    setDragRect([pt.x, pt.y, 0, 0])
+  }
+
+  const onCropPointerMove = (e) => {
+    if (!cropMode || !dragStartRef.current) return
+    const pt = getNormPoint(e)
+    if (!pt) return
+    const s = dragStartRef.current
+    setDragRect([Math.min(s.x, pt.x), Math.min(s.y, pt.y), Math.abs(pt.x - s.x), Math.abs(pt.y - s.y)])
+  }
+
+  const onCropPointerUp = () => {
+    if (!cropMode || !dragStartRef.current) return
+    dragStartRef.current = null
+    if (dragRect && dragRect[2] >= 0.06 && dragRect[3] >= 0.06) {
+      setCropBox(dragRect.map((v) => Number(v.toFixed(4))))
+      setCropMode(false)
+      showToast('Motif region selected — search will focus on this area.')
+    }
+    setDragRect(null)
+  }
+
+  const visibleCrop = dragRect || cropBox
+  const jobPct = indexJob?.total ? Math.round((indexJob.processed / indexJob.total) * 100) : 0
+  const activeFilterCount = [filterCategory, filterMaker, minCost, maxCost, minMatchPct > 0 ? minMatchPct : ''].filter(Boolean).length
 
   return (
     <>
       <PageHeader
-        eyebrow="AI Image Similarity Search"
-        title={<>Find it <span className="italic text-clay">by photo</span></>}
-        sub="Pretrained AI models are inbuilt in this app (Transformers.js / ONNX): CLIP ViT-B/32 first, DINOv2 Small automatically if CLIP cannot load. Each photograph is embedded once, stored, and the catalogue is ranked by cosine similarity. No paid API, no training, no server required. In production the same embeddings move to PostgreSQL + pgvector behind the FastAPI backend in backend/."
-        actions={<button className={btnGhost} onClick={() => go('catalogue')}><Search size={14} /> Text search instead</button>}
+        eyebrow="AI Visual Search"
+        title={
+          <>
+            Find designs <span className="font-serif font-semibold italic text-orange-600">by photo or description</span>
+          </>
+        }
+        sub="Upload a customer sample photo, describe a craft motif in plain words, or pick an existing model to find matching designs in your catalogue."
+        actions={
+          <button type="button" className={btnGhost} onClick={() => go('catalogue')}>
+            <Search size={14} /> Browse Model Library
+          </button>
+        }
       />
 
-      <section className="panel mb-5 p-5 sm:p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#fbefe5] text-clay"><Cpu size={18} /></span>
+      {/* Clean, friendly AI Index Status Bar */}
+      <section className="panel mb-5 p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-sky-200 bg-sky-50 text-sky-700">
+              <Layers size={18} />
+            </span>
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="font-display text-[18px]">Inbuilt AI engine · CLIP → DINOv2</h2>
-                <Badge tone={engine.status === 'ready' ? 'sage' : engine.status === 'error' ? 'rose' : engine.status === 'loading' ? 'gold' : 'stone'}>
-                  {engine.status === 'ready' ? 'Ready' : engine.status === 'loading' ? `Loading ${engine.progress || 0}%` : engine.status === 'error' ? 'Failed — retry' : 'Not loaded'}
+                <h2 className="font-display text-[17px] text-slate-900">AI Search Index</h2>
+                <Badge tone={backendOnline ? 'sage' : 'gold'} dot>
+                  {backendOnline ? 'Server AI Ready' : 'Offline Browser AI'}
                 </Badge>
-                <Badge tone="blue">{indexedCount} / {allPhotoList.length} photos embedded</Badge>
+                {ragInfo && (
+                  <span className="text-[12px] text-slate-600">
+                    <strong className="font-semibold text-slate-900 tabular-nums">{ragInfo.enriched_models ?? 0}</strong> of{' '}
+                    <strong className="font-semibold text-slate-900 tabular-nums">{db.models.length}</strong> models indexed
+                  </span>
+                )}
               </div>
-              <p className="mt-1 font-mono text-[10px] text-muted">{engine.modelId || CLIP_MODEL_ID} · {engine.dim || CLIP_DIM}-dim · embeddings cached locally, generated once per photo{engine.attempted?.length > 0 && engine.status === 'ready' ? ` · fell back from ${engine.attempted.join(', ')}` : ''}</p>
-              {engine.status === 'loading' && (
-                <div className="mt-3 w-[280px] max-w-full">
-                  <div className="h-1.5 overflow-hidden rounded-full bg-[#efe9e0]"><div className="h-full rounded-full bg-clay transition-all" style={{ width: `${engine.progress || 0}%` }} /></div>
-                  <p className="mt-1 truncate font-mono text-[9px] text-muted">{engine.file || 'Downloading model (first use only, then cached by the browser)…'}</p>
+              {showTechStats && ragInfo && (
+                <div className="mt-2 flex flex-wrap gap-2 font-mono text-[11px] text-slate-600">
+                  <span className="rounded-md bg-slate-100 px-2 py-0.5">
+                    DINOv2: <strong>{ragInfo.chroma?.dinov2_vectors ?? 0}</strong>
+                  </span>
+                  <span className="rounded-md bg-slate-100 px-2 py-0.5">
+                    OpenCLIP: <strong>{ragInfo.chroma?.visual_vectors ?? 0}</strong>
+                  </span>
+                  <span className="rounded-md bg-slate-100 px-2 py-0.5">
+                    Gemini Meta: <strong>{ragInfo.chroma?.metadata_vectors ?? 0}</strong>
+                  </span>
+                  <Badge tone={ragInfo.gemini_api_key_set ? 'sage' : 'gold'}>
+                    Gemini {ragInfo.gemini_api_key_set ? 'Connected' : 'No Key'}
+                  </Badge>
                 </div>
               )}
-              {engine.status === 'error' && <p className="mt-2 max-w-[560px] text-[11px] leading-relaxed text-[#ba6245]">Model download failed ({engine.error}). Check internet once, then retry — search falls back to colour histograms offline and labels results accordingly.</p>}
             </div>
           </div>
-          <div className="flex flex-wrap gap-2">
-            {engine.status !== 'ready' && <button className={btnPrimary} disabled={!!busy} onClick={loadEngine}><Play size={14} /> {engine.status === 'error' ? 'Retry load' : 'Load AI model'}</button>}
-            <button className={btnGhost} disabled={!!busy} onClick={buildIndex}><Database size={14} /> {allPhotos ? 'Index all photos' : 'Index cover photos'}</button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {backendOnline && (
+              <>
+                <button type="button" className={btnSmall} onClick={() => setShowTechStats((s) => !s)}>
+                  {showTechStats ? 'Hide stats' : 'Index stats'}
+                </button>
+                {indexJob?.running ? (
+                  <button type="button" className={btnGhost} onClick={stopBackgroundIndex}>
+                    <Square size={13} className="text-rose-600" /> Stop ({jobPct}%)
+                  </button>
+                ) : (
+                  <button type="button" className={btnPrimary} disabled={!!busy} onClick={startBackgroundIndex}>
+                    <Database size={14} /> Update AI Index
+                  </button>
+                )}
+              </>
+            )}
+            {(!backendOnline || searchBackend === 'browser') && (
+              <>
+                {engine.status !== 'ready' && (
+                  <button type="button" className={btnGhost} disabled={!!busy} onClick={loadEngine}>
+                    <Play size={14} /> {engine.status === 'error' ? 'Retry AI' : 'Load Browser AI'}
+                  </button>
+                )}
+                <button type="button" className={btnGhost} disabled={!!busy} onClick={buildIndex}>
+                  <Database size={14} /> Index ({indexedCount}/{allPhotoList.length})
+                </button>
+              </>
+            )}
           </div>
         </div>
+
+        {indexJob?.running && (
+          <div className="mt-3.5 rounded-xl border border-sky-200 bg-sky-50/70 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] font-medium text-slate-800">
+              <span className="flex items-center gap-2">
+                <Loader2 size={14} className="animate-spin text-sky-700" />
+                Updating index: model {indexJob.last_model_no || '…'} ({indexJob.processed} / {indexJob.total})
+              </span>
+              <span className="font-mono text-[11px] text-slate-600">{jobPct}%</span>
+            </div>
+            <div className="mt-2 h-2 overflow-hidden rounded-full bg-white">
+              <div className="h-full rounded-full bg-sky-600 transition-all duration-300" style={{ width: `${Math.max(3, jobPct)}%` }} />
+            </div>
+          </div>
+        )}
       </section>
 
-      <div className="grid gap-4 xl:grid-cols-[1fr_1.4fr]">
+      <div className="grid items-start gap-5 xl:grid-cols-[1.02fr_1.48fr]">
+        {/* Left Query & Controls Panel */}
         <section className="panel p-5 sm:p-6">
-          <h2 className="font-display text-[18px]">1 · Choose a photograph</h2>
-          <div className="mt-4 flex flex-wrap gap-2">
-            <button className={btnPrimary} onClick={() => fileRef.current?.click()}><ImagePlus size={14} /> Upload photo</button>
-            <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={pickFile} />
-          </div>
+          <h2 className="font-display text-[19px] text-slate-900">1 · What are you looking for?</h2>
+          <p className="mt-0.5 text-[12px] text-slate-500">Upload a photo, type a description, or use both together.</p>
+
+          {/* Upload or Pick Photo */}
           <div className="mt-4">
-          <Field label="…or pick a catalogue model photo">
-              <select className={inputCls} value={pickModelNo} onChange={(e) => pickCatalogue(e.target.value)}>
-                <option value="">Select model…</option>
-                {db.models.map((m) => <option key={m.id} value={m.modelNo}>{m.modelNo} — {m.name}</option>)}
-              </select>
-            </Field>
-          </div>
-          {querySrc ? (
-            <div className="relative mt-4 overflow-hidden rounded-xl border border-line">
-              <img src={querySrc} alt="Query photograph" className="aspect-[1.48] w-full object-cover" />
-              <button aria-label="Clear query photo" onClick={() => { setQuerySrc(''); setQueryLabel(''); setPickModelNo(''); setResults(null) }} className="absolute right-2 top-2 rounded-full bg-ink/70 p-1.5 text-white"><X size={13} /></button>
-              <div className="absolute bottom-2 left-2 rounded-md bg-[#fbf8f2]/90 px-2 py-1 font-mono text-[9px]">{queryLabel}</div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" className={btnPrimary} onClick={() => fileRef.current?.click()}>
+                <ImagePlus size={14} /> Upload photo
+              </button>
+              <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={pickFile} />
+              <div className="min-w-[180px] flex-1">
+                <select className={inputCls} value={pickModelNo} onChange={(e) => pickCatalogue(e.target.value)} aria-label="Pick catalogue model">
+                  <option value="">…or pick an existing model</option>
+                  {excelOnlyModels.map((m) => (
+                    <option key={m.id} value={m.modelNo}>
+                      {m.modelNo} — {m.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
-          ) : (
-            <div className="mt-4 flex aspect-[1.48] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-line bg-[#fbfaf8] text-center">
-              <ImagePlus size={22} className="text-[#c9beb2]" />
-              <p className="max-w-[240px] px-4 text-[11px] text-muted">Upload a customer/sample photo, or pick one from the catalogue, then search for visually similar designs.</p>
+
+            {querySrc ? (
+              <div className="mt-3.5 rounded-2xl border border-slate-200 bg-slate-50 p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="truncate font-mono text-[11px] font-bold text-slate-800">{queryLabel}</span>
+                  <div className="flex items-center gap-1.5">
+                    {useBackendRag && (
+                      <button
+                        type="button"
+                        onClick={() => setCropMode((c) => !c)}
+                        className={`${btnSmall} ${cropMode ? '!border-orange-500 !bg-orange-50 !text-orange-700' : ''}`}
+                        title="Draw a box around a specific motif to match just that region"
+                      >
+                        <Crop size={12} /> {cropMode ? 'Drag on image…' : cropBox ? 'Adjust crop' : 'Focus on motif'}
+                      </button>
+                    )}
+                    {cropBox && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCropBox(null)
+                          setCropMode(false)
+                        }}
+                        className={btnSmall}
+                        title="Reset crop to full photo"
+                      >
+                        <RotateCcw size={12} /> Reset
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      aria-label="Remove query photo"
+                      onClick={() => {
+                        setQueryFile(null)
+                        setQuerySrc('')
+                        setQueryLabel('')
+                        setPickModelNo('')
+                        setCropBox(null)
+                        setCropMode(false)
+                        setResults(null)
+                        setQueryMeta(null)
+                      }}
+                      className={btnSmall}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-center overflow-hidden rounded-xl bg-white p-2">
+                  <div
+                    className={`relative inline-block select-none ${cropMode ? 'cursor-crosshair' : ''}`}
+                    onPointerDown={onCropPointerDown}
+                    onPointerMove={onCropPointerMove}
+                    onPointerUp={onCropPointerUp}
+                  >
+                    <img
+                      ref={cropImgRef}
+                      src={querySrc}
+                      alt="Query photograph"
+                      draggable={false}
+                      className="max-h-[260px] w-auto max-w-full rounded-lg object-contain"
+                    />
+                    {visibleCrop && (
+                      <div
+                        className="pointer-events-none absolute border-2 border-orange-500 bg-orange-500/15 shadow-[0_0_0_9999px_rgba(15,23,42,0.38)]"
+                        style={{
+                          left: `${visibleCrop[0] * 100}%`,
+                          top: `${visibleCrop[1] * 100}%`,
+                          width: `${visibleCrop[2] * 100}%`,
+                          height: `${visibleCrop[3] * 100}%`,
+                        }}
+                      />
+                    )}
+                  </div>
+                </div>
+                {cropMode && (
+                  <p className="mt-2 text-center text-[11px] font-medium text-orange-700">
+                    Click and drag a box around the motif or border you want to match.
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault()
+                  setDragOver(true)
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault()
+                  setDragOver(false)
+                  handleFiles(e.dataTransfer.files)
+                }}
+                onClick={() => fileRef.current?.click()}
+                className={`mt-3.5 flex aspect-[2.1] cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed text-center transition ${
+                  dragOver ? 'border-orange-500 bg-orange-50' : 'border-slate-300 bg-slate-50 hover:border-slate-400'
+                }`}
+              >
+                <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-white text-orange-600 shadow-sm ring-1 ring-slate-200">
+                  <ImagePlus size={19} />
+                </div>
+                <p className="max-w-[280px] px-4 text-[12px] leading-relaxed text-slate-500">
+                  Drag &amp; drop a customer photo here, or click to browse
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* Natural language prompt */}
+          {useBackendRag && (
+            <div className="mt-4 border-t border-slate-100 pt-4">
+              <Field label="Describe the design (optional)">
+                <div className="flex gap-2">
+                  <input
+                    className={inputCls}
+                    value={textQuery}
+                    onChange={(e) => setTextQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        runSearch()
+                      }
+                    }}
+                    placeholder="e.g. gold peacock zardozi border under ₹3000…"
+                  />
+                  {textQuery && (
+                    <button type="button" onClick={() => setTextQuery('')} aria-label="Clear text prompt" className={btnSmall}>
+                      <X size={13} />
+                    </button>
+                  )}
+                </div>
+              </Field>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {SAMPLE_PROMPTS.map((sp) => (
+                  <button
+                    key={sp}
+                    type="button"
+                    onClick={() => {
+                      setTextQuery(sp)
+                      runSearch(sp)
+                    }}
+                    className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[10.5px] font-medium text-slate-600 transition hover:border-orange-300 hover:bg-orange-50 hover:text-orange-700"
+                  >
+                    {sp}
+                  </button>
+                ))}
+              </div>
             </div>
           )}
-          <div className="mt-4 grid grid-cols-2 gap-3">
-            <Field label="Compare against">
-              <select className={inputCls} value={allPhotos ? 'all' : 'cover'} onChange={(e) => setAllPhotos(e.target.value === 'all')}>
-                <option value="all">All photographs</option><option value="cover">Cover photo only</option>
-              </select>
-            </Field>
-            <Field label="Show top">
-              <select className={inputCls} value={topK} onChange={(e) => setTopK(e.target.value)}>
-                {[8, 12, 24, 48].map((n) => <option key={n} value={n}>{n} matches</option>)}
-              </select>
-            </Field>
-          </div>
-          <button className={`${btnPrimary} mt-4 w-full justify-center !h-11`} disabled={!!busy} onClick={runSearch}>
-            {busy ? <><Loader2 size={15} className="animate-spin" /> Working…</> : <><Sparkles size={15} /> Search similar designs</>}
+
+          {/* Simple Search Focus & Filters */}
+          {useBackendRag && (
+            <div className="mt-4 space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5">
+              <div>
+                <span className="lbl">Search focus</span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {PRESET_OPTIONS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setPreset(p.id)}
+                      className={`rounded-xl border px-2 py-2 text-center transition ${
+                        preset === p.id
+                          ? 'border-slate-900 bg-slate-900 text-white shadow-sm'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                      }`}
+                    >
+                      <span className="block text-[11.5px] font-semibold">{p.label}</span>
+                      <span className={`mt-0.5 block text-[9.5px] ${preset === p.id ? 'text-slate-300' : 'text-slate-500'}`}>
+                        {p.hint}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <button type="button" onClick={() => setShowFilters((s) => !s)} className={btnSmall}>
+                  <Filter size={12} /> Filters {activeFilterCount > 0 ? `(${activeFilterCount})` : ''}
+                  <ChevronDown size={12} className={`transition-transform ${showFilters ? 'rotate-180' : ''}`} />
+                </button>
+                <button type="button" onClick={() => setShowEngineSettings((s) => !s)} className={btnSmall}>
+                  <SlidersHorizontal size={12} /> Engine Options
+                  <ChevronDown size={12} className={`transition-transform ${showEngineSettings ? 'rotate-180' : ''}`} />
+                </button>
+              </div>
+
+              {showFilters && (
+                <div className="space-y-3 border-t border-slate-200 pt-3">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <Field label="Category">
+                      <select className={inputCls} value={filterCategory} onChange={(e) => setFilterCategory(e.target.value)}>
+                        <option value="">All categories</option>
+                        {categoriesList.map((c) => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field label="Maker">
+                      <select className={inputCls} value={filterMaker} onChange={(e) => setFilterMaker(e.target.value)}>
+                        <option value="">All makers</option>
+                        {makersList.map((mk) => (
+                          <option key={mk} value={mk}>{mk}</option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field label="Min cost (₹)">
+                      <input className={inputCls} type="number" min="0" value={minCost} onChange={(e) => setMinCost(e.target.value)} placeholder="0" />
+                    </Field>
+                    <Field label="Max cost (₹)">
+                      <input className={inputCls} type="number" min="0" value={maxCost} onChange={(e) => setMaxCost(e.target.value)} placeholder="Any" />
+                    </Field>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <Field label={`Minimum match: ${minMatchPct}%`}>
+                      <input
+                        type="range"
+                        min="0"
+                        max="85"
+                        step="5"
+                        value={minMatchPct}
+                        onChange={(e) => setMinMatchPct(Number(e.target.value))}
+                        className="mt-2 w-full accent-orange-600"
+                      />
+                    </Field>
+                    <Field label="Max results">
+                      <select className={inputCls} value={topK} onChange={(e) => setTopK(e.target.value)}>
+                        {[8, 12, 24, 48].map((n) => (
+                          <option key={n} value={n}>{n} matches</option>
+                        ))}
+                      </select>
+                    </Field>
+                  </div>
+                </div>
+              )}
+
+              {showEngineSettings && (
+                <div className="space-y-3 border-t border-slate-200 pt-3">
+                  <div className="flex flex-wrap gap-4">
+                    <label className="flex cursor-pointer items-center gap-2 text-[11.5px] font-medium text-slate-700">
+                      <input
+                        type="checkbox"
+                        className="inp-check"
+                        checked={rerank}
+                        disabled={!ragInfo?.gemini_api_key_set}
+                        onChange={(e) => setRerank(e.target.checked)}
+                      />
+                      AI Vision Re-rank &amp; Explain
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-[11.5px] font-medium text-slate-700">
+                      <input
+                        type="checkbox"
+                        className="inp-check"
+                        checked={smartQuery}
+                        onChange={(e) => setSmartQuery(e.target.checked)}
+                      />
+                      Smart query expansion
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-[11.5px] font-medium text-slate-700">
+                      <input
+                        type="checkbox"
+                        className="inp-check"
+                        checked={extractOnIndex}
+                        onChange={(e) => setExtractOnIndex(e.target.checked)}
+                      />
+                      Extract craft tags when indexing
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <Field label="Runtime">
+                      <select className={inputCls} value={searchBackend} onChange={(e) => setSearchBackend(e.target.value)}>
+                        <option value="auto">Auto</option>
+                        <option value="rag" disabled={!backendOnline}>Server AI</option>
+                        <option value="browser">Browser</option>
+                      </select>
+                    </Field>
+                    <Field label="Vector DB">
+                      <select className={inputCls} value={vectorStore} onChange={(e) => setVectorStore(e.target.value)}>
+                        <option value="chroma">ChromaDB</option>
+                        <option value="faiss">FAISS</option>
+                      </select>
+                    </Field>
+                    <Field label="Signal mode">
+                      <select className={inputCls} value={ragMode} onChange={(e) => setRagMode(e.target.value)}>
+                        <option value="hybrid">Hybrid</option>
+                        <option value="openclip">Visual Only</option>
+                        <option value="multivector_llm">Semantic</option>
+                      </select>
+                    </Field>
+                    <Field label="Vision LLM">
+                      <select className={inputCls} value={llmProvider} onChange={(e) => setLlmProvider(e.target.value)}>
+                        <option value="gemini">Gemini</option>
+                        {ragInfo?.xai_api_key_set && <option value="grok">Grok</option>}
+                      </select>
+                    </Field>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!useBackendRag && (
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              <Field label="Photo scope">
+                <select className={inputCls} value={allPhotos ? 'all' : 'cover'} onChange={(e) => setAllPhotos(e.target.value === 'all')}>
+                  <option value="all">All photographs</option>
+                  <option value="cover">Cover photo only</option>
+                </select>
+              </Field>
+              <Field label="Max results">
+                <select className={inputCls} value={topK} onChange={(e) => setTopK(e.target.value)}>
+                  {[8, 12, 24, 48].map((n) => (
+                    <option key={n} value={n}>{n} matches</option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+          )}
+
+          <button type="button" className={`${btnPrimary} mt-4 w-full justify-center !h-11`} disabled={!!busy} onClick={() => runSearch()}>
+            {busy ? (
+              <>
+                <Loader2 size={15} className="animate-spin" /> Searching…
+              </>
+            ) : (
+              <>
+                <Sparkles size={15} /> Find Matching Designs
+              </>
+            )}
           </button>
+
           {busy && (
-            <div className="mt-3">
-              <p className="truncate text-[10px] text-muted">{busy} {progressText}</p>
-              <button className={`${btnGhost} mt-2`} onClick={() => { cancelRef.current = true }}><Square size={12} /> Stop</button>
+            <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+              <p className="truncate text-[11.5px] font-medium text-slate-700">
+                {busy} {progressText}
+              </p>
+              {!useBackendRag && (
+                <button type="button" className={`${btnSmall} mt-2`} onClick={() => { cancelRef.current = true }}>
+                  <Square size={12} /> Stop
+                </button>
+              )}
             </div>
           )}
         </section>
 
+        {/* Right Results Panel */}
         <section>
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-display text-[18px]">{queryLabel?.match(/YN-\d+/i) ? `Similar to ${queryLabel.match(/YN-\d+/i)[0].toUpperCase()}` : '2 · Matching photographs'}</h2>
-            <span className="flex items-center gap-2">
-              {results?.length > 0 && <button className={btnGhost} style={{ height: 32 }} onClick={() => exportRowsToExcel(results.map((r, i) => ({ Rank: i + 1, 'Model No': r.model.modelNo, 'Design Name': r.model.name, Category: r.model.category, Maker: r.model.maker, Cost: r.model.cost, 'Match %': r.pct, Engine: r.engine === 'histogram' ? 'Colour histogram (offline fallback)' : `${r.engine} (inbuilt)`, Photo: r.src })), 'AI Similarity Results', 'yindu-similarity-results.xlsx')}><Download size={13} /> Export Results</button>}
-              {results && <Badge tone={usedEngine === 'histogram' ? 'gold' : 'sage'}>{usedEngine === 'histogram' ? 'Colour-histogram fallback' : `${usedEngine} ranking`}</Badge>}
+          <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display text-[19px] text-slate-900">
+              {queryLabel?.match(/YN-\d+/i) ? `Similar to ${queryLabel.match(/YN-\d+/i)[0].toUpperCase()}` : '2 · Matching Designs'}
+            </h2>
+            <span className="flex flex-wrap items-center gap-2">
+              {results?.length > 0 && useBackendRag && !wasReranked && ragInfo?.gemini_api_key_set && (
+                <button
+                  type="button"
+                  className={btnSmall}
+                  disabled={!!busy}
+                  onClick={() => runSearch(undefined, true)}
+                  title="Use Vision AI to visually re-rank the top matches and explain why each matches"
+                >
+                  <Wand2 size={13} className="text-orange-600" /> AI Explain Matches
+                </button>
+              )}
+              {results?.length > 0 && (
+                <button
+                  type="button"
+                  className={btnSmall}
+                  onClick={() =>
+                    exportRowsToExcel(
+                      results.map((r, i) => ({
+                        Rank: i + 1,
+                        'Model No': r.model.modelNo,
+                        'Design Name': r.model.name,
+                        Category: r.model.aiMetadata?.category || r.model.category,
+                        Maker: r.model.maker,
+                        Cost: r.model.cost,
+                        'Match %': r.pct,
+                        'AI Match Reason': r.matchReason || '',
+                        Photo: r.src,
+                      })),
+                      'AI Similarity Results',
+                      'yindu-similarity-results.xlsx',
+                    )
+                  }
+                >
+                  <Download size={13} /> Export
+                </button>
+              )}
+              {results && (
+                <Badge tone={usedEngine === 'histogram' ? 'gold' : 'sage'} dot>
+                  {usedEngine === 'histogram' ? 'Color fallback' : `${results.length} found`}
+                  {searchTiming?.total != null ? ` · ${searchTiming.total}ms` : ''}
+                </Badge>
+              )}
             </span>
           </div>
-          {results === null ? (
-            <EmptyState icon={Search} title="No search yet" sub="Pick a photo on the left and run the search. Unembedded catalogue photos are embedded on the fly (once) and stored for future searches." />
-          ) : results.length === 0 ? (
-            <EmptyState icon={TriangleAlert} title="No matches found" sub="Try a sharper/closer photo, or index more of the catalogue first." />
-          ) : (
-            <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
-              {results.map((r, i) => (
-                <article key={`${r.model.id}-${r.src}`} className="product-card group animate-in" style={{ animationDelay: `${i * 45}ms` }}>
-                  <div className="relative aspect-[1.35] overflow-hidden bg-[#efe9e0]">
-                    <img src={r.src} alt={r.model.name} loading="lazy" className="h-full w-full object-cover transition duration-700 group-hover:scale-[1.05]" />
-                    <span className="absolute left-2.5 top-2.5 rounded-full bg-ink/75 px-2 py-1 font-mono text-[9px] font-semibold text-white">{r.pct}% match</span>
-                    <span className="absolute bottom-2.5 left-2.5 rounded-md bg-[#fbf8f2]/90 px-2 py-1 font-mono text-[9px] text-[#60574e]">{r.model.modelNo}</span>
+
+          {(queryAnalysis?.raw_query || queryMeta) && (
+            <div className="panel mb-4 space-y-2 p-4">
+              {queryAnalysis?.raw_query && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                  <Badge tone="blue" dot>
+                    Query Understood
+                  </Badge>
+                  {queryAnalysis.visual_query && queryAnalysis.visual_query !== queryAnalysis.raw_query && (
+                    <span className="text-slate-600">
+                      Looking for <strong className="text-slate-900">“{queryAnalysis.visual_query}”</strong>
+                    </span>
+                  )}
+                  {queryAnalysis.filters?.category && <Badge tone="clay">Category: {queryAnalysis.filters.category}</Badge>}
+                  {queryAnalysis.filters?.max_cost != null && <Badge tone="gold">Under ₹{queryAnalysis.filters.max_cost}</Badge>}
+                  {queryAnalysis.filters?.min_cost != null && <Badge tone="gold">From ₹{queryAnalysis.filters.min_cost}</Badge>}
+                  {(queryAnalysis.filters?.colors || []).map((c) => (
+                    <Badge key={c} tone="stone">{c}</Badge>
+                  ))}
+                  {(queryAnalysis.filters?.motifs || []).map((m) => (
+                    <Badge key={m} tone="blue">{m}</Badge>
+                  ))}
+                </div>
+              )}
+
+              {queryMeta && (
+                <div className="border-t border-slate-100 pt-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge tone="clay" dot>
+                      Detected in Photo
+                    </Badge>
+                    {queryMeta.work_type && <span className="text-[12px] font-semibold text-slate-900">{queryMeta.work_type}</span>}
+                    {(queryMeta.colors || []).map((c) => (
+                      <Badge key={c} tone="stone">{c}</Badge>
+                    ))}
+                    {(queryMeta.motifs || []).map((m) => (
+                      <Badge key={m} tone="blue">{m}</Badge>
+                    ))}
                   </div>
-                  <div className="px-3.5 pb-3.5 pt-3">
-                    <h3 className="truncate text-[11px] font-semibold">{r.model.name}</h3>
-                    <div className="mt-1 truncate text-[9px] text-muted">{r.model.category} · {r.model.maker || '—'} · {fmtINR(r.model.cost)}</div>
-                    <div className="mt-2.5 flex gap-1.5">
-                      <button className={btnGhost} style={{ height: 30, fontSize: 10, padding: '0 10px' }} onClick={() => go('catalogue', { openModelNo: r.model.modelNo })}>Open model</button>
-                      <button className={btnGhost} style={{ height: 30, fontSize: 10, padding: '0 10px' }} onClick={() => { setQuerySrc(r.src); setQueryLabel(`${r.model.modelNo} — ${r.model.name}`); setResults(null) }}>Use as query</button>
-                    </div>
-                  </div>
-                </article>
-              ))}
+                  {queryMeta.description && <p className="mt-1.5 text-[12px] text-slate-600">{queryMeta.description}</p>}
+                </div>
+              )}
             </div>
           )}
-          <p className="mt-4 text-[10px] leading-relaxed text-muted">
-            Embeddings generated by the inbuilt model are stored in this browser (localStorage cache) and reused instantly. For 10k–100k photos, move the same vectors (512-dim CLIP or 384-dim DINOv2) to PostgreSQL/pgvector behind the FastAPI service in <span className="font-mono">backend/</span> — the frontend contract stays identical.
-          </p>
+
+          {results === null ? (
+            <EmptyState
+              icon={Sparkles}
+              title="Ready to search"
+              sub="Upload a sample photo, pick an existing model, or type a craft description on the left and click Find Matching Designs."
+            />
+          ) : results.length === 0 ? (
+            <EmptyState icon={TriangleAlert} title="No matches found" sub="Try clearing filters, lowering the minimum match %, or clicking Update AI Index above." />
+          ) : (
+            <div className="grid grid-cols-2 gap-3.5 md:grid-cols-3">
+              {results.map((r, i) => {
+                const aiMeta = r.model.aiMetadata || {}
+                const tierLabel = r.pct >= 90 ? 'Same Product' : r.pct >= 74 ? 'Close Match' : 'Similar'
+                const tierTone =
+                  r.pct >= 90
+                    ? 'bg-emerald-100/95 text-emerald-800'
+                    : r.pct >= 74
+                      ? 'bg-sky-100/95 text-sky-800'
+                      : 'bg-white/95 text-slate-700'
+
+                const openResultModel = () => go('model-detail', { modelNo: r.model.modelNo, model: r.model })
+
+                return (
+                  <article
+                    key={`${r.model.id}-${r.src}-${i}`}
+                    className="product-card group animate-in cursor-pointer"
+                    style={{ animationDelay: `${i * 25}ms` }}
+                    onClick={openResultModel}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault()
+                        openResultModel()
+                      }
+                    }}
+                    tabIndex={0}
+                  >
+                    <div className="relative flex aspect-[4/4.2] items-center justify-center overflow-hidden bg-slate-50 p-2">
+                      <img src={r.src} alt={r.model.name} loading="lazy" className="h-full w-full rounded-lg object-contain transition duration-500 group-hover:scale-[1.03]" />
+                      <span className="absolute left-2.5 top-2.5 rounded-full bg-slate-900/85 px-2.5 py-1 font-mono text-[10.5px] font-bold text-white shadow-sm backdrop-blur-sm tabular-nums">
+                        #{i + 1} · {r.pct}%
+                      </span>
+                      <span className={`absolute right-2.5 top-2.5 rounded-full px-2 py-0.5 text-[10px] font-bold shadow-sm backdrop-blur-sm ${tierTone}`}>
+                        {tierLabel}
+                      </span>
+                      <span className="absolute bottom-2.5 left-2.5 rounded-lg bg-white/95 px-2 py-0.5 font-mono text-[10.5px] font-bold text-slate-900 shadow-sm backdrop-blur-sm">
+                        {r.model.modelNo}
+                      </span>
+                    </div>
+
+                    <div className="px-3.5 pb-3.5 pt-3">
+                      <h3 className="truncate text-[13px] font-semibold text-slate-900 group-hover:text-orange-600">{aiMeta.name || r.model.name}</h3>
+                      <div className="mt-0.5 truncate text-[11px] text-slate-500">
+                        {aiMeta.category || r.model.category} · <span className="font-mono font-bold text-slate-900">{fmtINR(r.model.cost)}</span>
+                      </div>
+
+                      {r.matchReason && (
+                        <p className="mt-2 rounded-lg border border-orange-200/80 bg-orange-50/70 px-2.5 py-1.5 text-[11px] leading-snug text-slate-700">
+                          {r.matchReason}
+                        </p>
+                      )}
+
+                      {(r.matchedAttrs?.length > 0 || aiMeta.motifs?.length > 0) && (
+                        <div className="mt-2 flex flex-wrap gap-1">
+                          {(r.matchedAttrs?.length ? r.matchedAttrs : aiMeta.motifs || []).slice(0, 3).map((tag) => (
+                            <span key={tag} className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="mt-3 flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          className={btnSmall}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setCompareIdx(i)
+                          }}
+                          title="Compare query & matched design side by side"
+                        >
+                          <Columns2 size={12} /> Compare
+                        </button>
+                        <button
+                          type="button"
+                          className={btnSmall}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setQueryFile(null)
+                            setQuerySrc(r.src)
+                            setQueryLabel(`${r.model.modelNo} — ${aiMeta.name || r.model.name}`)
+                            setPickModelNo(r.model.modelNo)
+                            setCropBox(null)
+                            setCropMode(false)
+                            setResults(null)
+                            setQueryMeta(null)
+                            setQueryAnalysis(null)
+                          }}
+                        >
+                          Find Similar
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                )
+              })}
+            </div>
+          )}
         </section>
       </div>
+
+      {compareIdx >= 0 && results?.[compareIdx] && (() => {
+        const cur = results[compareIdx]
+        const aiMeta = cur.model.aiMetadata || {}
+        const photos = cur.model.photos?.length ? cur.model.photos : [cur.src]
+        return (
+          <Modal
+            wide
+            title={`Match #${compareIdx + 1} · Model ${cur.model.modelNo} (${cur.pct}%)`}
+            sub={aiMeta.name || cur.model.name}
+            onClose={() => setCompareIdx(-1)}
+          >
+            <div className="grid gap-4 md:grid-cols-2">
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3">
+                <div className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-500">Your Query</div>
+                {querySrc ? (
+                  <img src={querySrc} alt="Query" className="mx-auto max-h-[260px] rounded-xl object-contain" />
+                ) : (
+                  <div className="flex h-[200px] items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white p-4 text-center text-[13px] font-medium text-slate-700">
+                    “{textQuery || 'Filter query'}”
+                  </div>
+                )}
+                {queryMeta?.description && (
+                  <p className="mt-2.5 text-[11.5px] leading-relaxed text-slate-600">{queryMeta.description}</p>
+                )}
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Matched Design ({cur.model.modelNo})</span>
+                  <Badge tone="sage">{cur.pct}% match</Badge>
+                </div>
+                <img src={cur.src} alt={cur.model.name} className="mx-auto max-h-[260px] rounded-xl object-contain" />
+                {photos.length > 1 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {photos.map((pUrl, idx) => (
+                      <img key={idx} src={pUrl} alt="" className="h-10 w-10 rounded-lg border border-slate-200 bg-white object-contain p-0.5" />
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {cur.matchReason && (
+              <div className="mt-3 rounded-xl border border-orange-200 bg-orange-50/70 px-3.5 py-2.5 text-[12px] text-slate-800">
+                <strong className="text-orange-700">Why it matches: </strong>
+                {cur.matchReason}
+              </div>
+            )}
+
+            <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              {[
+                ['Shape Match', cur.dinov2Score],
+                ['Visual Style', cur.openclipScore],
+                ['Craft & Tags', cur.metadataScore],
+                ['AI Vision Score', cur.llmScore],
+              ].map(([lbl, val]) => (
+                <div key={lbl} className="rounded-xl border border-slate-200 bg-white px-3 py-2">
+                  <div className="text-[10px] font-bold uppercase text-slate-500">{lbl}</div>
+                  <div className="mt-0.5 font-mono text-[14px] font-bold text-slate-900">
+                    {val != null && Number(val) > 0 ? `${Math.round(Number(val) * 100)}%` : '—'}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  className={btnSmall}
+                  disabled={compareIdx <= 0}
+                  onClick={() => setCompareIdx((i) => Math.max(0, i - 1))}
+                >
+                  <ChevronLeft size={13} /> Prev
+                </button>
+                <button
+                  type="button"
+                  className={btnSmall}
+                  disabled={compareIdx >= results.length - 1}
+                  onClick={() => setCompareIdx((i) => Math.min(results.length - 1, i + 1))}
+                >
+                  Next <ChevronRight size={13} />
+                </button>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  className={btnGhost}
+                  onClick={() => {
+                    setCompareIdx(-1)
+                    setQueryFile(null)
+                    setQuerySrc(cur.src)
+                    setQueryLabel(`${cur.model.modelNo} — ${aiMeta.name || cur.model.name}`)
+                    setPickModelNo(cur.model.modelNo)
+                    setResults(null)
+                  }}
+                >
+                  Use as query
+                </button>
+                <button
+                  type="button"
+                  className={btnPrimary}
+                  onClick={() => {
+                    setCompareIdx(-1)
+                    go('model-detail', { modelNo: cur.model.modelNo, model: cur.model })
+                  }}
+                >
+                  Open Model {cur.model.modelNo}
+                </button>
+              </div>
+            </div>
+          </Modal>
+        )
+      })()}
     </>
   )
 }

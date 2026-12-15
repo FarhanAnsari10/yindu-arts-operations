@@ -53,9 +53,14 @@ Set `API_KEY` before exposing the service beyond a trusted local network. When s
 | `GET` | `/api/photos` | List/index photo status |
 | `POST` | `/api/photos/index` | Generate missing embeddings, or all embeddings with `{"force": true}` |
 | `POST` | `/api/search/image` | Upload a query image and get cosine-ranked matches |
+| `GET` | `/api/rag/status` | LangChain MultiVectorRetriever status (ChromaDB, FAISS, OpenCLIP, Gemini, Grok) |
+| `POST` | `/api/ai/extract-metadata` | Extract structured craft/material metadata from an image using Gemini or Grok Vision |
+| `POST` | `/api/rag/index` | Index models into LangChain MultiVectorRetriever (ChromaDB or FAISS) |
+| `POST` | `/api/rag/search` | Hybrid MultiVector search (image + text) across OpenCLIP & `gemini-embedding-001` |
 | `GET` | `/api/qr/{qr_id}` | Resolve a scanned QR ID or model number |
 | `GET` | `/api/models/{model_no}/qr.png` | Download the generated QR PNG |
 | `POST` | `/api/excel/import?skip_duplicates=true` | Import every worksheet; report duplicates, unmatched model numbers, and empty rows |
+| `POST` | `/api/catalogue/import-excel` | Import a model photo `.xlsx` workbook (extracts embedded images anchored to model rows) |
 | `GET` | `/api/excel/records?field=order_date&from=YYYY-MM-DD&to=YYYY-MM-DD` | Exact or inclusive date-range search across recognised date columns |
 | `GET` | `/api/excel/export` | Download filtered Excel records |
 
@@ -72,3 +77,17 @@ Set `API_KEY` before exposing the service beyond a trusted local network. When s
 | `APP_URL` | `http://127.0.0.1:5173` | Frontend base used in QR payloads |
 | `API_KEY` | unset | Shared-secret protection for `/api/...` routes |
 | `EMBED_ON_UPLOAD` | `true` | Embed photos during upload/index |
+| `CLOUDINARY_URL` | unset | Optional (`cloudinary://key:secret@cloud`) — stores photos on Cloudinary CDN instead of local disk |
+| `CLOUDINARY_FOLDER` | `yindu-arts/models` | Cloudinary folder prefix when `CLOUDINARY_URL` is configured |
+| `GEMINI_API_KEY` | unset | Google AI Studio key for Gemini Vision metadata + `gemini-embedding-001` |
+| `XAI_API_KEY` | unset | Optional xAI Grok API key for testing Vision metadata extraction |
+| `METADATA_LLM` | `gemini` | `gemini`, `grok`, or `auto` |
+| `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Gemini text/metadata embedding model |
+| `VECTOR_STORE` | `chroma` | LangChain vector store (`chroma` or `faiss`) |
+
+## Bulk-import Excel model photo workbooks
+
+```bash
+cd backend
+python import_excels.py ../excel
+```

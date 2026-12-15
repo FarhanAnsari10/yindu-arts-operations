@@ -1,5 +1,34 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { makeQrId, seedDB } from './seed.js'
+import {
+  apiAddModelPhotos,
+  apiChangePassword,
+  apiCreateModel,
+  apiCreateUser,
+  apiDeleteExcelBatch,
+  apiDeleteModel,
+  apiDisable2fa,
+  apiDownloadModelsExcel,
+  apiEnable2fa,
+  apiFetchAllModels,
+  apiFetchExcelBatches,
+  apiFetchExcelRecords,
+  apiFetchUsers,
+  apiGetMe,
+  apiHealth,
+  apiImportExcelBulk,
+  apiLogin,
+  apiLogout,
+  apiLogoutAll,
+  apiRegenerateBackupCodes,
+  apiSetup2fa,
+  apiUpdateModel,
+  apiUpdateUser,
+  apiVerifyLogin2fa,
+  setAuthToken,
+  setUnauthorizedHandler,
+} from './api.js'
+import { exportModelsToExcel } from './excel.js'
+import { makeQrId, nextModelNo, seedDB } from './seed.js'
 
 const KEY = 'yindu-arts-erp-v1'
 const Ctx = createContext(null)
@@ -27,7 +56,8 @@ export const PERMISSIONS = {
   admin: ['catalogue:write', 'orders:write', 'dispatch:write', 'excel:import', 'reports:export'],
   employee: ['catalogue:write'],
 }
-export const can = (user, perm) => !!user && (PERMISSIONS[user.role] || []).includes(perm)
+export const can = (user, perm) =>
+  !!user && ((Array.isArray(user.permissions) ? user.permissions : PERMISSIONS[user.role]) || []).includes(perm)
 
 export const dispatchedQty = (orderId, dispatches) => dispatches.filter((d) => d.orderId === orderId).reduce((s, d) => s + Number(d.qty || 0), 0)
 export function orderStatus(order, dispatches) {
@@ -42,10 +72,15 @@ function loadDB() {
     const raw = localStorage.getItem(KEY)
     if (raw) {
       const parsed = JSON.parse(raw)
-      if (parsed && parsed.models && parsed.users) {
-        // Forward migrations for demo data (reference-page alignment additions)
+      if (parsed && parsed.models) {
         const fresh = seedDB()
-        for (const m of fresh.models) if (!parsed.models.some((x) => x.modelNo === m.modelNo)) parsed.models.unshift(m)
+        // Never trust client-cached users or currentUserId; auth is server-verified.
+        parsed.users = []
+        delete parsed.currentUserId
+        // Remove any legacy internet demo models (picsum.photos) so only Excel / local models appear
+        parsed.models = parsed.models.filter(
+          (m) => !(m.photos || []).some((p) => String(p).includes('picsum.photos')),
+        )
         parsed.settings = { ...fresh.settings, ...(parsed.settings || {}) }
         if (['YINDU ARTS YGR COMPANY', 'Yindu Arts', 'YINDU ARTS'].includes(parsed.settings.company)) parsed.settings.company = fresh.settings.company
         delete parsed.settings.tagline
@@ -59,11 +94,28 @@ function loadDB() {
 
 export function StoreProvider({ children }) {
   const [db, setDb] = useState(loadDB)
+  const [currentUser, setCurrentUser] = useState(null)
+  const [authReady, setAuthReady] = useState(false)
+  const [backend, setBackend] = useState({ status: 'checking', ai: null, storage: null, database: '' })
+  const [excelMeta, setExcelMeta] = useState({
+    total: 0,
+    unmatchedCount: 0,
+    batches: [],
+    facets: { source_files: [], sheets: [], customers: [], statuses: [], categories: [], date_fields: [] },
+  })
   const [toast, setToast] = useState('')
   const toastTimer = useRef(null)
 
   useEffect(() => {
-    try { localStorage.setItem(KEY, JSON.stringify(db)) }
+    try {
+      const toSave = {
+        ...db,
+        users: [],
+        models: db.models.filter((m) => !m.fromBackend),
+        excelRecords: db.excelRecords.filter((r) => !r.fromBackend),
+      }
+      localStorage.setItem(KEY, JSON.stringify(toSave))
+    }
     catch { /* quota (large uploaded photos) — keep in-memory state */ }
   }, [db])
 
@@ -72,8 +124,6 @@ export function StoreProvider({ children }) {
     clearTimeout(toastTimer.current)
     toastTimer.current = setTimeout(() => setToast(''), 3400)
   }, [])
-
-  const currentUser = useMemo(() => db.users.find((u) => u.id === db.currentUserId) || null, [db])
 
   const patch = useCallback((fn, toastMsg) => {
     setDb((prev) => {
@@ -89,31 +139,197 @@ export function StoreProvider({ children }) {
     draft.activity = draft.activity.slice(0, 500)
   }, [])
 
+  const clearAuthState = useCallback(() => {
+    setAuthToken('')
+    setCurrentUser(null)
+    setDb((prev) => ({
+      ...prev,
+      users: [],
+      models: prev.models.filter((m) => !m.fromBackend),
+      excelRecords: prev.excelRecords.filter((r) => !r.fromBackend),
+    }))
+  }, [])
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearAuthState()
+    })
+    return () => setUnauthorizedHandler(null)
+  }, [clearAuthState])
+
+  const refreshExcel = useCallback(async () => {
+    try {
+      const [recRes, batchRes] = await Promise.all([
+        apiFetchExcelRecords({ limit: 500, offset: 0 }),
+        apiFetchExcelBatches(),
+      ])
+      setDb((prev) => ({ ...prev, excelRecords: recRes.items || [] }))
+      setExcelMeta({
+        total: recRes.total_all ?? recRes.total ?? 0,
+        unmatchedCount: recRes.unmatched_count ?? 0,
+        batches: batchRes.items || [],
+        facets: recRes.facets || { source_files: [], sheets: [], customers: [], statuses: [], categories: [], date_fields: [] },
+      })
+    } catch { /* keep existing excel records on transient fetch error */ }
+  }, [])
+
+  const refreshUsers = useCallback(async () => {
+    try {
+      const res = await apiFetchUsers()
+      setDb((prev) => ({ ...prev, users: res.items || [] }))
+    } catch { /* ignore if not authenticated */ }
+  }, [])
+
+  const loadAuthenticatedWorkspace = useCallback(async () => {
+    try {
+      const [models, usersRes] = await Promise.all([apiFetchAllModels(), apiFetchUsers()])
+      setDb((prev) => ({ ...prev, models, users: usersRes.items || [] }))
+    } catch { /* keep existing state on transient error */ }
+    await refreshExcel()
+  }, [refreshExcel])
+
+  const refreshBackend = useCallback(async () => {
+    const h = await apiHealth()
+    if (!h.ok) {
+      setBackend({ status: 'offline', ai: null, storage: null, database: '' })
+      setAuthReady(true)
+      return false
+    }
+    setBackend({
+      status: 'online',
+      ai: h.data?.ai || null,
+      rag: h.data?.rag || null,
+      storage: h.data?.storage || null,
+      database: h.data?.database || '',
+    })
+    try {
+      const me = await apiGetMe()
+      if (me?.user) {
+        setCurrentUser(me.user)
+        await loadAuthenticatedWorkspace()
+      } else {
+        clearAuthState()
+      }
+    } catch {
+      clearAuthState()
+    } finally {
+      setAuthReady(true)
+    }
+    return true
+  }, [loadAuthenticatedWorkspace, clearAuthState])
+
+  useEffect(() => {
+    refreshBackend()
+  }, [refreshBackend])
+
+  const excelCount = backend.status === 'online' ? excelMeta.total : db.excelRecords.length
+
   const api = useMemo(() => ({
-    db, currentUser, toast, showToast, setToast,
+    db, backend, authReady, refreshBackend, refreshExcel, refreshUsers, excelMeta, excelCount, currentUser, toast, showToast, setToast,
     can: (perm) => can(currentUser, perm),
     isOwner: currentUser?.role === 'owner',
 
-    login(userId, pin) {
-      const u = db.users.find((x) => x.id === userId)
-      if (!u || !u.active) return 'This account is inactive.'
-      if (pin && u.pin && pin !== u.pin) return 'Incorrect PIN. Demo PIN is 1234 for all seeded accounts.'
-      patch((d) => { d.currentUserId = userId; log(d, u, 'Signed in', `${u.name} (${u.role})`) })
-      return ''
+    async login(username, password) {
+      const res = await apiLogin(username, password)
+      if (res.requires_2fa) {
+        return {
+          ok: false,
+          requires2fa: true,
+          challengeToken: res.challenge_token,
+          userHint: res.user_hint || null,
+        }
+      }
+      setCurrentUser(res.user)
+      patch((d) => { log(d, res.user, 'Signed in', `${res.user.name} (${res.user.role})`) })
+      await loadAuthenticatedWorkspace()
+      return { ok: true, user: res.user }
     },
-    logout() { patch((d) => { d.currentUserId = null }) },
+    async verify2fa(challengeToken, code) {
+      const res = await apiVerifyLogin2fa(challengeToken, code)
+      setCurrentUser(res.user)
+      patch((d) => {
+        log(d, res.user, 'Signed in (2FA)', `${res.user.name} (${res.used_backup_code ? 'backup code' : 'Google Authenticator'})`)
+      })
+      await loadAuthenticatedWorkspace()
+      return { ok: true, user: res.user, usedBackupCode: !!res.used_backup_code }
+    },
+    async logout() {
+      await apiLogout()
+      clearAuthState()
+    },
+    async logoutAll() {
+      await apiLogoutAll()
+      clearAuthState()
+      showToast('Signed out of all devices')
+    },
+    async refreshMe() {
+      const res = await apiGetMe()
+      if (res?.user) setCurrentUser(res.user)
+      await refreshUsers()
+      return res?.user || null
+    },
+    async changePassword(currentPassword, newPassword) {
+      const res = await apiChangePassword(currentPassword, newPassword)
+      if (res?.user) setCurrentUser(res.user)
+      patch((d) => log(d, currentUser, 'Password changed', 'Account password updated'), 'Password updated')
+      return res
+    },
+    async setup2fa() {
+      return apiSetup2fa()
+    },
+    async enable2fa(currentPassword, code) {
+      const res = await apiEnable2fa(currentPassword, code)
+      if (res?.user) setCurrentUser(res.user)
+      await refreshUsers()
+      patch((d) => log(d, currentUser, '2FA enabled', 'Google Authenticator enabled'), 'Google Authenticator 2FA enabled')
+      return res
+    },
+    async disable2fa(currentPassword, code) {
+      const res = await apiDisable2fa(currentPassword, code)
+      if (res?.user) setCurrentUser(res.user)
+      await refreshUsers()
+      patch((d) => log(d, currentUser, '2FA disabled', 'Google Authenticator disabled'), 'Two-factor authentication disabled')
+      return res
+    },
+    async regenerateBackupCodes(currentPassword, code) {
+      const res = await apiRegenerateBackupCodes(currentPassword, code)
+      if (res?.user) setCurrentUser(res.user)
+      showToast('New recovery backup codes generated')
+      return res
+    },
 
-    addModel(fields, photoSrcs) {
-      let n = 4830 + db.models.length
-      let modelNo = fields.modelNo?.trim() || `YN-${n}`
-      while (db.models.some((m) => m.modelNo === modelNo)) { n += 1; modelNo = `YN-${n}` }
+    async addModel(fields, photoSrcs, rawFiles = []) {
+      const modelNo = fields.modelNo?.trim() || nextModelNo(db.models)
+      let isOnline = backend.status === 'online'
+      if (!isOnline) {
+        const h = await apiHealth()
+        if (h.ok) {
+          isOnline = true
+          setBackend({
+            status: 'online',
+            ai: h.data?.ai || null,
+            rag: h.data?.rag || null,
+            storage: h.data?.storage || null,
+            database: h.data?.database || '',
+          })
+        }
+      }
+      if (isOnline) {
+        const created = await apiCreateModel({ ...fields, modelNo }, rawFiles || [])
+        patch((d) => {
+          d.models = [created, ...d.models.filter((m) => m.modelNo !== created.modelNo)]
+          log(d, currentUser, 'Model registered', `${created.modelNo} · ${created.name} · QR ${created.qrId}`)
+        })
+        return created
+      }
       const baseQr = makeQrId(modelNo)
       const qrId = db.models.some((m) => m.qrId === baseQr) ? `${baseQr}-B` : baseQr
       const model = {
         id: uid('m'), modelNo, name: fields.name, category: fields.category, maker: fields.maker,
         material: fields.material, cost: Number(fields.cost || 0), description: fields.description || '',
-        photos: photoSrcs?.length ? photoSrcs : [`https://picsum.photos/seed/yindu-${modelNo}/700/520`],
-        qrId, createdAt: todayISO(),
+        photos: photoSrcs?.length ? photoSrcs : ['/yindu-arts-logo.png'],
+        photoCount: photoSrcs?.length || 0,
+        qrId, createdAt: todayISO(), createdAtFull: nowISO(),
       }
       patch((d) => {
         d.models.unshift(model)
@@ -121,21 +337,45 @@ export function StoreProvider({ children }) {
       })
       return model
     },
-    updateModel(id, fields) {
+    async updateModel(id, fields) {
+      const target = db.models.find((x) => x.id === id)
+      if (backend.status === 'online' && target?.fromBackend) {
+        const updated = await apiUpdateModel(target.modelNo, fields)
+        patch((d) => {
+          const idx = d.models.findIndex((x) => x.id === id)
+          if (idx >= 0) d.models[idx] = updated
+          log(d, currentUser, 'Model updated', `${updated.modelNo}`)
+        }, 'Model saved')
+        return
+      }
       patch((d) => {
         const m = d.models.find((x) => x.id === id)
         if (m) Object.assign(m, fields)
         log(d, currentUser, 'Model updated', `${m?.modelNo || id}`)
       }, 'Model saved')
     },
-    addModelPhotos(id, srcs) {
+    async addModelPhotos(id, srcs, rawFiles = []) {
+      const target = db.models.find((x) => x.id === id)
+      if (backend.status === 'online' && target?.fromBackend && rawFiles?.length) {
+        const updated = await apiAddModelPhotos(target.modelNo, rawFiles)
+        patch((d) => {
+          const idx = d.models.findIndex((x) => x.id === id)
+          if (idx >= 0) d.models[idx] = updated
+          log(d, currentUser, 'Photos added', `${updated.modelNo} · +${rawFiles.length} photograph(s)`)
+        }, `${rawFiles.length} photograph(s) added`)
+        return
+      }
       patch((d) => {
         const m = d.models.find((x) => x.id === id)
         if (m) m.photos = [...m.photos, ...srcs]
         log(d, currentUser, 'Photos added', `${m?.modelNo} · +${srcs.length} photograph(s)`)
       }, `${srcs.length} photograph(s) added`)
     },
-    deleteModel(id) {
+    async deleteModel(id) {
+      const target = db.models.find((x) => x.id === id)
+      if (backend.status === 'online' && target?.fromBackend) {
+        await apiDeleteModel(target.modelNo)
+      }
       patch((d) => {
         const m = d.models.find((x) => x.id === id)
         d.models = d.models.filter((x) => x.id !== id)
@@ -205,26 +445,81 @@ export function StoreProvider({ children }) {
       }, `${id} ${decision === 'approve' ? 'approved' : 'rejected'}`)
     },
 
-    addUser(fields) {
+    async addUser(fields) {
+      const res = await apiCreateUser(fields)
+      const created = res.user
       patch((d) => {
-        const initials = fields.name.split(' ').map((w) => w[0]).join('').slice(0, 2).toUpperCase()
-        d.users.push({ id: uid('u'), name: fields.name, initials, role: fields.role, pin: fields.pin || '1234', active: true, tint: 'sage', designation: fields.designation || '' })
-        log(d, currentUser, 'User created', `${fields.name} (${fields.role})`)
+        d.users.push(created)
+        log(d, currentUser, 'User created', `${created.name} (@${created.username}, ${created.role})`)
       }, 'User created')
+      return created
     },
-    updateUser(id, fields) {
+    async updateUser(uid, fields) {
+      const res = await apiUpdateUser(uid, fields)
+      const updated = res.user
+      if (currentUser && updated.uid === currentUser.uid) {
+        setCurrentUser((prev) => ({ ...(prev || {}), ...updated }))
+      }
       patch((d) => {
-        const u = d.users.find((x) => x.id === id)
-        if (u) Object.assign(u, fields)
-        log(d, currentUser, 'User updated', `${u?.name || id}`)
+        const idx = d.users.findIndex((x) => x.uid === uid || x.id === uid)
+        if (idx >= 0) d.users[idx] = updated
+        log(d, currentUser, 'User updated', `${updated.name}`)
       }, 'User saved')
+      return updated
     },
 
-    importExcelRecords(records, detail) {
+    async importExcelRecords(records, detail, { skipDuplicates = true, sourceFile = '', onProgress } = {}) {
+      if (backend.status === 'online') {
+        const batchId = uid('batch')
+        const CHUNK = 1000
+        let inserted = 0
+        let duplicateRows = 0
+        let unmatchedRows = 0
+        for (let i = 0; i < records.length; i += CHUNK) {
+          const chunk = records.slice(i, i + CHUNK)
+          const res = await apiImportExcelBulk({
+            sourceFile: sourceFile || chunk[0]?.sourceFile || 'workbook.xlsx',
+            batchId,
+            skipDuplicates,
+            records: chunk,
+          })
+          inserted += res.inserted || 0
+          duplicateRows += res.duplicate_rows || 0
+          unmatchedRows += res.unmatched_rows || 0
+          onProgress?.({
+            done: Math.min(records.length, i + chunk.length),
+            total: records.length,
+            inserted,
+            duplicateRows,
+          })
+        }
+        await refreshExcel()
+        patch(
+          (d) => log(d, currentUser, 'Workbook imported', detail || `${sourceFile} · ${inserted} rows imported`),
+          `${inserted.toLocaleString('en-IN')} record(s) saved to database`,
+        )
+        return { inserted, duplicateRows, unmatchedRows, batchId }
+      }
+
       patch((d) => {
         d.excelRecords = [...records, ...d.excelRecords]
         log(d, currentUser, 'Workbook imported', detail)
       }, `${records.length} record(s) imported`)
+      return { inserted: records.length, duplicateRows: 0, unmatchedRows: 0, batchId: '' }
+    },
+    async deleteExcelBatch(batchId, label = '') {
+      if (backend.status === 'online') {
+        const res = await apiDeleteExcelBatch(batchId)
+        await refreshExcel()
+        patch((d) => log(d, currentUser, 'Workbook batch deleted', `${label || batchId} · ${res.deleted} row(s)`), `Deleted ${res.deleted} record(s)`)
+        return
+      }
+      patch((d) => {
+        const before = d.excelRecords.length
+        d.excelRecords = d.excelRecords.filter((r) => (batchId.startsWith('file:') ? r.sourceFile !== batchId.slice(5) : r.batchId !== batchId))
+        const removed = before - d.excelRecords.length
+        log(d, currentUser, 'Workbook batch deleted', `${label || batchId} · ${removed} row(s)`)
+      }, 'Workbook records removed')
     },
     addOrdersBulk(list) {
       if (!list.length) return 0
@@ -247,8 +542,34 @@ export function StoreProvider({ children }) {
     updateSettings(fields) {
       patch((d) => { Object.assign(d.settings, fields); log(d, currentUser, 'Settings updated', d.settings.company) }, 'Settings saved')
     },
+    async exportModelsExcel({ models = db.models, q = '', category = '', maker = '', filename = 'yindu-model-catalogue.xlsx' } = {}) {
+      let isOnline = backend.status === 'online'
+      if (!isOnline) {
+        const h = await apiHealth()
+        if (h.ok) {
+          isOnline = true
+          setBackend({
+            status: 'online',
+            ai: h.data?.ai || null,
+            rag: h.data?.rag || null,
+            storage: h.data?.storage || null,
+            database: h.data?.database || '',
+          })
+        }
+      }
+      if (isOnline) {
+        await apiDownloadModelsExcel({ q, category, maker, filename })
+      } else {
+        exportModelsToExcel(models, filename)
+      }
+    },
+
     exportBackup() {
-      const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' })
+      const safeBackup = {
+        ...db,
+        users: [],
+      }
+      const blob = new Blob([JSON.stringify(safeBackup, null, 2)], { type: 'application/json' })
       const a = document.createElement('a')
       a.href = URL.createObjectURL(blob)
       a.download = `yindu-arts-backup-${todayISO()}.json`
@@ -257,15 +578,22 @@ export function StoreProvider({ children }) {
       showToast('Backup downloaded')
     },
     importBackup(parsed) {
-      if (!parsed?.models || !parsed?.users) { showToast('Invalid backup file.'); return }
-      setDb({ ...seedDB(), ...parsed })
+      if (!parsed?.models) { showToast('Invalid backup file.'); return }
+      setDb((prev) => ({
+        ...seedDB(),
+        ...parsed,
+        users: prev.users,
+      }))
       showToast('Backup restored')
     },
     resetData() {
-      setDb(seedDB())
-      showToast('Demo data reset')
+      setDb((prev) => ({
+        ...seedDB(),
+        users: prev.users,
+      }))
+      showToast('Workspace data reset')
     },
-  }), [db, currentUser, toast, showToast, patch, log])
+  }), [db, backend, authReady, refreshBackend, refreshExcel, refreshUsers, loadAuthenticatedWorkspace, clearAuthState, excelMeta, excelCount, currentUser, toast, showToast, patch, log])
 
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>
 }

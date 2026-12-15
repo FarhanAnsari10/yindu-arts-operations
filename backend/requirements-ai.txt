@@ -1,10 +1,20 @@
-# Heavy production dependencies: PostgreSQL driver + real DINOv2 inference.
-# Install these in Docker (see docker-compose.yml), or locally on a supported
-# Python version. Without them the API still runs and clearly labels results
-# as using the deterministic Pillow fallback.
+# AI, LangChain MultiVectorRetriever, ChromaDB, FAISS, OpenCLIP, and Gemini/Grok dependencies.
+# Install inside backend/.venv:
+#   uv pip install --python backend/.venv/bin/python -r backend/requirements-ai.txt
 psycopg2-binary>=2.9
 pgvector>=0.3
 torch>=2.2
 transformers>=4.40
-# Optional alternative engine (AI_ENGINE=openclip). Uncomment only if needed:
-# open-clip-torch>=2.24
+open-clip-torch>=2.24
+
+# LangChain + MultiVectorRetriever + Vector Stores + LLM / Embedding Clients
+langchain>=0.3
+langchain-core>=0.3
+langchain-community>=0.3
+langchain-classic>=0.1
+langchain-chroma>=0.2
+chromadb>=0.6
+faiss-cpu>=1.9
+langchain-google-genai>=2.0
+google-genai>=1.0
+openai>=1.50

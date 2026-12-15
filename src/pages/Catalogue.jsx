@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import QRCode from 'qrcode'
-import { ChevronLeft, ChevronRight, Filter, Plus, QrCode, Search, Upload, X } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Download, Filter, LayoutGrid, List, Loader2, Plus, QrCode, RotateCcw, Search, Sparkles, Upload, X } from 'lucide-react'
 import { CATEGORIES } from '../lib/seed.js'
 import { fmtINR, useStore } from '../lib/store.jsx'
 import { Badge, EmptyState, PageHeader, btnGhost, btnPrimary, btnSmall } from '../components/ui.jsx'
@@ -11,118 +11,427 @@ export function QrImage({ text, size = 150 }) {
   const [src, setSrc] = useState('')
   useEffect(() => {
     let alive = true
-    QRCode.toDataURL(text, { width: 260, margin: 1 }).then((u) => { if (alive) setSrc(u) }).catch(() => {})
-    return () => { alive = false }
+    QRCode.toDataURL(text, { width: 260, margin: 1 })
+      .then((u) => {
+        if (alive) setSrc(u)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
   }, [text])
-  return src ? <img src={src} alt="Model QR code" style={{ width: size, height: size }} /> : <div style={{ width: size, height: size }} className="animate-pulse rounded-lg bg-[#efe9e0]" />
+  return src ? (
+    <img src={src} alt="Model QR code" style={{ width: size, height: size }} className="rounded-lg" />
+  ) : (
+    <div style={{ width: size, height: size }} className="animate-pulse rounded-lg bg-slate-200" />
+  )
 }
 
 export async function downloadQr(m) {
   const url = await QRCode.toDataURL(qrPayload(m), { width: 512, margin: 2 })
-  const a = document.createElement('a'); a.href = url; a.download = `${m.modelNo}-qr.png`; a.click()
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `${m.modelNo}-qr.png`
+  a.click()
 }
 
 const PAGE_SIZE = 12
 
 export default function Catalogue({ go, query, setQuery }) {
-  const { db, can } = useStore()
+  const { db, exportModelsExcel, can, showToast } = useStore()
   const [category, setCategory] = useState('All Models')
   const [maker, setMaker] = useState('All')
   const [sort, setSort] = useState('newest')
+  const [view, setView] = useState('grid')
   const [page, setPage] = useState(1)
+  const [exporting, setExporting] = useState(false)
 
+  const categories = useMemo(
+    () => ['All Models', ...new Set([...CATEGORIES, ...db.models.map((m) => m.category).filter(Boolean)])],
+    [db.models],
+  )
   const makers = useMemo(() => [...new Set(db.models.map((m) => m.maker).filter(Boolean))].sort(), [db.models])
   const filtered = useMemo(() => {
     const q = (query || '').trim().toLowerCase()
-    let list = db.models.filter((m) => {
-      const hay = `${m.modelNo} ${m.name} ${m.category} ${m.maker} ${m.material} ${m.qrId}`.toLowerCase()
-      return (!q || hay.includes(q))
-        && (category === 'All Models' || m.category === category)
-        && (maker === 'All' || m.maker === maker)
+    const list = db.models.filter((m) => {
+      const am = m.aiMetadata || {}
+      const hay = [
+        m.modelNo,
+        m.name,
+        m.category,
+        m.maker,
+        m.material,
+        m.description,
+        m.qrId,
+        am.name,
+        am.category,
+        am.work_type,
+        am.material,
+        am.description,
+        ...(am.colors || []),
+        ...(am.motifs || []),
+        ...(am.tags || []),
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      return (
+        (!q || hay.includes(q)) &&
+        (category === 'All Models' || m.category === category || am.category === category) &&
+        (maker === 'All' || m.maker === maker)
+      )
     })
     return [...list].sort((a, b) => {
       if (q && a.modelNo.toLowerCase() === q) return -1
       if (q && b.modelNo.toLowerCase() === q) return 1
-      if (sort === 'oldest') return a.createdAt.localeCompare(b.createdAt)
+      if (sort === 'oldest') return (a.createdAtFull || a.createdAt).localeCompare(b.createdAtFull || b.createdAt)
       if (sort === 'modelNo') return a.modelNo.localeCompare(b.modelNo)
       if (sort === 'costHigh') return Number(b.cost) - Number(a.cost)
-      return b.createdAt.localeCompare(a.createdAt)
+      return (b.createdAtFull || b.createdAt).localeCompare(a.createdAtFull || a.createdAt)
     })
   }, [db.models, query, category, maker, sort])
+
   const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
   const pageItems = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+  const hasActiveFilters = Boolean(query || category !== 'All Models' || maker !== 'All')
 
-  useEffect(() => { setPage(1) }, [query, category, maker, sort])
+  useEffect(() => {
+    setPage(1)
+  }, [query, category, maker, sort])
+
+  const resetFilters = () => {
+    setQuery('')
+    setCategory('All Models')
+    setMaker('All')
+    setSort('newest')
+  }
+
+  const handleExportExcel = async () => {
+    if (!filtered.length || exporting) return
+    setExporting(true)
+    try {
+      await exportModelsExcel({
+        models: filtered,
+        q: query,
+        category: category === 'All Models' ? '' : category,
+        maker: maker === 'All' ? '' : maker,
+      })
+      showToast(`Exported ${filtered.length} model(s) to Excel`)
+    } catch (err) {
+      showToast(err?.message || 'Could not export models to Excel.')
+    } finally {
+      setExporting(false)
+    }
+  }
 
   return (
     <>
       <PageHeader
         eyebrow="Model Photo Catalogue"
         title="Model Library"
-        sub={`${db.models.length} models · ${db.models.reduce((s, m) => s + m.photos.length, 0)} photographs · designed for up to ${db.settings.photoCapacity.toLocaleString('en-IN')}. Every model carries a unique QR — open a model to download or print its label.`}
-        actions={<>
-          <button className={btnGhost} onClick={() => go('similarity')}><Search size={14} /> Search by Photo</button>
-          {can('catalogue:write') && <button className={btnGhost} onClick={() => go('add-model')}><Upload size={14} /> Bulk Upload</button>}
-          {can('catalogue:write') && <button className={btnPrimary} onClick={() => go('add-model')}><Plus size={15} /> Add New Model</button>}
-        </>}
+        sub={`${db.models.length} models · ${db.models.reduce((s, m) => s + (m.photoCount ?? m.photos.length), 0)} photographs. Open any model to inspect photos, orders, and print its unique QR label.`}
+        actions={
+          <>
+            <button type="button" className={btnGhost} disabled={exporting || !filtered.length} onClick={handleExportExcel}>
+              {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+              {exporting ? 'Exporting…' : 'Export Excel'}
+            </button>
+            <button type="button" className={btnGhost} onClick={() => go('similarity')}>
+              <Sparkles size={14} /> Search by Photo
+            </button>
+            {can('catalogue:write') && (
+              <button type="button" className={btnGhost} onClick={() => go('add-model')}>
+                <Upload size={14} /> Bulk Upload
+              </button>
+            )}
+            {can('catalogue:write') && (
+              <button type="button" className={btnPrimary} onClick={() => go('add-model')}>
+                <Plus size={15} /> Add New Model
+              </button>
+            )}
+          </>
+        }
       />
 
-      <div className="mb-4 flex gap-1.5 overflow-x-auto pb-1" role="tablist" aria-label="Browse by category">
-        {['All Models', ...CATEGORIES].map((c) => (
-          <button key={c} role="tab" aria-selected={category === c} onClick={() => setCategory(c)}
-            className={`whitespace-nowrap rounded-full px-3.5 py-2 text-[10px] font-semibold transition ${category === c ? 'bg-ink text-white shadow-sm' : 'border border-line bg-white/70 text-[#716960] hover:bg-white'}`}>{c}</button>
-        ))}
-        <button className="ml-auto flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-clay/40 bg-[#fdf3ec] px-3.5 py-2 text-[10px] font-semibold text-clay transition hover:bg-[#fbe9dc]" onClick={() => go('qr-scan')}><QrCode size={12} /> Scan QR</button>
+      <div className="mb-4 flex items-center gap-2 overflow-x-auto pb-1.5" role="tablist" aria-label="Browse by category">
+        {categories.map((c) => {
+          const active = category === c
+          return (
+            <button
+              key={c}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setCategory(c)}
+              className={`whitespace-nowrap rounded-full px-3.5 py-2 text-[12px] font-semibold transition ${
+                active
+                  ? 'bg-slate-900 text-white shadow-sm'
+                  : 'border border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900'
+              }`}
+            >
+              {c}
+            </button>
+          )
+        })}
+        <button
+          type="button"
+          className="ml-auto flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-orange-200 bg-orange-50 px-3.5 py-2 text-[12px] font-semibold text-orange-700 transition hover:bg-orange-100"
+          onClick={() => go('qr-scan')}
+        >
+          <QrCode size={13} /> Scan QR
+        </button>
       </div>
 
-      <div className="panel mb-5 flex flex-col gap-3 p-4 lg:flex-row lg:items-center">
-        <div className="flex h-10 flex-1 items-center gap-2 rounded-xl border border-line bg-white/80 px-3">
-          <Search size={15} className="shrink-0 text-[#91877e]" />
-          <input aria-label="Search models" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Model number, name, category, or maker…" className="w-full border-0 bg-transparent p-0 text-[12px] placeholder:text-[#a49b92] focus:ring-0" />
-          {query && <button onClick={() => setQuery('')} aria-label="Clear search" className="text-muted hover:text-ink"><X size={14} /></button>}
+      <search className="panel mb-5 flex flex-col gap-3 p-4 lg:flex-row lg:items-center">
+        <div className="flex h-10 flex-1 items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 focus-within:border-orange-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-orange-500/15">
+          <Search size={15} className="shrink-0 text-slate-400" aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="Search models"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Model number, name, category, maker, or craft tag…"
+            className="w-full border-0 bg-transparent p-0 text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-0"
+          />
+          {query && (
+            <>
+              <button
+                type="button"
+                onClick={() => go('similarity', { initialQuery: query })}
+                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-orange-50 px-2.5 py-1 text-[11px] font-semibold text-orange-700 transition hover:bg-orange-100"
+                title="Search semantically with AI across motifs, colors & photos"
+              >
+                <Sparkles size={12} /> AI Search
+              </button>
+              <button type="button" onClick={() => setQuery('')} aria-label="Clear search" className="rounded p-1 text-slate-400 hover:text-slate-700">
+                <X size={14} />
+              </button>
+            </>
+          )}
         </div>
+
         <div className="flex flex-wrap items-center gap-2">
-          <span className="flex items-center gap-1.5 text-[10px] font-semibold text-muted"><Filter size={12} /> Filters</span>
-          <select className="inp !w-[160px]" value={maker} onChange={(e) => setMaker(e.target.value)} aria-label="Filter by maker">
-            <option>All</option>{makers.map((c) => <option key={c}>{c}</option>)}
+          <span className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-500">
+            <Filter size={13} aria-hidden="true" /> Filters
+          </span>
+          <select className="inp !w-[165px]" value={maker} onChange={(e) => setMaker(e.target.value)} aria-label="Filter by maker">
+            <option value="All">All makers</option>
+            {makers.map((c) => (
+              <option key={c}>{c}</option>
+            ))}
           </select>
-          <select className="inp !w-[150px]" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort models">
-            <option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="modelNo">Model number</option><option value="costHigh">Cost: high → low</option>
+          <select className="inp !w-[155px]" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort models">
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="modelNo">Model number</option>
+            <option value="costHigh">Cost: high → low</option>
           </select>
+          <div className="flex h-10 items-center rounded-xl border border-slate-200 bg-slate-100 p-1" role="group" aria-label="View mode">
+            <button
+              type="button"
+              onClick={() => setView('grid')}
+              aria-label="Grid view"
+              aria-pressed={view === 'grid'}
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${view === 'grid' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-900'}`}
+            >
+              <LayoutGrid size={15} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('list')}
+              aria-label="List view"
+              aria-pressed={view === 'list'}
+              className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${view === 'list' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-900'}`}
+            >
+              <List size={15} />
+            </button>
+          </div>
         </div>
-      </div>
+      </search>
 
-      <p className="mb-3 text-[11px] text-muted">{filtered.length} result{filtered.length === 1 ? '' : 's'}{query ? <> for “<span className="font-semibold text-ink">{query}</span>”</> : null}{category !== 'All Models' ? <> in <span className="font-semibold text-ink">{category}</span></> : null}</p>
+      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[12.5px] text-slate-600">
+          {filtered.length > 0 ? (
+            <>
+              Showing <strong className="font-semibold text-slate-900 tabular-nums">{(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, filtered.length)}</strong> of{' '}
+              <strong className="font-semibold text-slate-900 tabular-nums">{filtered.length}</strong> model{filtered.length === 1 ? '' : 's'}
+            </>
+          ) : (
+            <>
+              <strong className="font-semibold text-slate-900">0</strong> results
+            </>
+          )}
+          {query ? (
+            <>
+              {' '}
+              for “<span className="font-semibold text-slate-900">{query}</span>”
+            </>
+          ) : null}
+          {category !== 'All Models' ? (
+            <>
+              {' '}
+              in <span className="font-semibold text-slate-900">{category}</span>
+            </>
+          ) : null}
+        </p>
+        {hasActiveFilters && (
+          <button type="button" onClick={resetFilters} className={btnSmall}>
+            <RotateCcw size={12} /> Clear all filters
+          </button>
+        )}
+      </div>
 
       {pageItems.length ? (
-        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4 xl:gap-4">
-          {pageItems.map((m, i) => (
-            <article key={m.id} className="product-card group animate-in cursor-pointer" style={{ animationDelay: `${i * 40}ms` }} onClick={() => go('model-detail', { modelNo: m.modelNo })}>
-              <div className="relative aspect-[1.48] overflow-hidden bg-[#efe9e0]">
-                <img src={m.photos[0]} alt={m.name} loading="lazy" className="h-full w-full object-cover transition duration-700 group-hover:scale-[1.055]" />
-                <div className="absolute left-3 top-3 rounded-md bg-[#fbf8f2]/90 px-2 py-1 font-mono text-[9px] text-[#60574e]">{m.modelNo}</div>
-                <button aria-label={`Open ${m.modelNo} QR details`} title="Model QR & detail"
-                  onClick={(e) => { e.stopPropagation(); go('model-detail', { modelNo: m.modelNo }) }}
-                  className="absolute bottom-3 right-3 flex h-8 w-8 items-center justify-center rounded-full bg-ink/75 text-white opacity-0 shadow-sm transition hover:bg-clay group-hover:opacity-100"><QrCode size={14} /></button>
-              </div>
-              <div className="px-3.5 pb-3.5 pt-3">
-                <h3 className="truncate text-[11px] font-semibold">{m.name}</h3>
-                <div className="mt-1 flex items-center justify-between gap-1 text-[9px] text-muted"><span className="truncate">{m.category}</span><span className="whitespace-nowrap">{m.photos.length} photo{m.photos.length === 1 ? '' : 's'}</span></div>
-                <div className="mt-1.5 flex items-center justify-between text-[9px]"><span className="truncate text-[#9b9188]">{m.maker || '—'}</span><span className="flex items-center gap-1.5"><Badge tone="clay"><QrCode size={9} /> QR</Badge><span className="font-mono font-semibold text-[#716960]">{fmtINR(m.cost)}</span></span></div>
-              </div>
-            </article>
-          ))}
-        </div>
+        view === 'grid' ? (
+          <div className="grid grid-cols-2 gap-3.5 md:grid-cols-3 xl:grid-cols-4 xl:gap-4">
+            {pageItems.map((m, i) => (
+              <article
+                key={m.id}
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault()
+                    go('model-detail', { modelNo: m.modelNo })
+                  }
+                }}
+                className="product-card group animate-in cursor-pointer"
+                style={{ animationDelay: `${i * 25}ms` }}
+                onClick={() => go('model-detail', { modelNo: m.modelNo })}
+              >
+                <div className="relative flex aspect-[4/4.2] items-center justify-center overflow-hidden bg-slate-50 p-2">
+                  <img
+                    src={m.photos[0]}
+                    alt={m.name}
+                    loading="lazy"
+                    className="h-full w-full rounded-lg object-contain transition duration-500 group-hover:scale-[1.03]"
+                  />
+                  <div className="absolute left-3 top-3 rounded-lg bg-white/95 px-2.5 py-1 font-mono text-[10.5px] font-bold text-slate-900 shadow-sm backdrop-blur-sm">
+                    {m.modelNo}
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={`Open ${m.modelNo} QR details`}
+                    title="Model QR & detail"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      go('model-detail', { modelNo: m.modelNo })
+                    }}
+                    className="absolute bottom-3 right-3 flex h-8 w-8 items-center justify-center rounded-full bg-slate-900/85 text-white opacity-0 shadow-md backdrop-blur-sm transition hover:bg-orange-600 group-hover:opacity-100 focus-visible:opacity-100"
+                  >
+                    <QrCode size={14} />
+                  </button>
+                </div>
+                <div className="px-4 pb-4 pt-3.5">
+                  <h3 className="truncate text-[13.5px] font-semibold text-slate-900 group-hover:text-orange-600">{m.name}</h3>
+                  <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-slate-500">
+                    <span className="truncate">{m.category}</span>
+                    <span className="whitespace-nowrap">
+                      {(m.photoCount ?? m.photos.length)} photo{(m.photoCount ?? m.photos.length) === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <div className="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11.5px]">
+                    <span className="truncate text-slate-500">{m.maker || '—'}</span>
+                    <span className="flex items-center gap-1.5">
+                      <Badge tone="clay">
+                        <QrCode size={10} /> QR
+                      </Badge>
+                      <span className="font-mono font-bold text-slate-900 tabular-nums">{fmtINR(m.cost)}</span>
+                    </span>
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <section className="panel overflow-hidden">
+            <div className="table-wrapper" tabIndex={0} role="region" aria-label="Models table">
+              <table className="tbl min-w-[760px]">
+                <thead>
+                  <tr>
+                    <th scope="col">Model</th>
+                    <th scope="col">Category</th>
+                    <th scope="col">Maker</th>
+                    <th scope="col">Material</th>
+                    <th scope="col">Photos</th>
+                    <th scope="col">Cost</th>
+                    <th scope="col" className="!text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pageItems.map((m) => (
+                    <tr key={m.id} className="cursor-pointer" onClick={() => go('model-detail', { modelNo: m.modelNo })}>
+                      <td>
+                        <div className="flex items-center gap-3">
+                          <img src={m.photos[0]} alt="" loading="lazy" className="h-11 w-14 rounded-lg bg-slate-50 object-contain p-0.5 ring-1 ring-slate-200" />
+                          <span>
+                            <span className="block font-mono text-[11.5px] font-bold text-orange-600">{m.modelNo}</span>
+                            <span className="block text-[13px] font-semibold text-slate-900">{m.name}</span>
+                          </span>
+                        </div>
+                      </td>
+                      <td>{m.category}</td>
+                      <td>{m.maker || '—'}</td>
+                      <td className="max-w-[160px] truncate text-slate-600">{m.material || '—'}</td>
+                      <td className="font-mono tabular-nums">{m.photoCount ?? m.photos.length}</td>
+                      <td className="font-mono font-bold text-slate-900 tabular-nums">{fmtINR(m.cost)}</td>
+                      <td className="!text-right">
+                        <button
+                          type="button"
+                          className={btnSmall}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            go('model-detail', { modelNo: m.modelNo })
+                          }}
+                        >
+                          <QrCode size={12} /> Open
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )
       ) : (
-        <EmptyState icon={Search} title="No models match your search" sub="Try a model number (e.g. YN-4821) or clear the category/maker filters." action={can('catalogue:write') && <button className={btnPrimary} onClick={() => go('add-model')}><Plus size={14} /> Register a model</button>} />
+        <EmptyState
+          icon={Search}
+          title="No models match your filters"
+          sub="Try clearing a filter, searching a model number (e.g. YN-4821), or running an AI visual search."
+          action={
+            <div className="flex flex-wrap justify-center gap-2">
+              {hasActiveFilters && (
+                <button type="button" className={btnGhost} onClick={resetFilters}>
+                  <RotateCcw size={14} /> Reset filters
+                </button>
+              )}
+              {query && (
+                <button type="button" className={btnPrimary} onClick={() => go('similarity', { initialQuery: query })}>
+                  <Sparkles size={14} /> Try AI Semantic Search
+                </button>
+              )}
+              {can('catalogue:write') && (
+                <button type="button" className={btnGhost} onClick={() => go('add-model')}>
+                  <Plus size={14} /> Register a model
+                </button>
+              )}
+            </div>
+          }
+        />
       )}
 
       {pages > 1 && (
-        <div className="mt-6 flex items-center justify-center gap-2">
-          <button className={btnSmall} disabled={page <= 1} onClick={() => setPage(page - 1)}><ChevronLeft size={13} /> Prev</button>
-          <span className="px-2 font-mono text-[11px] text-muted">Page {page} / {pages}</span>
-          <button className={btnSmall} disabled={page >= pages} onClick={() => setPage(page + 1)}>Next <ChevronRight size={13} /></button>
-        </div>
+        <nav aria-label="Catalogue pagination" className="mt-7 flex items-center justify-center gap-2.5">
+          <button type="button" className={btnSmall} disabled={page <= 1} onClick={() => setPage(page - 1)}>
+            <ChevronLeft size={14} /> Prev
+          </button>
+          <span className="rounded-lg border border-slate-200 bg-white px-3 py-1 font-mono text-[11.5px] font-semibold text-slate-600 tabular-nums">
+            Page {page} / {pages}
+          </span>
+          <button type="button" className={btnSmall} disabled={page >= pages} onClick={() => setPage(page + 1)}>
+            Next <ChevronRight size={14} />
+          </button>
+        </nav>
       )}
     </>
   )

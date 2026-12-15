@@ -14,13 +14,50 @@ OPENCLIP_MODEL = os.getenv("OPENCLIP_MODEL", "ViT-B-32")
 OPENCLIP_PRETRAINED = os.getenv("OPENCLIP_PRETRAINED", "laion2b_s34b_b79k")
 
 _lock = threading.Lock()
-_dinov2_pipe = None
-_openclip = None  # (model, preprocess)
+_dinov2_bundle = None  # (processor, model, torch)
+_openclip = None  # (model, preprocess, torch)
 
 
 def _norm(vec):
     n = sum(v * v for v in vec) ** 0.5 or 1.0
     return [round(v / n, 6) for v in vec]
+
+
+def _blend_norm(vecs, weights):
+    if not vecs:
+        return []
+    dim = len(vecs[0])
+    acc = [0.0] * dim
+    for vec, w in zip(vecs, weights):
+        if len(vec) != dim:
+            continue
+        for i, v in enumerate(vec):
+            acc[i] += v * w
+    return _norm(acc)
+
+
+def crop_normalized(image, crop_box=None):
+    """Crop PIL image using normalized (x, y, w, h) in [0, 1], if valid."""
+    if not crop_box or len(crop_box) != 4:
+        return image
+    x, y, w, h = [float(v) for v in crop_box]
+    if w <= 0.02 or h <= 0.02:
+        return image
+    iw, ih = image.size
+    left = max(0, min(iw - 2, int(round(x * iw))))
+    top = max(0, min(ih - 2, int(round(y * ih))))
+    right = max(left + 2, min(iw, int(round((x + w) * iw))))
+    bottom = max(top + 2, min(ih, int(round((y + h) * ih))))
+    return image.crop((left, top, right, bottom))
+
+
+def center_crop_image(image, ratio=0.72):
+    """Extract a centered focus crop to emphasize central motif/embroidery."""
+    iw, ih = image.size
+    cw, ch = max(16, int(round(iw * ratio))), max(16, int(round(ih * ratio)))
+    left = max(0, (iw - cw) // 2)
+    top = max(0, (ih - ch) // 2)
+    return image.crop((left, top, left + cw, top + ch))
 
 
 def _to_float_list(out):
@@ -31,15 +68,70 @@ def _to_float_list(out):
     return [float(v) for v in out]
 
 
-def _dinov2_embed(image):
-    global _dinov2_pipe
+def _load_dinov2():
+    global _dinov2_bundle
+    if _dinov2_bundle is not None:
+        return _dinov2_bundle
     with _lock:
-        if _dinov2_pipe is None:
-            from transformers import pipeline  # lazy: torch/transformers are heavy
+        if _dinov2_bundle is None:
+            import torch
+            from transformers import AutoImageProcessor, AutoModel
 
-            _dinov2_pipe = pipeline("image-feature-extraction", DINOV2_MODEL, device=-1)
-    out = _dinov2_pipe(image)
-    return _norm(_to_float_list(out)), f"dinov2:{DINOV2_MODEL}"
+            processor = AutoImageProcessor.from_pretrained(DINOV2_MODEL, local_files_only=False)
+            model = AutoModel.from_pretrained(DINOV2_MODEL, local_files_only=False)
+            model.eval()
+            _dinov2_bundle = (processor, model, torch)
+    return _dinov2_bundle
+
+
+def embed_dinov2_batch(images):
+    """Batch-embed list[PIL.Image] via DINOv2 with torch.inference_mode()."""
+    if not images:
+        return []
+    processor, model, torch = _load_dinov2()
+    rgb_imgs = [im.convert("RGB") for im in images]
+    with torch.inference_mode():
+        inputs = processor(images=rgb_imgs, return_tensors="pt")
+        feats = model(**inputs).last_hidden_state[:, 0, :]
+        feats = feats / feats.norm(dim=-1, keepdim=True).clamp(min=1e-12)
+    return [[round(float(x), 6) for x in row] for row in feats.cpu().tolist()]
+
+
+def _dinov2_embed(image):
+    vecs = embed_dinov2_batch([image])
+    return vecs[0], f"dinov2:{DINOV2_MODEL}"
+
+
+def embed_dinov2_views(image, *, multi_view=True):
+    """Return [primary_vec, hflip_vec] in a single batched forward pass for mirror/flip-invariant shape search."""
+    from PIL import ImageOps
+
+    rgb = image.convert("RGB")
+    flipped = ImageOps.mirror(rgb)
+    if multi_view and min(rgb.size) >= 96:
+        full_vec, center_vec, flip_vec = embed_dinov2_batch([rgb, center_crop_image(rgb, 0.72), flipped])
+        primary = _blend_norm([full_vec, center_vec], [0.76, 0.24])
+        return [primary, flip_vec]
+    full_vec, flip_vec = embed_dinov2_batch([rgb, flipped])
+    return [full_vec, flip_vec]
+
+
+def embed_dinov2(image, *, multi_view=False):
+    """Embed PIL image directly via DINOv2 (with optional batched full + center-crop fusion)."""
+    rgb = image.convert("RGB")
+    try:
+        if multi_view and min(rgb.size) >= 96:
+            full_vec, center_vec = embed_dinov2_batch([rgb, center_crop_image(rgb, 0.72)])
+            return {
+                "vector": _blend_norm([full_vec, center_vec], [0.72, 0.28]),
+                "engine": f"dinov2:{DINOV2_MODEL}+multiview",
+                "dim": len(full_vec),
+            }
+        full_vec, engine = _dinov2_embed(rgb)
+        return {"vector": full_vec, "engine": engine, "dim": len(full_vec)}
+    except Exception as exc:
+        vec, engine = _pillow_embed(rgb)
+        return {"vector": vec, "engine": engine, "dim": len(vec), "fallback_errors": [str(exc)]}
 
 
 def _openclip_embed(image):
@@ -61,12 +153,25 @@ def _openclip_embed(image):
 
 
 def _pillow_embed(image):
-    """Deterministic 384-dim perceptual embedding (16x8 RGB pooled to 384). Fallback only."""
-    small = image.convert("RGB").resize((16, 8))
+    """Deterministic 384-dim mean-centered RGB + edge-gradient embedding. Fallback only."""
+    w, h = 12, 8
+    small = image.convert("RGB").resize((w, h))
     px = list(small.getdata())
+    n = len(px) or 1
+    mr = sum(r for r, _, _ in px) / n
+    mg = sum(g for _, g, _ in px) / n
+    mb = sum(b for _, _, b in px) / n
     vec = []
+    lum = []
     for r, g, b in px:
-        vec.extend([r / 255.0, g / 255.0, b / 255.0])
+        vec.extend([(r - mr) / 255.0, (g - mg) / 255.0, (b - mb) / 255.0])
+        lum.append((0.299 * r + 0.587 * g + 0.114 * b) / 255.0)
+    for y in range(h):
+        for x in range(w):
+            idx = y * w + x
+            gx = lum[idx] - lum[y * w + (x - 1 if x > 0 else 0)]
+            gy = lum[idx] - lum[(y - 1 if y > 0 else 0) * w + x]
+            vec.append((gx + gy) * 0.5)
     vec = (vec + [0.0] * 384)[:384]
     return _norm(vec), "pillow-fallback"
 
@@ -101,6 +206,6 @@ def engine_info():
         "configured_engine": AI_ENGINE,
         "dinov2_model": DINOV2_MODEL,
         "openclip_model": f"{OPENCLIP_MODEL}/{OPENCLIP_PRETRAINED}",
-        "dinov2_loaded": _dinov2_pipe is not None,
+        "dinov2_loaded": _dinov2_bundle is not None,
         "openclip_loaded": _openclip is not None,
     }

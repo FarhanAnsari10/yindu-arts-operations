@@ -1,0 +1,610 @@
+// API client for the FastAPI backend (auth, 2FA, models, photos, DINOv2 similarity, Excel import).
+const API_BASE = (import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')
+const TOKEN_KEY = 'yindu-auth-token-v1'
+
+let _onUnauthorized = null
+export function setUnauthorizedHandler(fn) {
+  _onUnauthorized = typeof fn === 'function' ? fn : null
+}
+
+export function getAuthToken() {
+  try {
+    return sessionStorage.getItem(TOKEN_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function setAuthToken(token) {
+  try {
+    if (token) sessionStorage.setItem(TOKEN_KEY, token)
+    else sessionStorage.removeItem(TOKEN_KEY)
+  } catch { /* ignore storage restrictions */ }
+}
+
+function readCookie(name) {
+  try {
+    const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`))
+    return match ? decodeURIComponent(match[1]) : ''
+  } catch {
+    return ''
+  }
+}
+
+function authHeaders(extra = {}) {
+  const h = { 'X-Requested-With': 'fetch', ...extra }
+  const token = getAuthToken()
+  if (token) h.Authorization = `Bearer ${token}`
+  const csrf = readCookie('yindu_csrf')
+  if (csrf) h['X-CSRF-Token'] = csrf
+  return h
+}
+
+export function resolveMediaUrl(url) {
+  if (!url) return ''
+  if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) return url
+  return `${API_BASE}${url.startsWith('/') ? '' : '/'}${url}`
+}
+
+async function request(path, opts = {}) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    credentials: 'include',
+    ...opts,
+    headers: authHeaders(opts.headers || {}),
+  })
+  const text = await res.text()
+  let data = null
+  try {
+    data = text ? JSON.parse(text) : null
+  } catch {
+    data = { detail: text }
+  }
+  if (!res.ok) {
+    if (
+      res.status === 401 &&
+      !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/change-password') &&
+      !path.startsWith('/api/auth/2fa/')
+    ) {
+      setAuthToken('')
+      _onUnauthorized?.()
+    }
+    throw new Error(data?.detail || `Request failed (${res.status})`)
+  }
+  return data
+}
+
+export async function apiLogin(username, password) {
+  const data = await request('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  })
+  if (data?.access_token) setAuthToken(data.access_token)
+  return data
+}
+
+export async function apiVerifyLogin2fa(challengeToken, code) {
+  const data = await request('/api/auth/login/2fa', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ challenge_token: challengeToken, code }),
+  })
+  if (data?.access_token) setAuthToken(data.access_token)
+  return data
+}
+
+export async function apiLogout() {
+  try {
+    await request('/api/auth/logout', { method: 'POST' })
+  } finally {
+    setAuthToken('')
+  }
+}
+
+export async function apiLogoutAll() {
+  try {
+    await request('/api/auth/logout-all', { method: 'POST' })
+  } finally {
+    setAuthToken('')
+  }
+}
+
+export async function apiGetMe() {
+  return request('/api/auth/me')
+}
+
+export async function apiChangePassword(currentPassword, newPassword) {
+  const data = await request('/api/auth/change-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+  })
+  if (data?.access_token) setAuthToken(data.access_token)
+  return data
+}
+
+export async function apiSetup2fa() {
+  return request('/api/auth/2fa/setup', { method: 'POST' })
+}
+
+export async function apiEnable2fa(currentPassword, code) {
+  return request('/api/auth/2fa/enable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ current_password: currentPassword, code }),
+  })
+}
+
+export async function apiDisable2fa(currentPassword, code) {
+  return request('/api/auth/2fa/disable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ current_password: currentPassword, code }),
+  })
+}
+
+export async function apiRegenerateBackupCodes(currentPassword, code) {
+  return request('/api/auth/2fa/backup-codes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ current_password: currentPassword, code }),
+  })
+}
+
+export async function apiFetchUsers() {
+  return request('/api/users')
+}
+
+export async function apiCreateUser(payload) {
+  return request('/api/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiUpdateUser(uid, payload) {
+  return request(`/api/users/${encodeURIComponent(uid)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiFetchAuditLogs(limit = 100, offset = 0) {
+  return request(`/api/audit-logs?limit=${limit}&offset=${offset}`)
+}
+
+export async function apiHealth() {
+  for (const path of ['/api/health', '/health']) {
+    try {
+      const data = await request(path)
+      if (data && typeof data === 'object' && data.status === 'ok') {
+        return { ok: true, data }
+      }
+    } catch { /* try next */ }
+  }
+  return { ok: false, error: 'Backend unreachable' }
+}
+
+export function normalizeApiModel(m) {
+  const photoObjs = Array.isArray(m.photos) ? m.photos : []
+  const thumbs = photoObjs.map((p) => resolveMediaUrl(p.thumb_url || p.url)).filter(Boolean)
+  const fulls = photoObjs.map((p) => resolveMediaUrl(p.url || p.thumb_url)).filter(Boolean)
+  const embeddedCount = photoObjs.filter((p) => p.embedded).length
+  return {
+    id: `api-${m.id}`,
+    apiId: m.id,
+    modelNo: m.model_no,
+    name: m.name || `Model ${m.model_no}`,
+    category: m.category || 'Catalogue',
+    maker: m.maker || '',
+    material: m.material || '',
+    cost: Number(m.cost || 0),
+    description: m.description || '',
+    aiMetadata: m.ai_metadata && typeof m.ai_metadata === 'object' ? m.ai_metadata : {},
+    photos: fulls.length ? fulls : thumbs.length ? thumbs : ['/yindu-arts-logo.png'],
+    fullPhotos: fulls.length ? fulls : thumbs.length ? thumbs : ['/yindu-arts-logo.png'],
+    thumbPhotos: thumbs.length ? thumbs : fulls.length ? fulls : ['/yindu-arts-logo.png'],
+    photoMeta: photoObjs,
+    photoCount: photoObjs.length,
+    embeddedCount,
+    qrId: m.qr_id,
+    qrPayload: m.qr_payload,
+    createdAt: (m.created_at || '').slice(0, 10) || new Date().toISOString().slice(0, 10),
+    createdAtFull: m.created_at || '',
+    fromBackend: true,
+  }
+}
+
+export async function apiFetchAllModels() {
+  const all = []
+  let offset = 0
+  const limit = 500
+  while (true) {
+    const page = await request(`/api/models?limit=${limit}&offset=${offset}`)
+    const items = page.items || []
+    all.push(...items.map(normalizeApiModel))
+    offset += items.length
+    if (!items.length || offset >= (page.total || 0)) break
+  }
+  return all
+}
+
+export async function apiCreateModel(fields, files = []) {
+  const fd = new FormData()
+  fd.append('model_no', fields.modelNo)
+  fd.append('name', fields.name)
+  fd.append('category', fields.category || '')
+  fd.append('maker', fields.maker || '')
+  fd.append('material', fields.material || '')
+  fd.append('cost', String(Number(fields.cost || 0)))
+  fd.append('description', fields.description || '')
+  if (fields.aiMetadataJson) fd.append('ai_metadata_json', fields.aiMetadataJson)
+  if (fields.qrId) fd.append('qr_id', fields.qrId)
+  for (const f of files || []) {
+    if (f) fd.append('photos', f)
+  }
+  const res = await request('/api/models', { method: 'POST', body: fd })
+  return normalizeApiModel(res.model)
+}
+
+/** Download the model catalogue from the backend database as an Excel (.xlsx) workbook. */
+export async function apiDownloadModelsExcel({
+  q = '',
+  category = '',
+  maker = '',
+  includeImages = true,
+  filename = 'yindu-model-catalogue.xlsx',
+} = {}) {
+  const params = new URLSearchParams()
+  if (q) params.set('q', q)
+  if (category) params.set('category', category)
+  if (maker) params.set('maker', maker)
+  params.set('include_images', String(Boolean(includeImages)))
+  const qs = params.toString()
+  const res = await fetch(`${API_BASE}/api/models/export${qs ? `?${qs}` : ''}`, {
+    credentials: 'include',
+    headers: authHeaders(),
+  })
+  if (!res.ok) {
+    let detail = `Export failed (${res.status})`
+    try {
+      const data = await res.json()
+      if (data?.detail) detail = data.detail
+    } catch { /* ignore */ }
+    throw new Error(detail)
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+export async function apiGetModel(modelNo) {
+  const res = await request(`/api/models/${encodeURIComponent(modelNo)}`)
+  return normalizeApiModel(res.model)
+}
+
+export async function apiUpdateModel(modelNo, fields) {
+  const res = await request(`/api/models/${encodeURIComponent(modelNo)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(fields),
+  })
+  return normalizeApiModel(res.model)
+}
+
+export async function apiAddModelPhotos(modelNo, files) {
+  const fd = new FormData()
+  for (const f of files) fd.append('photos', f)
+  await request(`/api/models/${encodeURIComponent(modelNo)}/photos`, { method: 'POST', body: fd })
+  const res = await request(`/api/models/${encodeURIComponent(modelNo)}`)
+  return normalizeApiModel(res.model)
+}
+
+export async function apiDeleteModel(modelNo) {
+  return request(`/api/models/${encodeURIComponent(modelNo)}`, { method: 'DELETE' })
+}
+
+export async function apiIndexPhotos(force = false) {
+  return request('/api/photos/index', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force }),
+  })
+}
+
+export async function apiImportCatalogueExcel(file, category = '', requirePhotos = true) {
+  const fd = new FormData()
+  fd.append('file', file)
+  if (category) fd.append('category', category)
+  fd.append('require_photos', String(Boolean(requirePhotos)))
+  return request('/api/catalogue/import-excel', { method: 'POST', body: fd })
+}
+
+export function normalizeApiExcelRecord(r) {
+  return {
+    id: `xr-api-${r.id}`,
+    apiId: r.id,
+    batchId: r.batch_id || '',
+    sourceFile: r.source_file || '',
+    sheet: r.sheet || 'Sheet1',
+    row: r.excel_row || 0,
+    modelNo: r.model_no || '',
+    designName: r.design_name || '',
+    category: r.category || '',
+    maker: r.maker || '',
+    material: r.material || '',
+    customer: r.customer || '',
+    qty: r.qty ?? '',
+    status: r.status || '',
+    orderDate: r.order_date || null,
+    dispatchDate: r.dispatch_date || null,
+    dates: r.dates && typeof r.dates === 'object' ? r.dates : {},
+    raw: r.payload && typeof r.payload === 'object' ? r.payload : {},
+    createdAt: r.created_at || '',
+    fromBackend: true,
+  }
+}
+
+function buildQuery(params = {}) {
+  const sp = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') sp.set(k, String(v))
+  }
+  const qs = sp.toString()
+  return qs ? `?${qs}` : ''
+}
+
+export async function apiImportExcelFile(file, { skipDuplicates = true, includeRecords = false, batchId = '' } = {}) {
+  const fd = new FormData()
+  fd.append('file', file)
+  const qs = buildQuery({
+    skip_duplicates: skipDuplicates,
+    include_records: includeRecords,
+    batch_id: batchId,
+  })
+  return request(`/api/excel/import${qs}`, { method: 'POST', body: fd })
+}
+
+export async function apiImportExcelBulk({ sourceFile, batchId = '', skipDuplicates = true, records }) {
+  return request('/api/excel/records/bulk', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      source_file: sourceFile,
+      batch_id: batchId,
+      skip_duplicates: skipDuplicates,
+      records,
+    }),
+  })
+}
+
+export async function apiFetchExcelRecords(params = {}) {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    source_file: params.sourceFile,
+    sheet: params.sheet,
+    customer: params.customer,
+    status: params.status,
+    category: params.category,
+    batch_id: params.batchId,
+    field: params.field || 'order_date',
+    from: params.from,
+    to: params.to,
+    exact: params.exact ? 'true' : undefined,
+    include_facets: params.includeFacets === false ? 'false' : 'true',
+    limit: params.limit || 25,
+    offset: params.offset || 0,
+  })
+  const res = await request(`/api/excel/records${qs}`)
+  return {
+    ...res,
+    items: (res.items || []).map(normalizeApiExcelRecord),
+  }
+}
+
+export async function apiFetchExcelBatches() {
+  return request('/api/excel/batches')
+}
+
+export async function apiDeleteExcelBatch(batchId) {
+  return request(`/api/excel/batches/${encodeURIComponent(batchId)}`, { method: 'DELETE' })
+}
+
+export async function apiDeleteExcelRecord(recordId) {
+  return request(`/api/excel/records/${encodeURIComponent(recordId)}`, { method: 'DELETE' })
+}
+
+async function downloadAuthenticatedFile(path, fallbackFilename) {
+  const res = await fetch(`${API_BASE}${path}`, { credentials: 'include', headers: authHeaders() })
+  if (!res.ok) {
+    const text = await res.text()
+    throw new Error(text || `Download failed (${res.status})`)
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = fallbackFilename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+export async function apiDownloadExcelExport(params = {}, filename = 'yindu-excel-records.xlsx') {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    source_file: params.sourceFile,
+    sheet: params.sheet,
+    customer: params.customer,
+    status: params.status,
+    category: params.category,
+    batch_id: params.batchId,
+    field: params.field || 'order_date',
+    from: params.from,
+    to: params.to,
+    exact: params.exact ? 'true' : undefined,
+  })
+  return downloadAuthenticatedFile(`/api/excel/export${qs}`, filename)
+}
+
+export async function apiSearchImage({ file, imageUrl, topK = 12, sameThreshold = 0.9, excludeModelNo = '' }) {
+  let blob = file
+  if (!blob && imageUrl) {
+    const isLocalApi = imageUrl.startsWith('/') || (API_BASE && imageUrl.startsWith(API_BASE))
+    const r = await fetch(imageUrl, isLocalApi ? { credentials: 'include', headers: authHeaders() } : {})
+    if (!r.ok) throw new Error('Could not read selected model photo for search')
+    blob = await r.blob()
+  }
+  if (!blob) throw new Error('No query image provided')
+
+  const fd = new FormData()
+  fd.append('file', blob, blob.name || 'query.jpg')
+  fd.append('top_k', String(topK))
+  fd.append('same_threshold', String(sameThreshold))
+  fd.append('group_by_model', 'true')
+  if (excludeModelNo) fd.append('exclude_model_no', excludeModelNo)
+
+  return request('/api/search/image', { method: 'POST', body: fd })
+}
+
+export async function apiRagStatus() {
+  return request('/api/rag/status')
+}
+
+export async function apiExtractImageMetadata({ file, imageUrl, provider = 'auto' }) {
+  let blob = file
+  if (!blob && imageUrl) {
+    const isLocalApi = imageUrl.startsWith('/') || (API_BASE && imageUrl.startsWith(API_BASE))
+    const r = await fetch(imageUrl, isLocalApi ? { credentials: 'include', headers: authHeaders() } : {})
+    if (!r.ok) throw new Error('Could not read selected image')
+    blob = await r.blob()
+  }
+  if (!blob) throw new Error('Select or upload a photo first')
+  const fd = new FormData()
+  fd.append('file', blob, blob.name || 'model.jpg')
+  fd.append('provider', provider)
+  return request('/api/ai/extract-metadata', { method: 'POST', body: fd })
+}
+
+export async function apiRagIndex({ modelNo = '', vectorStore = '', extractMetadata = false, llmProvider = '' } = {}) {
+  return request('/api/rag/index', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model_no: modelNo || undefined,
+      vector_store: vectorStore || undefined,
+      extract_metadata: extractMetadata,
+      llm_provider: llmProvider || undefined,
+    }),
+  })
+}
+
+export async function apiRagStartIndexJob({
+  vectorStore = 'chroma',
+  extractMetadata = true,
+  llmProvider = '',
+  onlyMissingMetadata = true,
+  reindexDinov2 = true,
+} = {}) {
+  return request('/api/rag/index-job', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      vector_store: vectorStore,
+      extract_metadata: extractMetadata,
+      llm_provider: llmProvider || undefined,
+      only_missing_metadata: onlyMissingMetadata,
+      reindex_dinov2: reindexDinov2,
+    }),
+  })
+}
+
+export async function apiRagIndexJobStatus() {
+  return request('/api/rag/index-job')
+}
+
+export async function apiRagStopIndexJob() {
+  return request('/api/rag/index-job', { method: 'DELETE' })
+}
+
+const _imageBlobCache = new Map()
+
+async function fetchImageBlobCached(imageUrl) {
+  if (_imageBlobCache.has(imageUrl)) return _imageBlobCache.get(imageUrl)
+  const isLocalApi = imageUrl.startsWith('/') || (API_BASE && imageUrl.startsWith(API_BASE))
+  const r = await fetch(imageUrl, isLocalApi ? { credentials: 'include', headers: authHeaders() } : {})
+  if (!r.ok) throw new Error('Could not read selected model photo for search')
+  const blob = await r.blob()
+  if (_imageBlobCache.size >= 24) {
+    const firstKey = _imageBlobCache.keys().next().value
+    _imageBlobCache.delete(firstKey)
+  }
+  _imageBlobCache.set(imageUrl, blob)
+  return blob
+}
+
+export async function apiRagSearch({
+  file,
+  imageUrl,
+  query = '',
+  vectorStore = 'chroma',
+  mode = 'hybrid',
+  preset = 'balanced',
+  llmProvider = 'auto',
+  category = '',
+  maker = '',
+  minCost = '',
+  maxCost = '',
+  minScore = 0,
+  crop = null,
+  smartQuery = true,
+  rerank = false,
+  sourceModelNo = '',
+  topK = 12,
+  excludeModelNo = '',
+}) {
+  let blob = file
+  if (!blob && imageUrl) {
+    blob = await fetchImageBlobCached(imageUrl)
+  }
+  const fd = new FormData()
+  if (blob) fd.append('file', blob, blob.name || 'query.jpg')
+  if (query) fd.append('query', query)
+  fd.append('vector_store', vectorStore)
+  fd.append('mode', mode)
+  fd.append('preset', preset)
+  fd.append('llm_provider', llmProvider)
+  if (category) fd.append('category', category)
+  if (maker) fd.append('maker', maker)
+  if (minCost !== '' && minCost != null) fd.append('min_cost', String(minCost))
+  if (maxCost !== '' && maxCost != null) fd.append('max_cost', String(maxCost))
+  fd.append('min_score', String(minScore || 0))
+  if (crop && Array.isArray(crop) && crop.length === 4) fd.append('crop', JSON.stringify(crop))
+  fd.append('smart_query', String(Boolean(smartQuery)))
+  fd.append('rerank', String(Boolean(rerank)))
+  if (sourceModelNo) fd.append('source_model_no', sourceModelNo)
+  fd.append('top_k', String(topK))
+  if (excludeModelNo) fd.append('exclude_model_no', excludeModelNo)
+
+  const res = await request('/api/rag/search', { method: 'POST', body: fd })
+  return {
+    ...res,
+    results: (res.results || []).map((item) => ({
+      ...item,
+      matched_photo_url: item.matched_photo_url ? resolveMediaUrl(item.matched_photo_url) : '',
+      model: normalizeApiModel(item.model),
+    })),
+  }
+}

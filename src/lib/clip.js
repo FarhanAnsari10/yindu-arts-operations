@@ -87,7 +87,10 @@ export async function embedImage(src, modelId) {
   const extractor = await loadClipEngine(modelId ? { forceModelId: modelId } : {})
   const hit2 = cachedEmbedding(src, active.id)
   if (hit2) return hit2
-  const out = await extractor(src) // Tensor [1, dim]
+  const out = await Promise.race([
+    extractor(src), // Tensor [1, dim]
+    new Promise((_, rej) => setTimeout(() => rej(new Error('Image embed timeout')), 10000)),
+  ])
   let vec = Array.from(out.data || []).slice(0, active.dim)
   const norm = Math.sqrt(vec.reduce((s, v) => s + v * v, 0)) || 1
   vec = vec.map((v) => Math.round((v / norm) * 1e5) / 1e5)

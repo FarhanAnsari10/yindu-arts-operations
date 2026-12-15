@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime
@@ -13,8 +14,7 @@ from typing import Any
 
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, Response
 from PIL import Image, UnidentifiedImageError
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -24,8 +24,19 @@ try:
 except Exception:  # QR dependency is optional for API-only deployments.
     qrcode = None  # type: ignore[assignment]
 
-from . import ai
-from .db import IS_POSTGRES, VECTOR_DIM, ExcelRecord, Model, Photo, Vector, get_db, init_db
+from . import ai, rag
+from .auth import configure_auth, get_current_user, require_perm, router as auth_router, write_audit_log
+from .db import IS_POSTGRES, VECTOR_DIM, ExcelRecord, Model, Photo, User, Vector, get_db, init_db
+from .excel_catalogue import parse_catalogue_xlsx
+from .security import sanitize_excel_cell
+from .storage import (
+    delete_photo_assets,
+    open_stored_image,
+    prepare_image_bytes,
+    save_photo_assets,
+    storage_info,
+    storage_url,
+)
 
 _RAW_STORAGE = os.getenv("STORAGE_DIR", "storage")
 STORAGE_ROOT = Path(_RAW_STORAGE).expanduser()
@@ -33,33 +44,34 @@ if not STORAGE_ROOT.is_absolute():
     STORAGE_ROOT = (Path(__file__).resolve().parents[1] / STORAGE_ROOT).resolve()
 
 APP_URL = os.getenv("APP_URL", "http://127.0.0.1:5173").rstrip("/")
-API_KEY = os.getenv("API_KEY", "")
 EMBED_ON_UPLOAD = os.getenv("EMBED_ON_UPLOAD", "true").lower() not in {"0", "false", "no", "off"}
+MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(15 * 1024 * 1024)))
+MAX_EXCEL_BYTES = int(os.getenv("MAX_EXCEL_BYTES", str(30 * 1024 * 1024)))
 MODEL_NO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 QR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
 STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
 (STORAGE_ROOT / "photos").mkdir(parents=True, exist_ok=True)
+configure_auth(STORAGE_ROOT)
+
+_raw_origins = os.getenv("CORS_ORIGINS", "")
+CORS_ORIGINS = [
+    o.strip().rstrip("/")
+    for o in (_raw_origins.split(",") if _raw_origins.strip() else [APP_URL, "http://127.0.0.1:5173", "http://localhost:5173"])
+    if o.strip() and o.strip() != "*"
+]
+CORS_ORIGINS = list(dict.fromkeys(CORS_ORIGINS))
+
+api_security = [Depends(get_current_user)]
 
 
-def verify_api_key(request: Request) -> None:
-    """Optional shared-secret guard for internal deployments.
-
-    Set API_KEY to require X-API-Key (or Authorization: Bearer <key>) on /api routes.
-    Leave it unset only for local development on a trusted machine/network.
-    """
-    if not API_KEY:
-        return
-    supplied = request.headers.get("x-api-key", "")
-    if not supplied:
-        auth = request.headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            supplied = auth[7:].strip()
-    if not secrets.compare_digest(supplied, API_KEY):
-        raise HTTPException(status_code=401, detail="Missing or invalid API key")
-
-
-api_security = [Depends(verify_api_key)]
+def _read_limited_bytes(raw: bytes, limit: int, label: str) -> bytes:
+    if len(raw) > limit:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{label} exceeds maximum size of {limit // (1024 * 1024)} MB",
+        )
+    return raw
 
 
 @asynccontextmanager
@@ -67,6 +79,8 @@ async def lifespan(_app: FastAPI):
     STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
     (STORAGE_ROOT / "photos").mkdir(parents=True, exist_ok=True)
     init_db()
+    if os.getenv("WARMUP_AI_ON_BOOT", "true").lower() not in {"0", "false", "no", "off"}:
+        threading.Thread(target=rag.warmup_models, args=(STORAGE_ROOT,), daemon=True).start()
     yield
 
 
@@ -78,25 +92,43 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Requested-With"],
 )
-app.mount("/storage", StaticFiles(directory=str(STORAGE_ROOT)), name="storage")
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
+    if request.url.path.startswith("/api/auth"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
+app.include_router(auth_router)
+
+
+@app.get("/storage/{file_path:path}")
+def serve_protected_storage(
+    file_path: str,
+    _user: User = Depends(get_current_user),
+) -> FileResponse:
+    photos_root = (STORAGE_ROOT / "photos").resolve()
+    target = (STORAGE_ROOT / file_path).resolve()
+    if not target.is_relative_to(photos_root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(target, headers={"Cache-Control": "private, max-age=3600"})
 
 
 def qr_payload(model: Model) -> str:
     return f"YINDUARTS|{model.qr_id}|{model.model_no}|{APP_URL}/#/model/{model.model_no}"
-
-
-def safe_segment(value: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", value or "").strip("-._")
-    return cleaned or "model"
-
-
-def storage_url(path: str) -> str:
-    return "/storage/" + (path or "").lstrip("/")
 
 
 def _json_len(value: str) -> int:
@@ -125,10 +157,20 @@ def photo_dict(photo: Photo, model: Model | None = None) -> dict[str, Any]:
     if model is not None:
         result["model_no"] = model.model_no
         result["model_name"] = model.name
+        result["category"] = model.category or ""
+        result["maker"] = model.maker or ""
+        result["material"] = model.material or ""
+        result["cost"] = model.cost or 0
     return result
 
 
 def model_dict(model: Model, photos: list[Photo] | None = None) -> dict[str, Any]:
+    ai_meta: dict[str, Any] = {}
+    if getattr(model, "ai_metadata_json", ""):
+        try:
+            ai_meta = json.loads(model.ai_metadata_json or "{}")
+        except Exception:
+            ai_meta = {}
     return {
         "id": model.id,
         "model_no": model.model_no,
@@ -138,6 +180,7 @@ def model_dict(model: Model, photos: list[Photo] | None = None) -> dict[str, Any
         "material": model.material or "",
         "cost": model.cost or 0,
         "description": model.description or "",
+        "ai_metadata": ai_meta,
         "qr_id": model.qr_id,
         "qr_payload": qr_payload(model),
         "created_at": model.created_at.isoformat() if model.created_at else None,
@@ -168,18 +211,16 @@ def photos_for_models(db: Session, models: list[Model]) -> dict[int, list[Photo]
 
 
 def delete_photo_files(photo: Photo) -> None:
-    for rel_path in (photo.storage_path, photo.thumb_path):
-        if rel_path:
-            try:
-                (STORAGE_ROOT / rel_path).unlink(missing_ok=True)
-            except Exception:
-                pass
+    delete_photo_assets(
+        photo.storage_path or "",
+        photo.thumb_path or "",
+        getattr(photo, "cloudinary_public_id", "") or "",
+        STORAGE_ROOT,
+    )
 
 
-def embed_photo(photo: Photo) -> dict[str, Any]:
-    path = STORAGE_ROOT / photo.storage_path
-    with Image.open(path) as image:
-        result = ai.embed_image(image.convert("RGB"))
+def _apply_embedding(photo: Photo, image: Image.Image) -> dict[str, Any]:
+    result = ai.embed_image(image.convert("RGB"))
     vector = result["vector"]
     photo.embedding_json = json.dumps(vector)
     photo.embedding_engine = result["engine"]
@@ -188,50 +229,45 @@ def embed_photo(photo: Photo) -> dict[str, Any]:
     return result
 
 
-async def save_photo(db: Session, model: Model, upload: UploadFile) -> Photo:
-    data = await upload.read()
-    if not data:
-        raise HTTPException(status_code=400, detail=f"Empty upload: {upload.filename or 'photo'}")
+def embed_photo(photo: Photo) -> dict[str, Any]:
+    with open_stored_image(photo.storage_path, STORAGE_ROOT) as image:
+        return _apply_embedding(photo, image)
 
-    ext_by_format = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}
+
+def save_photo_bytes(db: Session, model: Model, data: bytes, filename_hint: str = "photo") -> Photo:
     try:
-        with Image.open(io.BytesIO(data)) as image:
-            image.load()
-            image_format = image.format or "JPEG"
-            thumb_source = image.convert("RGB")
-            thumb_source.thumbnail((480, 480), Image.LANCZOS)
-            thumb_bytes_io = io.BytesIO()
-            thumb_source.save(thumb_bytes_io, format="JPEG", quality=82, optimize=True)
-            thumb_data = thumb_bytes_io.getvalue()
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=f"Unsupported or corrupt image: {upload.filename or 'photo'}") from exc
+        ext, thumb_bytes, digest = prepare_image_bytes(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{exc}: {filename_hint}") from exc
 
-    folder = STORAGE_ROOT / "photos" / safe_segment(model.model_no)
-    folder.mkdir(parents=True, exist_ok=True)
-    stem = uuid.uuid4().hex
-    filename = f"{stem}{ext_by_format.get(image_format, '.jpg')}"
-    thumb_filename = f"{stem}_thumb.jpg"
-    original_path = folder / filename
-    thumb_path = folder / thumb_filename
-    original_path.write_bytes(data)
-    thumb_path.write_bytes(thumb_data)
-
-    rel_original = Path("photos") / safe_segment(model.model_no) / filename
-    rel_thumb = Path("photos") / safe_segment(model.model_no) / thumb_filename
+    storage_path, thumb_path, public_id = save_photo_assets(
+        model.model_no, data, ext, thumb_bytes, STORAGE_ROOT, model_name=model.name or ""
+    )
     photo = Photo(
         model_id=model.id,
-        storage_path=rel_original.as_posix(),
-        thumb_path=rel_thumb.as_posix(),
+        storage_path=storage_path,
+        thumb_path=thumb_path,
+        cloudinary_public_id=public_id,
+        image_sha256=digest,
     )
     try:
         db.add(photo)
         db.flush()
         if EMBED_ON_UPLOAD:
-            embed_photo(photo)
+            with Image.open(io.BytesIO(data)) as image:
+                image.load()
+                _apply_embedding(photo, image)
         return photo
     except Exception:
         delete_photo_files(photo)
         raise
+
+
+async def save_photo(db: Session, model: Model, upload: UploadFile) -> Photo:
+    data = _read_limited_bytes(await upload.read(), MAX_IMAGE_BYTES, upload.filename or "Photo")
+    if not data:
+        raise HTTPException(status_code=400, detail=f"Empty upload: {upload.filename or 'photo'}")
+    return save_photo_bytes(db, model, data, upload.filename or "photo")
 
 
 def generate_qr_id(db: Session, supplied: str | None) -> str:
@@ -261,17 +297,24 @@ def root() -> dict[str, Any]:
 
 
 @app.get("/health")
+@app.get("/api/health")
 def health() -> dict[str, Any]:
+    try:
+        rag_info = rag.rag_status(STORAGE_ROOT)
+    except Exception as exc:
+        rag_info = {"error": str(exc)}
     return {
         "status": "ok",
         "database": "postgresql+pgvector" if IS_POSTGRES else "sqlite",
-        "storage_dir": str(STORAGE_ROOT),
+        "storage": storage_info(STORAGE_ROOT),
         "ai": ai.engine_info(),
+        "rag": rag_info,
     }
 
 
-@app.post("/api/models", status_code=201, dependencies=api_security)
+@app.post("/api/models", status_code=201)
 async def create_model(
+    request: Request,
     model_no: str = Form(...),
     name: str = Form(...),
     category: str = Form(""),
@@ -279,15 +322,15 @@ async def create_model(
     material: str = Form(""),
     cost: float = Form(0),
     description: str = Form(""),
+    ai_metadata_json: str = Form(""),
     qr_id: str | None = Form(None),
-    photos: list[UploadFile] = File(...),
+    photos: list[UploadFile] = File(default=[]),
+    actor: User = Depends(require_perm("catalogue:write")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     model_no = model_no.strip()
     if not MODEL_NO_RE.match(model_no):
         raise HTTPException(status_code=422, detail="Invalid model_no")
-    if not photos:
-        raise HTTPException(status_code=422, detail="At least one photo is required")
     if db.query(Model.id).filter(Model.model_no == model_no).first():
         raise HTTPException(status_code=409, detail="Model number already exists")
 
@@ -300,14 +343,24 @@ async def create_model(
         material=material.strip(),
         cost=cost,
         description=description.strip(),
+        ai_metadata_json=ai_metadata_json.strip(),
         qr_id=qr_value,
     )
     saved: list[Photo] = []
     try:
         db.add(model)
         db.flush()
-        for upload in photos:
+        for upload in photos or []:
+            if not (upload.filename or "").strip():
+                continue
             saved.append(await save_photo(db, model, upload))
+        write_audit_log(
+            db,
+            actor,
+            "Model created",
+            f"{model.model_no} · {model.name} ({len(saved)} photo(s))",
+            request.client.host if request.client else "",
+        )
         db.commit()
         db.refresh(model)
     except HTTPException:
@@ -322,18 +375,20 @@ async def create_model(
         raise HTTPException(status_code=500, detail=f"Could not create model: {exc}") from exc
 
     rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
+    if EMBED_ON_UPLOAD:
+        try:
+            rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db)
+        except Exception:
+            pass
     return {"model": model_dict(model, rows), "qr_payload": qr_payload(model)}
 
 
-@app.get("/api/models", dependencies=api_security)
-def list_models(
-    q: str | None = Query(None),
-    category: str | None = Query(None),
-    maker: str | None = Query(None),
-    limit: int = Query(50, ge=1, le=500),
-    offset: int = Query(0, ge=0),
-    db: Session = Depends(get_db),
-) -> dict[str, Any]:
+def _filter_models_query(
+    db: Session,
+    q: str | None,
+    category: str | None,
+    maker: str | None,
+):
     query = db.query(Model)
     if q:
         pattern = f"%{q.strip()}%"
@@ -352,6 +407,19 @@ def list_models(
         query = query.filter(Model.category.ilike(f"%{category.strip()}%"))
     if maker:
         query = query.filter(Model.maker.ilike(f"%{maker.strip()}%"))
+    return query
+
+
+@app.get("/api/models", dependencies=api_security)
+def list_models(
+    q: str | None = Query(None),
+    category: str | None = Query(None),
+    maker: str | None = Query(None),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    query = _filter_models_query(db, q, category, maker)
     total = query.count()
     models = query.order_by(Model.model_no.asc()).offset(offset).limit(limit).all()
     grouped = photos_for_models(db, models)
@@ -363,14 +431,165 @@ def list_models(
     }
 
 
+@app.get("/api/models/export", dependencies=[Depends(require_perm("reports:export"))])
+def export_models_excel(
+    q: str | None = Query(None),
+    category: str | None = Query(None),
+    maker: str | None = Query(None),
+    include_images: bool = Query(True),
+    db: Session = Depends(get_db),
+) -> Response:
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.styles import Font
+
+    models = (
+        _filter_models_query(db, q, category, maker)
+        .order_by(Model.created_at.desc(), Model.id.desc())
+        .all()
+    )
+    grouped = photos_for_models(db, models)
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Model Catalogue"
+    sheet.freeze_panes = "A2"
+
+    headers = [
+        "Model No",
+        "Design Name",
+        "Category",
+        "Maker",
+        "Material",
+        "Cost",
+        "Description",
+        "Photos",
+        "QR ID",
+        "Created At",
+    ]
+    if include_images:
+        headers = ["Image", *headers]
+    sheet.append(headers)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+
+    widths = (
+        [14, 14, 28, 18, 18, 22, 12, 34, 10, 20, 14]
+        if include_images
+        else [14, 28, 18, 18, 22, 12, 34, 10, 20, 14]
+    )
+    for idx, width in enumerate(widths, start=1):
+        col_letter = sheet.cell(row=1, column=idx).column_letter
+        sheet.column_dimensions[col_letter].width = width
+
+    image_buffers: list[io.BytesIO] = []
+    for row_idx, model in enumerate(models, start=2):
+        model_photos = grouped.get(model.id, [])
+        created_str = model.created_at.date().isoformat() if model.created_at else ""
+        row_values = [
+            sanitize_excel_cell(model.model_no),
+            sanitize_excel_cell(model.name),
+            sanitize_excel_cell(model.category or ""),
+            sanitize_excel_cell(model.maker or ""),
+            sanitize_excel_cell(model.material or ""),
+            float(model.cost or 0),
+            sanitize_excel_cell(model.description or ""),
+            len(model_photos),
+            sanitize_excel_cell(model.qr_id),
+            created_str,
+        ]
+        if include_images:
+            row_values = ["", *row_values]
+        sheet.append(row_values)
+
+        if include_images and model_photos:
+            src_path = model_photos[0].thumb_path or model_photos[0].storage_path
+            if src_path:
+                try:
+                    with open_stored_image(src_path, STORAGE_ROOT) as img:
+                        thumb = img.convert("RGB")
+                        thumb.thumbnail((84, 84), Image.BILINEAR)
+                        buf = io.BytesIO()
+                        thumb.save(buf, format="JPEG", quality=72)
+                        buf.seek(0)
+                        image_buffers.append(buf)
+                        xl_img = XLImage(buf)
+                        xl_img.width = thumb.width
+                        xl_img.height = thumb.height
+                        sheet.add_image(xl_img, f"A{row_idx}")
+                        sheet.row_dimensions[row_idx].height = 68
+                except Exception:
+                    pass
+
+    out = io.BytesIO()
+    workbook.save(out)
+    return Response(
+        content=out.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=yindu-model-catalogue.xlsx"},
+    )
+
+
 @app.get("/api/models/{model_no}", dependencies=api_security)
 def get_model(model_no: str, db: Session = Depends(get_db)) -> dict[str, Any]:
     model = get_model_or_404(db, model_no)
     rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
+    if EMBED_ON_UPLOAD:
+        try:
+            rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db, skip_existing=True)
+        except Exception:
+            pass
     return {"model": model_dict(model, rows), "qr_payload": qr_payload(model)}
 
 
-@app.post("/api/models/{model_no}/photos", status_code=201, dependencies=api_security)
+@app.patch("/api/models/{model_no}", dependencies=[Depends(require_perm("catalogue:write"))])
+def update_model(
+    model_no: str,
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    model = get_model_or_404(db, model_no)
+    for field in ("name", "category", "maker", "material", "description"):
+        if field in payload and payload[field] is not None:
+            setattr(model, field, str(payload[field]).strip())
+    if "cost" in payload and payload["cost"] is not None:
+        try:
+            model.cost = float(payload["cost"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid cost") from exc
+    db.commit()
+    db.refresh(model)
+    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
+    if EMBED_ON_UPLOAD:
+        try:
+            rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db)
+        except Exception:
+            pass
+    return {"model": model_dict(model, rows)}
+
+
+@app.delete("/api/models/{model_no}")
+def delete_model(
+    model_no: str,
+    request: Request,
+    actor: User = Depends(require_perm("catalogue:delete")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    model = get_model_or_404(db, model_no)
+    rows = db.query(Photo).filter(Photo.model_id == model.id).all()
+    for photo in rows:
+        delete_photo_files(photo)
+    db.delete(model)
+    write_audit_log(db, actor, "Model deleted", f"{model_no} · {model.name}", request.client.host if request.client else "")
+    db.commit()
+    try:
+        rag.delete_model_vectors(model_no, STORAGE_ROOT)
+    except Exception:
+        pass
+    return {"deleted": model_no}
+
+
+@app.post("/api/models/{model_no}/photos", status_code=201, dependencies=[Depends(require_perm("catalogue:write"))])
 async def add_model_photos(
     model_no: str,
     photos: list[UploadFile] = File(...),
@@ -394,6 +613,12 @@ async def add_model_photos(
         for photo in saved:
             delete_photo_files(photo)
         raise HTTPException(status_code=500, detail=f"Could not add photos: {exc}") from exc
+    if EMBED_ON_UPLOAD:
+        try:
+            all_rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
+            rag.index_models_rag([(model, all_rows)], STORAGE_ROOT, db_session=db)
+        except Exception:
+            pass
     return {"photos": [photo_dict(photo, model) for photo in saved]}
 
 
@@ -424,7 +649,7 @@ def list_photos(
     }
 
 
-@app.post("/api/photos/index", dependencies=api_security)
+@app.post("/api/photos/index", dependencies=[Depends(require_perm("catalogue:write"))])
 def index_photos(
     payload: dict[str, Any] | None = Body(default=None),
     db: Session = Depends(get_db),
@@ -464,11 +689,13 @@ async def search_image(
     file: UploadFile = File(...),
     top_k: int = Form(12),
     exclude_model_no: str | None = Form(None),
+    same_threshold: float = Form(0.90),
+    group_by_model: bool = Form(True),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     if top_k < 1 or top_k > 100:
         raise HTTPException(status_code=422, detail="top_k must be between 1 and 100")
-    data = await file.read()
+    data = _read_limited_bytes(await file.read(), MAX_IMAGE_BYTES, "Search image")
     if not data:
         raise HTTPException(status_code=400, detail="Empty search image")
     try:
@@ -489,7 +716,7 @@ async def search_image(
                 db.query(Photo, distance.label("distance"))
                 .filter(Photo.embedding.isnot(None))
                 .order_by(distance)
-                .limit(max(top_k * 3, top_k))
+                .limit(max(top_k * 5, 50))
                 .all()
             )
             for photo, dist in rows:
@@ -515,23 +742,250 @@ async def search_image(
     model_ids = {photo.model_id for _, photo in candidates}
     models = {model.id: model for model in db.query(Model).filter(Model.id.in_(model_ids)).all()} if model_ids else {}
     results: list[dict[str, Any]] = []
+    seen_models: set[int] = set()
     for score, photo in candidates:
         model = models.get(photo.model_id)
         if exclude_model_no and model is not None and model.model_no == exclude_model_no.strip():
             continue
+        if group_by_model and model is not None:
+            if model.id in seen_models:
+                continue
+            seen_models.add(model.id)
         item = photo_dict(photo, model)
         item["score"] = round(score, 6)
         item["match_pct"] = round(score * 100, 2)
+        item["match_tier"] = "same" if score >= same_threshold else "similar"
         results.append(item)
         if len(results) >= top_k:
             break
 
+    same_count = sum(1 for r in results if r["match_tier"] == "same")
     return {
         "query_engine": query_result["engine"],
         "query_dim": query_result["dim"],
         "fallback_errors": query_result.get("fallback_errors", []),
         "search_backend": backend,
+        "same_threshold": same_threshold,
+        "same_count": same_count,
+        "similar_count": len(results) - same_count,
         "results": results,
+    }
+
+
+@app.get("/api/rag/status", dependencies=api_security)
+def get_rag_status() -> dict[str, Any]:
+    return rag.rag_status(STORAGE_ROOT)
+
+
+@app.post("/api/ai/extract-metadata", dependencies=api_security)
+async def ai_extract_metadata(
+    file: UploadFile = File(...),
+    provider: str = Form("auto"),
+) -> dict[str, Any]:
+    data = _read_limited_bytes(await file.read(), MAX_IMAGE_BYTES, "Image upload")
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty image upload")
+    try:
+        metadata = rag.extract_image_metadata(data, provider=provider)
+        return {"metadata": metadata}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"LLM metadata extraction failed: {exc}") from exc
+
+
+@app.post("/api/rag/index", dependencies=[Depends(require_perm("catalogue:write"))])
+def index_rag_store(
+    payload: dict[str, Any] | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    payload = payload or {}
+    model_no = str(payload.get("model_no") or "").strip()
+    vector_store = str(payload.get("vector_store") or "").strip() or None
+    extract_metadata = bool(payload.get("extract_metadata", False))
+    llm_provider = str(payload.get("llm_provider") or "").strip() or None
+
+    query = db.query(Model)
+    if model_no:
+        query = query.filter(Model.model_no == model_no)
+    models = query.order_by(Model.model_no.asc()).all()
+    grouped = photos_for_models(db, models)
+    pairs = [(m, grouped.get(m.id, [])) for m in models]
+
+    try:
+        result = rag.index_models_rag(
+            pairs,
+            STORAGE_ROOT,
+            vector_store=vector_store,
+            extract_metadata=extract_metadata,
+            llm_provider=llm_provider,
+            db_session=db,
+        )
+        return {**result, "status": rag.rag_status(STORAGE_ROOT)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"MultiVector indexing failed: {exc}") from exc
+
+
+@app.post("/api/rag/index-job", dependencies=[Depends(require_perm("catalogue:write"))])
+def start_rag_index_job(payload: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+    payload = payload or {}
+    vector_store = str(payload.get("vector_store") or "chroma").strip() or "chroma"
+    extract_metadata = bool(payload.get("extract_metadata", True))
+    llm_provider = str(payload.get("llm_provider") or "").strip() or None
+    only_missing_metadata = bool(payload.get("only_missing_metadata", True))
+    reindex_dinov2 = bool(payload.get("reindex_dinov2", True))
+    job = rag.start_background_index_job(
+        STORAGE_ROOT,
+        vector_store=vector_store,
+        extract_metadata=extract_metadata,
+        llm_provider=llm_provider,
+        only_missing_metadata=only_missing_metadata,
+        reindex_dinov2=reindex_dinov2,
+    )
+    return {"job": job, "status": rag.rag_status(STORAGE_ROOT)}
+
+
+@app.get("/api/rag/index-job", dependencies=api_security)
+def get_rag_index_job() -> dict[str, Any]:
+    return {"job": rag.get_index_job_status(), "status": rag.rag_status(STORAGE_ROOT)}
+
+
+@app.delete("/api/rag/index-job", dependencies=[Depends(require_perm("catalogue:write"))])
+def stop_rag_index_job() -> dict[str, Any]:
+    return {"job": rag.cancel_index_job(), "status": rag.rag_status(STORAGE_ROOT)}
+
+
+@app.post("/api/rag/search", dependencies=api_security)
+async def search_rag(
+    file: UploadFile | None = File(None),
+    query: str = Form(""),
+    vector_store: str = Form(""),
+    mode: str = Form("hybrid"),
+    preset: str = Form("balanced"),
+    llm_provider: str = Form("auto"),
+    category: str = Form(""),
+    maker: str = Form(""),
+    min_cost: str = Form(""),
+    max_cost: str = Form(""),
+    min_score: float = Form(0.0),
+    crop: str = Form(""),
+    smart_query: bool = Form(True),
+    rerank: bool = Form(False),
+    source_model_no: str = Form(""),
+    top_k: int = Form(12),
+    exclude_model_no: str = Form(""),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if top_k < 1 or top_k > 100:
+        raise HTTPException(status_code=422, detail="top_k must be between 1 and 100")
+    image_bytes: bytes | None = None
+    if file is not None:
+        image_bytes = _read_limited_bytes(await file.read(), MAX_IMAGE_BYTES, "Query image")
+        if not image_bytes:
+            image_bytes = None
+
+    def _opt_float(raw: str) -> float | None:
+        s = (raw or "").strip()
+        if not s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    min_cost_val = _opt_float(min_cost)
+    max_cost_val = _opt_float(max_cost)
+    crop_box: list[float] | None = None
+    if crop.strip():
+        try:
+            parsed_crop = json.loads(crop)
+            if isinstance(parsed_crop, list) and len(parsed_crop) == 4:
+                crop_box = [float(v) for v in parsed_crop]
+        except Exception:
+            crop_box = None
+
+    has_filters = bool(category.strip() or maker.strip() or min_cost_val is not None or max_cost_val is not None)
+    if not image_bytes and not query.strip() and not has_filters:
+        raise HTTPException(status_code=400, detail="Provide an image file, a text query, or search filters")
+
+    try:
+        rag_res = rag.search_multivector(
+            STORAGE_ROOT,
+            image_bytes=image_bytes,
+            query_text=query.strip(),
+            vector_store=vector_store.strip() or None,
+            mode=mode.strip() or "hybrid",
+            preset=preset.strip() or "balanced",
+            llm_provider=llm_provider.strip() or None,
+            category=category.strip(),
+            maker=maker.strip(),
+            min_cost=min_cost_val,
+            max_cost=max_cost_val,
+            min_score=float(min_score or 0.0),
+            crop_box=crop_box,
+            smart_query=smart_query,
+            rerank=rerank,
+            source_model_no=source_model_no.strip(),
+            top_k=top_k + (2 if exclude_model_no else 0),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"MultiVector search failed: {exc}") from exc
+
+    hit_nos = [h["model_no"] for h in rag_res["hits"]]
+    models = db.query(Model).filter(Model.model_no.in_(hit_nos)).all() if hit_nos else []
+    by_no = {m.model_no: m for m in models}
+    grouped = photos_for_models(db, models)
+
+    enriched = []
+    for h in rag_res["hits"]:
+        if exclude_model_no and h["model_no"] == exclude_model_no.strip():
+            continue
+        m = by_no.get(h["model_no"])
+        if m is None:
+            continue
+        photos = grouped.get(m.id, [])
+        by_photo_id = {p.id: p for p in photos}
+        matched_photo = by_photo_id.get(h.get("matched_photo_id")) or (photos[0] if photos else None)
+        matched_photo_url = ""
+        if matched_photo is not None:
+            matched_photo_url = storage_url(matched_photo.thumb_path or matched_photo.storage_path)
+        elif h.get("matched_thumb_path"):
+            matched_photo_url = storage_url(h["matched_thumb_path"])
+        elif h.get("matched_photo_path"):
+            matched_photo_url = storage_url(h["matched_photo_path"])
+        enriched.append(
+            {
+                "model": model_dict(m, photos),
+                "score": h["score"],
+                "match_pct": h["match_pct"],
+                "visual_score": h["visual_score"],
+                "openclip_score": h.get("openclip_score", 0.0),
+                "dinov2_score": h.get("dinov2_score", 0.0),
+                "metadata_score": h["metadata_score"],
+                "lexical_score": h.get("lexical_score", 0.0),
+                "llm_score": h.get("llm_score"),
+                "match_reason": h.get("match_reason", ""),
+                "matched_attrs": h.get("matched_attrs", []),
+                "matched_photo_url": matched_photo_url,
+            }
+        )
+        if len(enriched) >= top_k:
+            break
+
+    return {
+        "vector_store": rag_res["vector_store"],
+        "mode": rag_res["mode"],
+        "preset": rag_res.get("preset", "balanced"),
+        "reranked": rag_res.get("reranked", False),
+        "query_metadata": rag_res["query_metadata"],
+        "query_analysis": rag_res.get("query_analysis"),
+        "timing_ms": rag_res.get("timing_ms"),
+        "warnings": rag_res["warnings"],
+        "results": enriched,
     }
 
 
@@ -553,6 +1007,11 @@ def get_by_qr(qr_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
     if model is None:
         raise HTTPException(status_code=404, detail="QR code not found")
     rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
+    if EMBED_ON_UPLOAD:
+        try:
+            rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db, skip_existing=True)
+        except Exception:
+            pass
     return {"model": model_dict(model, rows), "qr_payload": qr_payload(model)}
 
 
@@ -563,14 +1022,16 @@ def get_model_qr_png(model_no: str, db: Session = Depends(get_db)) -> Response:
 
 
 HEADER_ALIASES: dict[str, set[str]] = {
-    "model_no": {"model no", "model number", "model", "design code", "code", "sku", "item code"},
-    "name": {"design name", "name", "design", "item", "item name"},
-    "customer": {"customer", "customer name", "client", "buyer"},
-    "material": {"material", "fabric", "fabric type"},
-    "qty": {"qty", "quantity", "required qty", "required quantity", "count"},
-    "status": {"status", "order status", "state"},
-    "order_date": {"order date", "ordered date", "date"},
-    "dispatch_date": {"dispatch date", "dispatched date", "delivery date", "delivered date"},
+    "model_no": {"model no", "model number", "model", "design no", "design number", "design code", "item no", "code", "sku", "article"},
+    "design_name": {"design name", "name", "design", "product", "product name", "item", "item name", "particulars"},
+    "category": {"category", "design category", "type", "collection"},
+    "maker": {"maker", "artisan", "worker", "tailor", "karigar", "prepared by"},
+    "material": {"material", "materials", "raw material", "fabric", "fabric type"},
+    "customer": {"customer", "customer name", "client", "buyer", "buyer name", "party"},
+    "qty": {"qty", "quantity", "required qty", "required quantity", "pcs", "pieces", "amount", "nos", "numbers", "count"},
+    "status": {"status", "order status", "state", "stage"},
+    "order_date": {"order date", "order dt", "ordered date", "booking date", "order placed date", "date of order", "date"},
+    "dispatch_date": {"material dispatch date", "dispatch date", "dispatch dt", "dispatched date", "sent date", "delivery date", "delivered date"},
 }
 ALIAS_TO_FIELD = {alias: field for field, aliases in HEADER_ALIASES.items() for alias in aliases}
 DATE_PATTERNS = (
@@ -601,9 +1062,22 @@ def normalize_date(value: Any) -> str:
         return value.date().isoformat()
     if isinstance(value, date):
         return value.isoformat()
+    if isinstance(value, (int, float)) and 20000 < value < 80000:
+        from openpyxl.utils.datetime import from_excel
+
+        try:
+            dt = from_excel(value)
+            if isinstance(dt, datetime):
+                return dt.date().isoformat()
+            if isinstance(dt, date):
+                return dt.isoformat()
+        except Exception:
+            pass
     text = str(value).strip()
     if not text:
         return ""
+    if len(text) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", text):
+        return text[:10]
     for pattern in DATE_PATTERNS:
         try:
             return datetime.strptime(text, pattern).date().isoformat()
@@ -614,10 +1088,18 @@ def normalize_date(value: Any) -> str:
 
 def serializable(value: Any) -> Any:
     if isinstance(value, datetime):
-        return value.isoformat()
+        return value.date().isoformat() if value.hour == 0 and value.minute == 0 and value.second == 0 else value.isoformat()
     if isinstance(value, date):
         return value.isoformat()
     return value
+
+
+def _str_val(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
 
 
 def record_signature(model_no: str, values: dict[str, Any], order_date: str, dispatch_date: str) -> tuple[str, ...]:
@@ -635,8 +1117,6 @@ def record_signature(model_no: str, values: dict[str, Any], order_date: str, dis
 
 def existing_signatures(db: Session, model_no: str) -> set[tuple[str, ...]]:
     signatures: set[tuple[str, ...]] = set()
-    if not model_no:
-        return signatures
     rows = db.query(ExcelRecord).filter(ExcelRecord.model_no == model_no).all()
     for row in rows:
         try:
@@ -644,45 +1124,236 @@ def existing_signatures(db: Session, model_no: str) -> set[tuple[str, ...]]:
         except Exception:
             payload = {}
         values = {ALIAS_TO_FIELD.get(normalize_header(k), ""): v for k, v in payload.items()}
-        signatures.add(record_signature(row.model_no, values, row.order_date or "", row.dispatch_date or ""))
+        if row.qty and not values.get("qty"):
+            values["qty"] = row.qty
+        if row.customer and not values.get("customer"):
+            values["customer"] = row.customer
+        signatures.add(record_signature(row.model_no or "", values, row.order_date or "", row.dispatch_date or ""))
     return signatures
 
 
-def excel_record_dict(record: ExcelRecord) -> dict[str, Any]:
+def _safe_json_obj(raw_str: str | None) -> dict[str, Any]:
+    if not raw_str:
+        return {}
     try:
-        payload = json.loads(record.payload_json or "{}")
+        parsed = json.loads(raw_str)
+        return parsed if isinstance(parsed, dict) else {}
     except Exception:
-        payload = {}
+        return {}
+
+
+def excel_record_dict(record: ExcelRecord) -> dict[str, Any]:
+    payload = _safe_json_obj(record.payload_json)
+    dates = _safe_json_obj(getattr(record, "dates_json", "{}"))
+    if record.order_date and "Order Date" not in dates:
+        dates["Order Date"] = record.order_date
+    if record.dispatch_date and "Material Dispatch Date" not in dates:
+        dates["Material Dispatch Date"] = record.dispatch_date
+
+    # Backfill display fields from payload_json for legacy rows created before schema expansion.
+    mapped_from_payload: dict[str, Any] = {}
+    for k, v in payload.items():
+        target = ALIAS_TO_FIELD.get(normalize_header(k))
+        if target and target not in mapped_from_payload:
+            mapped_from_payload[target] = v
+
     return {
         "id": record.id,
+        "batch_id": getattr(record, "batch_id", "") or "",
         "source_file": record.source_file,
         "sheet": record.sheet,
         "excel_row": record.excel_row,
         "model_no": record.model_no or "",
+        "design_name": getattr(record, "design_name", "") or _str_val(mapped_from_payload.get("design_name")),
+        "category": getattr(record, "category", "") or _str_val(mapped_from_payload.get("category")),
+        "maker": getattr(record, "maker", "") or _str_val(mapped_from_payload.get("maker")),
+        "material": getattr(record, "material", "") or _str_val(mapped_from_payload.get("material")),
+        "customer": getattr(record, "customer", "") or _str_val(mapped_from_payload.get("customer")),
+        "qty": getattr(record, "qty", "") or _str_val(mapped_from_payload.get("qty")),
+        "status": getattr(record, "status", "") or _str_val(mapped_from_payload.get("status")),
         "order_date": record.order_date or "",
         "dispatch_date": record.dispatch_date or "",
+        "dates": dates,
         "payload": payload,
         "created_at": record.created_at.isoformat() if record.created_at else None,
     }
 
 
-@app.post("/api/excel/import", dependencies=api_security)
+def ingest_catalogue_xlsx(
+    db: Session,
+    xlsx_bytes: bytes,
+    source_name: str = "workbook.xlsx",
+    default_category: str = "",
+    require_photos: bool = True,
+) -> dict[str, Any]:
+    parsed = parse_catalogue_xlsx(xlsx_bytes, source_name=source_name, require_photos=require_photos)
+    created_models = 0
+    updated_models = 0
+    added_photos = 0
+    skipped_duplicate_photos = 0
+    errors: list[dict[str, str]] = []
+
+    for item in parsed["models"]:
+        model_no = item.model_no.strip()
+        if not MODEL_NO_RE.match(model_no):
+            errors.append({"model_no": model_no, "error": "Invalid model number"})
+            continue
+
+        model = db.query(Model).filter(Model.model_no == model_no).one_or_none()
+        is_new = model is None
+        if is_new:
+            model = Model(
+                model_no=model_no,
+                name=item.name,
+                category=default_category or item.category or "Catalogue",
+                maker=item.maker,
+                material=item.material,
+                cost=item.cost,
+                description=item.description,
+                qr_id=generate_qr_id(db, None),
+            )
+            db.add(model)
+            db.flush()
+        else:
+            changed = False
+            if (not model.name or model.name == f"Model {model_no}") and item.name and item.name != f"Model {model_no}":
+                model.name = item.name
+                changed = True
+            for attr in ("maker", "material", "description"):
+                if not getattr(model, attr) and getattr(item, attr):
+                    setattr(model, attr, getattr(item, attr))
+                    changed = True
+            if (not model.cost or model.cost == 0) and item.cost:
+                model.cost = item.cost
+                changed = True
+            if changed:
+                updated_models += 1
+
+        existing_hashes = {
+            row[0]
+            for row in db.query(Photo.image_sha256)
+            .filter(Photo.model_id == model.id, Photo.image_sha256 != "")
+            .all()
+        }
+        new_for_model = 0
+        for raw_bytes in item.photos:
+            import hashlib
+
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            if digest in existing_hashes:
+                skipped_duplicate_photos += 1
+                continue
+            try:
+                save_photo_bytes(db, model, raw_bytes, f"{model_no}.jpg")
+                existing_hashes.add(digest)
+                added_photos += 1
+                new_for_model += 1
+            except Exception as exc:
+                errors.append({"model_no": model_no, "error": str(exc)})
+
+        if is_new:
+            created_models += 1
+        elif new_for_model > 0:
+            updated_models += 1
+
+    db.commit()
+    return {
+        "source_file": source_name,
+        "parsed_models": parsed["unique_models"],
+        "created_models": created_models,
+        "updated_models": updated_models,
+        "added_photos": added_photos,
+        "skipped_duplicate_photos": skipped_duplicate_photos,
+        "skipped_no_photo": parsed["skipped_no_photo"],
+        "storage": storage_info(STORAGE_ROOT),
+        "errors": errors,
+    }
+
+
+@app.post("/api/catalogue/import-excel", dependencies=[Depends(require_perm("excel:import"))])
+async def import_catalogue_excel(
+    file: UploadFile = File(...),
+    category: str = Form(""),
+    require_photos: bool = Form(True),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    data = _read_limited_bytes(await file.read(), MAX_EXCEL_BYTES, "Excel file")
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty Excel file")
+    try:
+        return ingest_catalogue_xlsx(
+            db,
+            data,
+            source_name=file.filename or "workbook.xlsx",
+            default_category=category.strip(),
+            require_photos=require_photos,
+        )
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Could not import model workbook: {exc}") from exc
+
+
+def _detect_header_row_index(preview_rows: list[tuple[Any, ...]]) -> int:
+    """Return the 0-based index of the header row among preview_rows."""
+    best_idx = 0
+    best_hits = -1
+    first_non_empty = 0
+    saw_non_empty = False
+    for idx, row in enumerate(preview_rows[:25]):
+        non_empty = [c for c in row if c is not None and str(c).strip() != ""]
+        if not non_empty:
+            continue
+        if not saw_non_empty:
+            first_non_empty = idx
+            saw_non_empty = True
+        hits = sum(1 for c in non_empty if normalize_header(c) in ALIAS_TO_FIELD)
+        if hits > best_hits or (hits == best_hits and hits > 0 and len(non_empty) > len([c for c in preview_rows[best_idx] if c is not None and str(c).strip() != ""])):
+            best_hits = hits
+            best_idx = idx
+    return best_idx if best_hits > 0 else first_non_empty
+
+
+def _parse_csv_rows(data: bytes) -> list[tuple[str, list[tuple[Any, ...]]]]:
+    import csv
+
+    text_data = data.decode("utf-8-sig", errors="replace")
+    reader = csv.reader(io.StringIO(text_data))
+    return [("Sheet1", [tuple(row) for row in reader])]
+
+
+@app.post("/api/excel/import")
 async def import_excel(
+    request: Request,
     file: UploadFile = File(...),
     skip_duplicates: bool = Query(True),
+    include_records: bool = Query(True),
+    batch_id: str = Query(""),
+    actor: User = Depends(require_perm("excel:import")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from openpyxl import load_workbook
 
-    data = await file.read()
+    data = _read_limited_bytes(await file.read(), MAX_EXCEL_BYTES, "Excel file")
     if not data:
         raise HTTPException(status_code=400, detail="Empty Excel file")
-    try:
-        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Could not read Excel workbook: {exc}") from exc
 
-    catalogue_model_nos = {row[0] for row in db.query(Model.model_no).all()}
+    filename = file.filename or "workbook.xlsx"
+    lower_name = filename.lower()
+    sheets_data: list[tuple[str, list[tuple[Any, ...]]]] = []
+    if lower_name.endswith(".csv"):
+        sheets_data = _parse_csv_rows(data)
+    else:
+        try:
+            workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not read Excel workbook: {exc}") from exc
+        for worksheet in workbook.worksheets:
+            if not hasattr(worksheet, "iter_rows"):
+                continue
+            sheets_data.append((worksheet.title, list(worksheet.iter_rows(values_only=True))))
+
+    active_batch_id = batch_id.strip() or f"batch-{uuid.uuid4().hex[:12]}"
+    catalogue_model_nos = {row[0].lower() for row in db.query(Model.model_no).all()}
     signature_cache: dict[str, set[tuple[str, ...]]] = {}
     inserted: list[ExcelRecord] = []
     duplicate_rows = 0
@@ -690,67 +1361,199 @@ async def import_excel(
     empty_rows = 0
     sheet_summaries: list[dict[str, Any]] = []
 
-    for worksheet in workbook.worksheets:
-        rows = worksheet.iter_rows(values_only=True)
-        try:
-            header_values = next(rows)
-        except StopIteration:
-            sheet_summaries.append({"sheet": worksheet.title, "inserted": 0, "skipped": 0})
+    for sheet_title, all_rows in sheets_data:
+        if not all_rows:
+            sheet_summaries.append({"sheet": sheet_title, "inserted": 0, "skipped": 0})
             continue
+        header_idx = _detect_header_row_index(all_rows)
+        header_values = all_rows[header_idx] if header_idx < len(all_rows) else ()
         headers = [str(h).strip() if h is not None else "" for h in header_values]
+        # Trim trailing empty header cells if data rows are shorter
+        while headers and not headers[-1]:
+            headers.pop()
+        if not headers:
+            sheet_summaries.append({"sheet": sheet_title, "inserted": 0, "skipped": 0})
+            continue
+
         fields = [ALIAS_TO_FIELD.get(normalize_header(header), "") for header in headers]
         sheet_inserted = 0
         sheet_skipped = 0
 
-        for excel_row, values in enumerate(rows, start=2):
+        for excel_row, values in enumerate(all_rows[header_idx + 1 :], start=header_idx + 2):
             if values is None or all(v is None or str(v).strip() == "" for v in values):
                 empty_rows += 1
                 continue
-            raw = {headers[i] or f"Column {i + 1}": serializable(values[i]) for i in range(min(len(headers), len(values)))}
+            raw: dict[str, Any] = {}
+            dates_map: dict[str, str] = {}
             mapped: dict[str, Any] = {}
-            for field, value in zip(fields, values):
-                if field and field not in mapped:
-                    mapped[field] = value
-            model_no = str(mapped.get("model_no") or "").strip()
+            col_count = max(len(headers), len(values))
+            for i in range(col_count):
+                val = values[i] if i < len(values) else None
+                col_name = headers[i] if i < len(headers) and headers[i] else f"Column {i + 1}"
+                if col_name in raw:
+                    col_name = f"{col_name} ({i + 1})"
+                if i < len(headers) or (val is not None and str(val).strip() != ""):
+                    raw[col_name] = serializable(val)
+                    iso = normalize_date(val)
+                    if iso:
+                        dates_map[col_name] = iso
+                if i < len(fields) and fields[i] and fields[i] not in mapped:
+                    mapped[fields[i]] = val
+
+            model_no = _str_val(mapped.get("model_no"))
             order_date = normalize_date(mapped.get("order_date"))
             dispatch_date = normalize_date(mapped.get("dispatch_date"))
             signature = record_signature(model_no, mapped, order_date, dispatch_date)
             if model_no not in signature_cache:
                 signature_cache[model_no] = existing_signatures(db, model_no)
-            if skip_duplicates and signature in signature_cache[model_no]:
+            if skip_duplicates and (model_no or order_date or mapped.get("qty")) and signature in signature_cache[model_no]:
                 duplicate_rows += 1
                 sheet_skipped += 1
                 continue
 
             record = ExcelRecord(
-                source_file=file.filename or "workbook.xlsx",
-                sheet=worksheet.title,
+                batch_id=active_batch_id,
+                source_file=filename,
+                sheet=sheet_title,
                 excel_row=excel_row,
                 model_no=model_no,
+                design_name=_str_val(mapped.get("design_name")),
+                category=_str_val(mapped.get("category")),
+                maker=_str_val(mapped.get("maker")),
+                material=_str_val(mapped.get("material")),
+                customer=_str_val(mapped.get("customer")),
+                qty=_str_val(mapped.get("qty")),
+                status=_str_val(mapped.get("status")),
                 order_date=order_date,
                 dispatch_date=dispatch_date,
+                dates_json=json.dumps(dates_map, ensure_ascii=False),
                 payload_json=json.dumps(raw, ensure_ascii=False, default=str),
             )
             db.add(record)
             inserted.append(record)
             signature_cache[model_no].add(signature)
             sheet_inserted += 1
-            if model_no and model_no not in catalogue_model_nos:
+            if model_no and model_no.lower() not in catalogue_model_nos:
                 unmatched_rows += 1
-        sheet_summaries.append({"sheet": worksheet.title, "inserted": sheet_inserted, "skipped": sheet_skipped})
+        sheet_summaries.append({"sheet": sheet_title, "inserted": sheet_inserted, "skipped": sheet_skipped})
 
+    write_audit_log(
+        db,
+        actor,
+        "Excel imported",
+        f"{filename} · {len(inserted)} row(s) inserted",
+        request.client.host if request.client else "",
+    )
     db.commit()
-    for record in inserted:
-        db.refresh(record)
+    preview_records: list[dict[str, Any]] = []
+    if include_records:
+        for record in inserted[:500]:
+            db.refresh(record)
+            preview_records.append(excel_record_dict(record))
     return {
-        "source_file": file.filename or "workbook.xlsx",
+        "batch_id": active_batch_id,
+        "source_file": filename,
         "inserted": len(inserted),
         "duplicate_rows": duplicate_rows,
         "unmatched_rows": unmatched_rows,
         "empty_rows": empty_rows,
         "sheets": sheet_summaries,
-        "records": [excel_record_dict(record) for record in inserted],
+        "records": preview_records,
     }
+
+
+@app.post("/api/excel/records/bulk", dependencies=[Depends(require_perm("excel:import"))])
+def import_excel_records_bulk(
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    rows = payload.get("records")
+    if not isinstance(rows, list):
+        raise HTTPException(status_code=422, detail="records must be a list")
+
+    source_file = str(payload.get("source_file") or "workbook.xlsx").strip() or "workbook.xlsx"
+    active_batch_id = str(payload.get("batch_id") or "").strip() or f"batch-{uuid.uuid4().hex[:12]}"
+    skip_duplicates = bool(payload.get("skip_duplicates", True))
+
+    catalogue_model_nos = {row[0].lower() for row in db.query(Model.model_no).all()}
+    signature_cache: dict[str, set[tuple[str, ...]]] = {}
+    inserted_count = 0
+    duplicate_rows = 0
+    unmatched_rows = 0
+
+    for idx, item in enumerate(rows, start=1):
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+        dates_map = item.get("dates") if isinstance(item.get("dates"), dict) else {}
+        model_no = _str_val(item.get("modelNo") if "modelNo" in item else item.get("model_no"))
+        design_name = _str_val(item.get("designName") if "designName" in item else item.get("design_name"))
+        category = _str_val(item.get("category"))
+        maker = _str_val(item.get("maker"))
+        material = _str_val(item.get("material"))
+        customer = _str_val(item.get("customer"))
+        qty = _str_val(item.get("qty"))
+        status = _str_val(item.get("status"))
+        order_date = normalize_date(item.get("orderDate") if "orderDate" in item else item.get("order_date"))
+        dispatch_date = normalize_date(item.get("dispatchDate") if "dispatchDate" in item else item.get("dispatch_date"))
+
+        mapped_sig = {"model_no": model_no, "qty": qty, "customer": customer}
+        signature = record_signature(model_no, mapped_sig, order_date, dispatch_date)
+        if model_no not in signature_cache:
+            signature_cache[model_no] = existing_signatures(db, model_no)
+        if skip_duplicates and (model_no or order_date or qty) and signature in signature_cache[model_no]:
+            duplicate_rows += 1
+            continue
+
+        record = ExcelRecord(
+            batch_id=active_batch_id,
+            source_file=str(item.get("sourceFile") or item.get("source_file") or source_file),
+            sheet=str(item.get("sheet") or "Sheet1"),
+            excel_row=int(item.get("row") or item.get("excel_row") or idx),
+            model_no=model_no,
+            design_name=design_name,
+            category=category,
+            maker=maker,
+            material=material,
+            customer=customer,
+            qty=qty,
+            status=status,
+            order_date=order_date,
+            dispatch_date=dispatch_date,
+            dates_json=json.dumps({str(k): str(v) for k, v in dates_map.items() if v}, ensure_ascii=False),
+            payload_json=json.dumps(raw, ensure_ascii=False, default=str),
+        )
+        db.add(record)
+        signature_cache[model_no].add(signature)
+        inserted_count += 1
+        if model_no and model_no.lower() not in catalogue_model_nos:
+            unmatched_rows += 1
+
+    db.commit()
+    return {
+        "batch_id": active_batch_id,
+        "source_file": source_file,
+        "inserted": inserted_count,
+        "duplicate_rows": duplicate_rows,
+        "unmatched_rows": unmatched_rows,
+    }
+
+
+def _record_date_for_field(record: ExcelRecord, date_field: str) -> str:
+    norm = date_field.strip()
+    if norm in {"order_date", "Order Date"}:
+        return record.order_date or ""
+    if norm in {"dispatch_date", "Material Dispatch Date"}:
+        return record.dispatch_date or ""
+    dates = _safe_json_obj(getattr(record, "dates_json", "{}"))
+    val = dates.get(norm)
+    if val:
+        return str(val)
+    # Also check raw payload if dates_json was empty on legacy rows
+    payload = _safe_json_obj(record.payload_json)
+    if norm in payload:
+        return normalize_date(payload[norm])
+    return ""
 
 
 def query_excel_records(
@@ -761,51 +1564,255 @@ def query_excel_records(
     from_date: str | None,
     to_date: str | None,
     exact: bool,
+    source_file: str | None = None,
+    sheet: str | None = None,
+    customer: str | None = None,
+    status: str | None = None,
+    category: str | None = None,
+    batch_id: str | None = None,
 ) -> list[ExcelRecord]:
-    if date_field not in {"order_date", "dispatch_date"}:
-        raise HTTPException(status_code=422, detail="field must be order_date or dispatch_date")
     query = db.query(ExcelRecord)
     if q:
         pattern = f"%{q.strip()}%"
-        query = query.filter(or_(ExcelRecord.payload_json.ilike(pattern), ExcelRecord.model_no.ilike(pattern)))
+        query = query.filter(
+            or_(
+                ExcelRecord.payload_json.ilike(pattern),
+                ExcelRecord.model_no.ilike(pattern),
+                ExcelRecord.design_name.ilike(pattern),
+                ExcelRecord.customer.ilike(pattern),
+                ExcelRecord.material.ilike(pattern),
+                ExcelRecord.maker.ilike(pattern),
+                ExcelRecord.status.ilike(pattern),
+                ExcelRecord.source_file.ilike(pattern),
+                ExcelRecord.sheet.ilike(pattern),
+            )
+        )
     if model_no:
         query = query.filter(ExcelRecord.model_no.ilike(f"%{model_no.strip()}%"))
-    column = ExcelRecord.order_date if date_field == "order_date" else ExcelRecord.dispatch_date
-    if exact and from_date:
-        query = query.filter(column == from_date)
-    else:
-        if from_date:
-            query = query.filter(column >= from_date)
-        if to_date:
-            query = query.filter(column <= to_date)
-    return query.order_by(column.asc(), ExcelRecord.id.asc()).all()
+    if source_file:
+        query = query.filter(ExcelRecord.source_file == source_file.strip())
+    if sheet:
+        query = query.filter(ExcelRecord.sheet == sheet.strip())
+    if customer:
+        query = query.filter(ExcelRecord.customer == customer.strip())
+    if status:
+        query = query.filter(ExcelRecord.status == status.strip())
+    if category:
+        query = query.filter(ExcelRecord.category == category.strip())
+    if batch_id:
+        query = query.filter(ExcelRecord.batch_id == batch_id.strip())
+
+    norm_field = (date_field or "order_date").strip()
+    is_builtin_date = norm_field in {"order_date", "Order Date", "dispatch_date", "Material Dispatch Date"}
+    if is_builtin_date:
+        column = ExcelRecord.order_date if norm_field in {"order_date", "Order Date"} else ExcelRecord.dispatch_date
+        if exact and from_date:
+            query = query.filter(column == from_date)
+        else:
+            if from_date:
+                query = query.filter(column >= from_date)
+            if to_date:
+                query = query.filter(column <= to_date)
+        return query.order_by(column.desc(), ExcelRecord.id.desc()).all()
+
+    rows = query.order_by(ExcelRecord.id.desc()).all()
+    if not (from_date or to_date):
+        return rows
+    matched: list[ExcelRecord] = []
+    for record in rows:
+        val = _record_date_for_field(record, norm_field)
+        if exact and from_date:
+            if val == from_date:
+                matched.append(record)
+        else:
+            if from_date and (not val or val < from_date):
+                continue
+            if to_date and (not val or val > to_date):
+                continue
+            matched.append(record)
+    return matched
 
 
 @app.get("/api/excel/records", dependencies=api_security)
 def list_excel_records(
     q: str | None = Query(None),
     model_no: str | None = Query(None),
+    source_file: str | None = Query(None),
+    sheet: str | None = Query(None),
+    customer: str | None = Query(None),
+    status: str | None = Query(None),
+    category: str | None = Query(None),
+    batch_id: str | None = Query(None),
     field: str = Query("order_date", alias="field"),
     from_date: str | None = Query(None, alias="from"),
     to_date: str | None = Query(None, alias="to"),
     exact: bool = Query(False),
+    include_facets: bool = Query(True),
     limit: int = Query(500, ge=1, le=5000),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    rows = query_excel_records(db, q, model_no, field, from_date, to_date, exact)
-    return {
+    rows = query_excel_records(
+        db,
+        q,
+        model_no,
+        field,
+        from_date,
+        to_date,
+        exact,
+        source_file=source_file,
+        sheet=sheet,
+        customer=customer,
+        status=status,
+        category=category,
+        batch_id=batch_id,
+    )
+    matched_qty = 0.0
+    for r in rows:
+        try:
+            q_str = getattr(r, "qty", "") or ""
+            if not q_str:
+                payload = _safe_json_obj(r.payload_json)
+                for k, v in payload.items():
+                    if ALIAS_TO_FIELD.get(normalize_header(k)) == "qty":
+                        q_str = str(v or "")
+                        break
+            if q_str:
+                matched_qty += float(q_str)
+        except Exception:
+            pass
+
+    resp: dict[str, Any] = {
         "items": [excel_record_dict(record) for record in rows[offset : offset + limit]],
         "total": len(rows),
+        "matched_qty": int(matched_qty) if matched_qty.is_integer() else round(matched_qty, 2),
         "limit": limit,
         "offset": offset,
     }
+    if include_facets:
+        all_rows = db.query(ExcelRecord).all()
+        catalogue_nos = {row[0].lower() for row in db.query(Model.model_no).all()}
+        source_files: set[str] = set()
+        sheets: set[str] = set()
+        customers: set[str] = set()
+        statuses: set[str] = set()
+        categories: set[str] = set()
+        date_counts: dict[str, int] = {}
+        unmatched_all = 0
+        for r in all_rows:
+            if r.source_file:
+                source_files.add(r.source_file)
+            if r.sheet:
+                sheets.add(r.sheet)
+            if getattr(r, "customer", ""):
+                customers.add(r.customer)
+            if getattr(r, "status", ""):
+                statuses.add(r.status)
+            if getattr(r, "category", ""):
+                categories.add(r.category)
+            if r.model_no and r.model_no.lower() not in catalogue_nos:
+                unmatched_all += 1
+            for df in _safe_json_obj(getattr(r, "dates_json", "{}")).keys():
+                date_counts[df] = date_counts.get(df, 0) + 1
+            if r.order_date:
+                date_counts["Order Date"] = date_counts.get("Order Date", 0) + 1
+            if r.dispatch_date:
+                date_counts["Material Dispatch Date"] = date_counts.get("Material Dispatch Date", 0) + 1
+        resp["total_all"] = len(all_rows)
+        resp["unmatched_count"] = unmatched_all
+        resp["facets"] = {
+            "source_files": sorted(source_files),
+            "sheets": sorted(sheets),
+            "customers": sorted(customers),
+            "statuses": sorted(statuses),
+            "categories": sorted(categories),
+            "date_fields": sorted(date_counts.keys()),
+        }
+    return resp
 
 
-@app.get("/api/excel/export", dependencies=api_security)
+@app.get("/api/excel/batches", dependencies=api_security)
+def list_excel_batches(db: Session = Depends(get_db)) -> dict[str, Any]:
+    rows = db.query(ExcelRecord).order_by(ExcelRecord.id.desc()).all()
+    grouped: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        key = getattr(r, "batch_id", "") or f"file:{r.source_file}"
+        entry = grouped.get(key)
+        if entry is None:
+            entry = {
+                "batch_id": key,
+                "source_file": r.source_file,
+                "row_count": 0,
+                "sheets": set(),
+                "min_order_date": "",
+                "max_order_date": "",
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            grouped[key] = entry
+        entry["row_count"] += 1
+        if r.sheet:
+            entry["sheets"].add(r.sheet)
+        if r.order_date:
+            if not entry["min_order_date"] or r.order_date < entry["min_order_date"]:
+                entry["min_order_date"] = r.order_date
+            if not entry["max_order_date"] or r.order_date > entry["max_order_date"]:
+                entry["max_order_date"] = r.order_date
+
+    items = [
+        {
+            **v,
+            "sheets": sorted(v["sheets"]),
+        }
+        for v in grouped.values()
+    ]
+    return {"items": items, "total_records": len(rows)}
+
+
+@app.delete("/api/excel/batches/{batch_id}")
+def delete_excel_batch(
+    batch_id: str,
+    request: Request,
+    actor: User = Depends(require_perm("excel:import")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    if batch_id.startswith("file:"):
+        target_file = batch_id[5:]
+        deleted = db.query(ExcelRecord).filter(ExcelRecord.source_file == target_file).delete(synchronize_session=False)
+    else:
+        deleted = db.query(ExcelRecord).filter(ExcelRecord.batch_id == batch_id).delete(synchronize_session=False)
+    if not deleted:
+        db.commit()
+        raise HTTPException(status_code=404, detail="Batch not found")
+    write_audit_log(
+        db,
+        actor,
+        "Excel batch deleted",
+        f"{batch_id} · {deleted} row(s)",
+        request.client.host if request.client else "",
+    )
+    db.commit()
+    return {"deleted": deleted, "batch_id": batch_id}
+
+
+@app.delete("/api/excel/records/{record_id}", dependencies=[Depends(require_perm("excel:import"))])
+def delete_excel_record(record_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    deleted = db.query(ExcelRecord).filter(ExcelRecord.id == record_id).delete(synchronize_session=False)
+    db.commit()
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Record not found")
+    return {"deleted": record_id}
+
+
+@app.get("/api/excel/export", dependencies=[Depends(require_perm("reports:export"))])
 def export_excel_records(
     q: str | None = Query(None),
     model_no: str | None = Query(None),
+    source_file: str | None = Query(None),
+    sheet: str | None = Query(None),
+    customer: str | None = Query(None),
+    status: str | None = Query(None),
+    category: str | None = Query(None),
+    batch_id: str | None = Query(None),
     field: str = Query("order_date", alias="field"),
     from_date: str | None = Query(None, alias="from"),
     to_date: str | None = Query(None, alias="to"),
@@ -813,22 +1820,83 @@ def export_excel_records(
     db: Session = Depends(get_db),
 ) -> Response:
     from openpyxl import Workbook
+    from openpyxl.styles import Font
 
-    rows = query_excel_records(db, q, model_no, field, from_date, to_date, exact)
+    rows = query_excel_records(
+        db,
+        q,
+        model_no,
+        field,
+        from_date,
+        to_date,
+        exact,
+        source_file=source_file,
+        sheet=sheet,
+        customer=customer,
+        status=status,
+        category=category,
+        batch_id=batch_id,
+    )
+    enriched = [excel_record_dict(r) for r in rows]
+
+    base_headers = [
+        "Source Workbook",
+        "Worksheet",
+        "Excel Row",
+        "Model No",
+        "Design Name",
+        "Category",
+        "Maker",
+        "Material",
+        "Customer",
+        "Qty",
+        "Order Date",
+        "Material Dispatch Date",
+        "Status",
+    ]
+    base_norm = {normalize_header(h) for h in base_headers}
+    extra_headers: list[str] = []
+    seen_extra: set[str] = set()
+    for rec in enriched:
+        for key in (rec.get("payload") or {}).keys():
+            if key in seen_extra or normalize_header(key) in base_norm:
+                continue
+            seen_extra.add(key)
+            extra_headers.append(key)
+
+    all_headers = [*base_headers, *extra_headers]
     workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Excel Records"
-    sheet.append(["Source File", "Sheet", "Excel Row", "Model No", "Order Date", "Dispatch Date", "Raw JSON"])
-    for record in rows:
-        sheet.append([
-            record.source_file,
-            record.sheet,
-            record.excel_row,
-            record.model_no or "",
-            record.order_date or "",
-            record.dispatch_date or "",
-            record.payload_json,
-        ])
+    ws = workbook.active
+    ws.title = "Excel Records"
+    ws.freeze_panes = "A2"
+    ws.append(all_headers)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+
+    for rec in enriched:
+        payload = rec.get("payload") or {}
+        row_values = [
+            sanitize_excel_cell(rec["source_file"]),
+            sanitize_excel_cell(rec["sheet"]),
+            rec["excel_row"],
+            sanitize_excel_cell(rec["model_no"]),
+            sanitize_excel_cell(rec["design_name"]),
+            sanitize_excel_cell(rec["category"]),
+            sanitize_excel_cell(rec["maker"]),
+            sanitize_excel_cell(rec["material"]),
+            sanitize_excel_cell(rec["customer"]),
+            sanitize_excel_cell(rec["qty"]),
+            rec["order_date"],
+            rec["dispatch_date"],
+            sanitize_excel_cell(rec["status"]),
+            *[sanitize_excel_cell(payload.get(h, "")) for h in extra_headers],
+        ]
+        ws.append(row_values)
+
+    for idx, header in enumerate(all_headers, start=1):
+        col_letter = ws.cell(row=1, column=idx).column_letter
+        ws.column_dimensions[col_letter].width = min(38, max(14, len(str(header)) + 4))
+
     out = io.BytesIO()
     workbook.save(out)
     return Response(
