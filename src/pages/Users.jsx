@@ -171,7 +171,61 @@ export default function UsersPage({ go }) {
 
       <section className="panel mb-6 overflow-hidden">
         {db.users.length ? (
-          <div className="table-wrapper" tabIndex={0} role="region" aria-label="Users directory">
+          <>
+            <div className="divide-y divide-slate-200 md:hidden">
+              {db.users.map((u) => (
+                <article key={u.id} className="p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <span className={`${avatarCls(u.tint)} !h-9 !w-9 !text-[11px]`}>{u.initials}</span>
+                      <div className="min-w-0">
+                        <div className="truncate text-[13.5px] font-semibold text-slate-900">
+                          {u.name}
+                          {u.id === currentUser?.id && <span className="ml-1.5 text-[11px] font-bold text-orange-600">(you)</span>}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-slate-500">
+                          @{u.username}{u.designation ? ` · ${u.designation}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <Badge tone={ROLE_TONE[u.role]}>{u.role}</Badge>
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {u.totp_enabled ? <Badge tone="sage" dot>2FA On</Badge> : <Badge tone="gold" dot>2FA Off</Badge>}
+                      {u.active ? <Badge tone="sage" dot>Active</Badge> : <Badge tone="rose" dot>Inactive</Badge>}
+                      {u.locked && <Badge tone="rose">Locked</Badge>}
+                    </div>
+                    {manage && (
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          className={btnSmall}
+                          onClick={() => {
+                            setEditError('')
+                            setEditingId(u.id)
+                            setEdit({
+                              role: u.role,
+                              designation: u.designation || '',
+                              active: u.active,
+                              new_password: '',
+                              unlock: false,
+                              reset_2fa: false,
+                            })
+                          }}
+                        >
+                          <Pencil size={12} /> Edit
+                        </button>
+                        <button type="button" className={btnSmall} onClick={() => toggleActive(u)}>
+                          {u.active ? <><Ban size={12} /> Deactivate</> : <><Check size={12} /> Activate</>}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </article>
+              ))}
+            </div>
+            <div className="table-wrapper hidden md:block" tabIndex={0} role="region" aria-label="Users directory">
             <table className="tbl min-w-[820px]">
               <thead>
                 <tr>
@@ -261,6 +315,7 @@ export default function UsersPage({ go }) {
               </tbody>
             </table>
           </div>
+          </>
         ) : (
           <p className="px-6 py-10 text-center text-[13px] text-slate-500">No users.</p>
         )}
@@ -346,7 +401,29 @@ export default function UsersPage({ go }) {
               <RefreshCw size={12} className={auditBusy ? 'animate-spin' : ''} /> Refresh
             </button>
           </div>
-          <div className="table-wrapper border-t border-slate-200" tabIndex={0} role="region" aria-label="Security audit log">
+          <div className="divide-y divide-slate-200 border-t border-slate-200 md:hidden">
+            {auditLogs.length ? (
+              auditLogs.map((entry) => (
+                <article key={entry.id} className="p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Badge tone={entry.action.includes('failed') || entry.action.includes('locked') || entry.action.includes('blocked') ? 'rose' : 'clay'}>
+                      {entry.action}
+                    </Badge>
+                    <time className="font-mono text-[10.5px] text-slate-500">{fmtDateTime(entry.created_at)}</time>
+                  </div>
+                  <div className="mt-1.5 text-[12.5px] font-medium text-slate-900">
+                    {entry.user_name || '—'}
+                    {entry.username && <span className="ml-1.5 font-mono text-[10.5px] text-slate-500">@{entry.username}</span>}
+                  </div>
+                  <div className="mt-0.5 break-words text-[12px] text-slate-600">{entry.detail || '—'}</div>
+                  {entry.ip_address && <div className="mt-1 font-mono text-[10.5px] text-slate-400">IP: {entry.ip_address}</div>}
+                </article>
+              ))
+            ) : (
+              <p className="px-4 py-8 text-center text-[12.5px] text-slate-500">No audit events recorded yet.</p>
+            )}
+          </div>
+          <div className="table-wrapper hidden border-t border-slate-200 md:block" tabIndex={0} role="region" aria-label="Security audit log">
             <table className="tbl min-w-[720px]">
               <thead>
                 <tr>
@@ -438,8 +515,8 @@ export default function UsersPage({ go }) {
               </select>
             </Field>
             <Field label="Temporary password *" className="sm:col-span-2">
-              <div className="flex gap-2">
-                <div className="relative flex-1">
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <div className="relative min-w-0 flex-1">
                   <input
                     required
                     minLength={8}
@@ -481,7 +558,7 @@ export default function UsersPage({ go }) {
                 {formError}
               </p>
             )}
-            <div className="flex justify-end gap-2 pt-2 sm:col-span-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 sm:col-span-2">
               <button type="button" className={btnGhost} onClick={() => setShowAdd(false)}>
                 Cancel
               </button>
@@ -507,7 +584,7 @@ export default function UsersPage({ go }) {
               <input className={inputCls} value={edit.designation} onChange={(e) => setEdit({ ...edit, designation: e.target.value })} />
             </Field>
             <Field label="Reset password (optional)" className="sm:col-span-2">
-              <div className="flex gap-2">
+              <div className="flex flex-col gap-2 sm:flex-row">
                 <input
                   type="text"
                   minLength={8}
@@ -546,7 +623,7 @@ export default function UsersPage({ go }) {
                 {editError}
               </p>
             )}
-            <div className="flex justify-end gap-2 pt-2 sm:col-span-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 sm:col-span-2">
               <button type="button" className={btnGhost} onClick={() => setEditingId(null)}>
                 Cancel
               </button>

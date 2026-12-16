@@ -124,13 +124,13 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null }) {
 
       {!editing ? (
         <div className="grid items-start gap-5 xl:grid-cols-[1.7fr_1fr]">
-          <section className="panel p-5 sm:p-6">
-            <div className="relative flex min-h-[340px] max-h-[560px] items-center justify-center overflow-hidden rounded-2xl border border-slate-200 bg-slate-50 p-4">
+          <section className="panel p-4 sm:p-6">
+            <div className="relative flex min-h-[240px] max-h-[65dvh] items-center justify-center overflow-hidden rounded-2xl border border-slate-200 bg-slate-50 p-3 sm:min-h-[340px] sm:max-h-[560px] sm:p-4">
               <img
                 src={heroPhotos[activeIdx]}
                 alt={model.name}
                 onClick={() => setZoomOpen(true)}
-                className="max-h-[528px] w-auto max-w-full cursor-zoom-in rounded-xl object-contain shadow-sm"
+                className="max-h-[calc(65dvh-24px)] w-auto max-w-full cursor-zoom-in rounded-xl object-contain shadow-sm sm:max-h-[528px]"
               />
               {heroPhotos.length > 1 && (
                 <>
@@ -173,7 +173,7 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null }) {
                   onClick={() => setPhotoIdx(i)}
                   aria-label={`Photo ${i + 1}`}
                   aria-current={i === activeIdx ? 'true' : undefined}
-                  className={`h-16 w-[88px] overflow-hidden rounded-xl border-2 bg-slate-50 p-0.5 transition ${
+                  className={`h-14 w-16 overflow-hidden rounded-xl border-2 bg-slate-50 p-0.5 transition sm:h-16 sm:w-[88px] ${
                     i === activeIdx ? 'border-orange-600 shadow-sm ring-2 ring-orange-500/20' : 'border-transparent opacity-75 hover:opacity-100'
                   }`}
                 >
@@ -184,14 +184,14 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null }) {
                 <button
                   type="button"
                   onClick={() => photoRef.current?.click()}
-                  className="flex h-16 w-[88px] flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-slate-300 bg-slate-50 text-[10.5px] font-semibold text-slate-600 transition hover:border-orange-500 hover:bg-orange-50 hover:text-orange-600"
+                  className="flex h-14 w-16 flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-slate-300 bg-slate-50 text-[10px] font-semibold text-slate-600 transition hover:border-orange-500 hover:bg-orange-50 hover:text-orange-600 sm:h-16 sm:w-[88px] sm:text-[10.5px]"
                 >
                   <ImagePlus size={16} /> Add Photo
                 </button>
               )}
             </div>
 
-            <dl className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <dl className="mt-6 grid grid-cols-1 gap-2.5 min-[380px]:grid-cols-2 sm:grid-cols-3 sm:gap-3">
               {[
                 ['Model number', model.modelNo],
                 ['Category', model.category],
@@ -200,9 +200,9 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null }) {
                 ['Cost', fmtINR(model.cost)],
                 ['Photographs', `${model.photoCount ?? model.photos.length}`],
               ].map(([k, v]) => (
-                <div key={k} className="rounded-xl border border-slate-200/80 bg-slate-50 px-3.5 py-3">
+                <div key={k} className="min-w-0 rounded-xl border border-slate-200/80 bg-slate-50 px-3.5 py-3">
                   <dt className="text-[10px] font-bold uppercase tracking-[0.12em] text-slate-500">{k}</dt>
-                  <dd className="mt-1 text-[13.5px] font-semibold text-slate-900">{v}</dd>
+                  <dd className="mt-1 break-words text-[13.5px] font-semibold text-slate-900">{v}</dd>
                 </div>
               ))}
             </dl>
@@ -261,25 +261,27 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null }) {
               )}
             </div>
 
-            {can('catalogue:write') && (
+            {(can('catalogue:write') || can('catalogue:delete')) && (
               <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-4">
-                <button
-                  type="button"
-                  className={btnGhost}
-                  onClick={() => {
-                    setEdit({
-                      name: model.name,
-                      category: model.category,
-                      maker: model.maker,
-                      material: model.material,
-                      cost: model.cost,
-                      description: model.description,
-                    })
-                    setEditing(true)
-                  }}
-                >
-                  <Pencil size={14} /> Edit details
-                </button>
+                {can('catalogue:write') ? (
+                  <button
+                    type="button"
+                    className={btnGhost}
+                    onClick={() => {
+                      setEdit({
+                        name: model.name,
+                        category: model.category,
+                        maker: model.maker,
+                        material: model.material,
+                        cost: model.cost,
+                        description: model.description,
+                      })
+                      setEditing(true)
+                    }}
+                  >
+                    <Pencil size={14} /> Edit details
+                  </button>
+                ) : <span />}
                 {can('catalogue:delete') && (
                   <button type="button" className={btnDanger} onClick={() => setConfirmDelete(true)}>
                     <Trash2 size={14} /> Delete model
@@ -301,7 +303,7 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null }) {
               <p className="mx-auto mt-1.5 break-all rounded-lg bg-slate-50 px-2.5 py-1.5 font-mono text-[10px] leading-relaxed text-slate-500">
                 {qrPayload(model)}
               </p>
-              <div className="mt-4 flex justify-center gap-2">
+              <div className="mt-4 flex flex-wrap justify-center gap-2">
                 <button type="button" className={btnSmall} onClick={() => downloadQr(model)}>
                   <Download size={13} /> Download PNG
                 </button>
@@ -361,7 +363,7 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null }) {
           <Field label="Description" className="sm:col-span-2">
             <textarea className={inputCls} rows={3} value={edit.description} onChange={(e) => setEdit({ ...edit, description: e.target.value })} />
           </Field>
-          <div className="flex justify-end gap-2 sm:col-span-2">
+          <div className="flex flex-wrap justify-end gap-2 sm:col-span-2">
             <button type="button" className={btnGhost} onClick={() => setEditing(false)}>
               Cancel
             </button>
@@ -373,7 +375,7 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null }) {
       {zoomOpen && (
         <Modal wide title={`${model.modelNo} · ${model.name}`} sub={`Photo ${activeIdx + 1} of ${heroPhotos.length}`} onClose={() => setZoomOpen(false)}>
           <div className="relative flex items-center justify-center rounded-2xl bg-slate-50 p-3">
-            <img src={heroPhotos[activeIdx]} alt={model.name} className="max-h-[70vh] w-auto max-w-full rounded-xl object-contain" />
+            <img src={heroPhotos[activeIdx]} alt={model.name} className="max-h-[68dvh] w-auto max-w-full rounded-xl object-contain" />
             {heroPhotos.length > 1 && (
               <>
                 <button
@@ -403,8 +405,8 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null }) {
           title={`Delete model ${model.modelNo}?`}
           message={`This will permanently remove "${model.name}" (${model.modelNo}) and its QR code will stop resolving.`}
           confirmLabel="Delete model"
-          onConfirm={() => {
-            deleteModel(model.id)
+          onConfirm={async () => {
+            await deleteModel(model.id, model)
             go('catalogue')
           }}
           onClose={() => setConfirmDelete(false)}

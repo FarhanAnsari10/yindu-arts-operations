@@ -616,7 +616,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                 <ImagePlus size={14} /> Upload photo
               </button>
               <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={pickFile} />
-              <div className="min-w-[180px] flex-1">
+              <div className="w-full min-w-0 sm:min-w-[180px] sm:flex-1">
                 <select className={inputCls} value={pickModelNo} onChange={(e) => pickCatalogue(e.target.value)} aria-label="Pick catalogue model">
                   <option value="">…or pick an existing model</option>
                   {excelOnlyModels.map((m) => (
@@ -631,7 +631,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
             {querySrc ? (
               <div className="mt-3.5 rounded-2xl border border-slate-200 bg-slate-50 p-3">
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <span className="truncate font-mono text-[11px] font-bold text-slate-800">{queryLabel}</span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] font-bold text-slate-800">{queryLabel}</span>
                   <div className="flex items-center gap-1.5">
                     {useBackendRag && (
                       <button
@@ -678,7 +678,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
 
                 <div className="flex items-center justify-center overflow-hidden rounded-xl bg-white p-2">
                   <div
-                    className={`relative inline-block select-none ${cropMode ? 'cursor-crosshair' : ''}`}
+                    className={`relative inline-block select-none ${cropMode ? 'cursor-crosshair touch-none' : ''}`}
                     onPointerDown={onCropPointerDown}
                     onPointerMove={onCropPointerMove}
                     onPointerUp={onCropPointerUp}
@@ -783,7 +783,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
             <div className="mt-4 space-y-3 rounded-2xl border border-slate-200 bg-slate-50 p-3.5">
               <div>
                 <span className="lbl">Search focus</span>
-                <div className="grid grid-cols-3 gap-1.5">
+                <div className="grid grid-cols-1 gap-1.5 min-[400px]:grid-cols-3">
                   {PRESET_OPTIONS.map((p) => (
                     <button
                       key={p.id}
@@ -817,7 +817,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
 
               {showFilters && (
                 <div className="space-y-3 border-t border-slate-200 pt-3">
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-1 gap-2.5 min-[400px]:grid-cols-2">
                     <Field label="Category">
                       <select className={inputCls} value={filterCategory} onChange={(e) => setFilterCategory(e.target.value)}>
                         <option value="">All categories</option>
@@ -841,7 +841,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                       <input className={inputCls} type="number" min="0" value={maxCost} onChange={(e) => setMaxCost(e.target.value)} placeholder="Any" />
                     </Field>
                   </div>
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-1 gap-2.5 min-[400px]:grid-cols-2">
                     <Field label={`Minimum match: ${minMatchPct}%`}>
                       <input
                         type="range"
@@ -897,7 +897,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                     </label>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div className="grid grid-cols-1 gap-2 min-[360px]:grid-cols-2 sm:grid-cols-4">
                     <Field label="Runtime">
                       <select className={inputCls} value={searchBackend} onChange={(e) => setSearchBackend(e.target.value)}>
                         <option value="auto">Auto</option>
@@ -1079,7 +1079,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
           ) : results.length === 0 ? (
             <EmptyState icon={TriangleAlert} title="No matches found" sub="Try clearing filters, lowering the minimum match %, or clicking Update AI Index above." />
           ) : (
-            <div className="grid grid-cols-2 gap-3.5 md:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3.5 min-[380px]:grid-cols-2 md:grid-cols-3">
               {results.map((r, i) => {
                 const aiMeta = r.model.aiMetadata || {}
                 const tierLabel = r.pct >= 90 ? 'Same Product' : r.pct >= 74 ? 'Close Match' : 'Similar'
@@ -1247,7 +1247,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
             </div>
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   className={btnSmall}
@@ -1265,7 +1265,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                   Next <ChevronRight size={13} />
                 </button>
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   className={btnGhost}

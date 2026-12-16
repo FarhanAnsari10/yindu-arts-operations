@@ -75,7 +75,7 @@ export default function Dashboard({ go }) {
           sub="Quick shortcuts for registering models, scanning QR labels, searching by photo, and requesting materials."
         />
 
-        <section className="mb-7 grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4" aria-label="Quick actions">
+        <section className="mb-7 grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 sm:gap-3.5 xl:grid-cols-4 xl:gap-4" aria-label="Quick actions">
           {quick.map((q) => (
             <button
               key={q.label}
@@ -97,7 +97,7 @@ export default function Dashboard({ go }) {
           ))}
         </section>
 
-        <section className="mb-7 grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4" aria-label="My metrics">
+        <section className="mb-7 grid grid-cols-1 gap-3 min-[360px]:grid-cols-2 sm:gap-3.5 xl:grid-cols-4 xl:gap-4" aria-label="My metrics">
           <StatCard label="Accessible Models" value={db.models.length} hint="Click to browse library" icon={Grid2X2} accent="clay" index={1} onClick={() => go('catalogue')} />
           <StatCard label="My Pending Requests" value={mine.filter((a) => a.status === 'Pending').length} hint="Waiting on owner" icon={Activity} accent="gold" index={2} onClick={() => go('allocations')} />
           <StatCard label="Approved This Week" value={approvedWeek} hint="Your requests cleared in 7 days" icon={Check} accent="sage" index={3} />
@@ -116,34 +116,51 @@ export default function Dashboard({ go }) {
               </button>
             </div>
             {mine.length ? (
-              <div className="table-wrapper border-t border-slate-200" tabIndex={0} role="region" aria-label="My material allocation requests">
-                <table className="tbl min-w-[520px]">
-                  <thead>
-                    <tr>
-                      <th scope="col">Request</th>
-                      <th scope="col">Material</th>
-                      <th scope="col">Qty</th>
-                      <th scope="col">Submitted</th>
-                      <th scope="col">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {mine.slice(0, 6).map((a) => (
-                      <tr key={a.id} className="cursor-pointer" onClick={() => go('allocations')}>
-                        <td className="font-mono text-[11.5px] font-semibold text-orange-600">{a.id}</td>
-                        <td className="font-medium text-slate-900">{a.material}</td>
-                        <td className="font-mono text-[12px] tabular-nums">{a.qty}</td>
-                        <td className="whitespace-nowrap text-[12px] text-slate-500">{fmtDateTime(a.createdAt)}</td>
-                        <td>
-                          <Badge tone={statusTone(a.status)} dot>
-                            {a.status}
-                          </Badge>
-                        </td>
+              <>
+                <div className="divide-y divide-slate-200 border-t border-slate-200 sm:hidden">
+                  {mine.slice(0, 6).map((a) => (
+                    <div key={a.id} className="cursor-pointer p-4 transition hover:bg-slate-50" onClick={() => go('allocations')}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11.5px] font-semibold text-orange-600">{a.id}</span>
+                        <Badge tone={statusTone(a.status)} dot>{a.status}</Badge>
+                      </div>
+                      <div className="mt-1.5 text-[13.5px] font-semibold text-slate-900">{a.material}</div>
+                      <div className="mt-1 flex items-center justify-between text-[11.5px] text-slate-500">
+                        <span className="font-mono tabular-nums">{a.qty}</span>
+                        <span>{fmtDateTime(a.createdAt)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="table-wrapper hidden border-t border-slate-200 sm:block" tabIndex={0} role="region" aria-label="My material allocation requests">
+                  <table className="tbl min-w-[520px]">
+                    <thead>
+                      <tr>
+                        <th scope="col">Request</th>
+                        <th scope="col">Material</th>
+                        <th scope="col">Qty</th>
+                        <th scope="col">Submitted</th>
+                        <th scope="col">Status</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {mine.slice(0, 6).map((a) => (
+                        <tr key={a.id} className="cursor-pointer" onClick={() => go('allocations')}>
+                          <td className="font-mono text-[11.5px] font-semibold text-orange-600">{a.id}</td>
+                          <td className="font-medium text-slate-900">{a.material}</td>
+                          <td className="font-mono text-[12px] tabular-nums">{a.qty}</td>
+                          <td className="whitespace-nowrap text-[12px] text-slate-500">{fmtDateTime(a.createdAt)}</td>
+                          <td>
+                            <Badge tone={statusTone(a.status)} dot>
+                              {a.status}
+                            </Badge>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             ) : (
               <p className="border-t border-slate-200 px-6 py-10 text-center text-[13px] text-slate-500">
                 No requests yet — use “Request Material Allocation” above.
@@ -184,7 +201,7 @@ export default function Dashboard({ go }) {
               Browse all <ChevronRight size={14} />
             </button>
           </div>
-          <div className="grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4">
+          <div className="grid grid-cols-1 gap-3.5 min-[380px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 xl:gap-4">
             {fresh.map((m) => (
               <article
                 key={m.id}
@@ -271,7 +288,7 @@ export default function Dashboard({ go }) {
         ))}
       </section>
 
-      <section className="mb-7 grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4" aria-label="Key metrics">
+      <section className="mb-7 grid grid-cols-1 gap-3 min-[360px]:grid-cols-2 sm:gap-3.5 xl:grid-cols-4 xl:gap-4" aria-label="Key metrics">
         <StatCard label="Total Models" value={db.models.length.toLocaleString('en-IN')} hint="Registered catalogue models" icon={Grid2X2} accent="clay" index={1} onClick={() => go('catalogue')} />
         <StatCard label="Total Photographs" value={stats.photos.toLocaleString('en-IN')} hint={`Capacity ${db.settings.photoCapacity.toLocaleString('en-IN')} photos`} icon={ImagePlus} accent="sage" index={2} />
         <StatCard label="Total Orders" value={db.orders.length} hint={`${stats.active} active · ${stats.dispatchedTotal} pcs dispatched`} icon={Shirt} accent="blue" index={3} onClick={() => go('orders')} />
@@ -297,7 +314,7 @@ export default function Dashboard({ go }) {
                 <div className="border-b border-dashed border-slate-200" />
                 <div className="border-b border-slate-200" />
               </div>
-              <div className="relative flex h-[182px] items-end gap-3 sm:gap-6" role="img" aria-label="Bar chart of models registered by month">
+              <div className="relative flex h-[182px] items-end gap-1.5 sm:gap-6" role="img" aria-label="Bar chart of models registered by month">
                 {months.map((m) => (
                   <div key={m.label} className="group flex flex-1 flex-col items-center gap-2">
                     <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-bold text-slate-700 tabular-nums transition group-hover:bg-orange-600 group-hover:text-white">
@@ -387,43 +404,69 @@ export default function Dashboard({ go }) {
         </div>
 
         {db.dispatches.length ? (
-          <div className="table-wrapper border-t border-slate-200" tabIndex={0} role="region" aria-label="Latest dispatch records">
-            <table className="tbl min-w-[640px]">
-              <thead>
-                <tr>
-                  <th scope="col">Date</th>
-                  <th scope="col">Order</th>
-                  <th scope="col">Model</th>
-                  <th scope="col">Qty</th>
-                  <th scope="col">Recorded by</th>
-                </tr>
-              </thead>
-              <tbody>
-                {[...db.dispatches]
-                  .sort((a, b) => b.date.localeCompare(a.date))
-                  .slice(0, 5)
-                  .map((d) => {
-                    const o = db.orders.find((x) => x.id === d.orderId)
-                    return (
-                      <tr key={d.id} className="cursor-pointer" onClick={() => go('dispatch')}>
-                        <td className="whitespace-nowrap text-[12.5px] text-slate-600">{fmtDateTime(d.date)}</td>
-                        <td className="font-mono text-[12px] font-semibold text-orange-600">{d.orderId}</td>
-                        <td>
-                          <span className="font-mono text-[12px] font-semibold text-slate-900">{o?.modelNo || '—'}</span>
-                          <span className="text-slate-500"> · {o?.item || ''}</span>
-                        </td>
-                        <td>
-                          <Badge tone="sage" dot>
-                            {d.qty} pcs
-                          </Badge>
-                        </td>
-                        <td className="font-medium text-slate-700">{d.by || '—'}</td>
-                      </tr>
-                    )
-                  })}
-              </tbody>
-            </table>
-          </div>
+          <>
+            <div className="divide-y divide-slate-200 border-t border-slate-200 sm:hidden">
+              {[...db.dispatches]
+                .sort((a, b) => b.date.localeCompare(a.date))
+                .slice(0, 5)
+                .map((d) => {
+                  const o = db.orders.find((x) => x.id === d.orderId)
+                  return (
+                    <div key={d.id} className="cursor-pointer p-4 transition hover:bg-slate-50" onClick={() => go('dispatch')}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[12px] font-semibold text-orange-600">{d.orderId}</span>
+                        <Badge tone="sage" dot>{d.qty} pcs</Badge>
+                      </div>
+                      <div className="mt-1 truncate text-[12.5px] text-slate-900">
+                        <span className="font-mono font-semibold">{o?.modelNo || '—'}</span>
+                        <span className="text-slate-500"> · {o?.item || ''}</span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+                        <span>{d.by || '—'}</span>
+                        <span>{fmtDateTime(d.date)}</span>
+                      </div>
+                    </div>
+                  )
+                })}
+            </div>
+            <div className="table-wrapper hidden border-t border-slate-200 sm:block" tabIndex={0} role="region" aria-label="Latest dispatch records">
+              <table className="tbl min-w-[640px]">
+                <thead>
+                  <tr>
+                    <th scope="col">Date</th>
+                    <th scope="col">Order</th>
+                    <th scope="col">Model</th>
+                    <th scope="col">Qty</th>
+                    <th scope="col">Recorded by</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...db.dispatches]
+                    .sort((a, b) => b.date.localeCompare(a.date))
+                    .slice(0, 5)
+                    .map((d) => {
+                      const o = db.orders.find((x) => x.id === d.orderId)
+                      return (
+                        <tr key={d.id} className="cursor-pointer" onClick={() => go('dispatch')}>
+                          <td className="whitespace-nowrap text-[12.5px] text-slate-600">{fmtDateTime(d.date)}</td>
+                          <td className="font-mono text-[12px] font-semibold text-orange-600">{d.orderId}</td>
+                          <td>
+                            <span className="font-mono text-[12px] font-semibold text-slate-900">{o?.modelNo || '—'}</span>
+                            <span className="text-slate-500"> · {o?.item || ''}</span>
+                          </td>
+                          <td>
+                            <Badge tone="sage" dot>
+                              {d.qty} pcs
+                            </Badge>
+                          </td>
+                          <td className="font-medium text-slate-700">{d.by || '—'}</td>
+                        </tr>
+                      )
+                    })}
+                </tbody>
+              </table>
+            </div>
+          </>
         ) : (
           <p className="border-t border-slate-200 px-6 py-8 text-center text-[13px] text-slate-500">No dispatches recorded yet.</p>
         )}
@@ -453,73 +496,124 @@ export default function Dashboard({ go }) {
             </div>
 
             {stats.pending.length ? (
-              <div className="table-wrapper border-t border-slate-200" tabIndex={0} role="region" aria-label="Pending allocation requests">
-                <table className="tbl min-w-[520px]">
-                  <thead>
-                    <tr>
-                      <th scope="col">Request &amp; material</th>
-                      <th scope="col">Requested by</th>
-                      <th scope="col">Qty</th>
-                      <th scope="col" className="!text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {stats.pending.slice(0, 5).map((r) => {
-                      const mine = r.requestedBy === currentUser?.id
-                      const requester = db.users.find((u) => u.id === r.requestedBy)
-                      return (
-                        <tr key={r.id}>
-                          <td>
+              <>
+                <div className="divide-y divide-slate-200 border-t border-slate-200 sm:hidden">
+                  {stats.pending.slice(0, 5).map((r) => {
+                    const mine = r.requestedBy === currentUser?.id
+                    const requester = db.users.find((u) => u.id === r.requestedBy)
+                    return (
+                      <div key={r.id} className="p-4">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
                             <div className="font-mono text-[11.5px] font-semibold text-orange-600">
-                              {r.id}
-                              {r.modelNo ? ` · ${r.modelNo}` : ''}
+                              {r.id}{r.modelNo ? ` · ${r.modelNo}` : ''}
                             </div>
-                            <div className="mt-0.5 text-[12.5px] font-medium text-slate-900">{r.material}</div>
-                          </td>
-                          <td>
-                            <div className="flex items-center gap-2.5">
-                              <span className={avatarCls(requester?.tint)}>{requester?.initials || '—'}</span>
-                              <span>
-                                <span className="block whitespace-nowrap text-[12.5px] font-semibold text-slate-900">{r.requestedByName}</span>
-                                <span className="block whitespace-nowrap text-[11px] text-slate-500">{fmtDateTime(r.createdAt)}</span>
-                              </span>
+                            <div className="mt-0.5 text-[13px] font-medium text-slate-900">{r.material}</div>
+                          </div>
+                          <span className="shrink-0 font-mono text-[12px] font-semibold text-slate-700 tabular-nums">{r.qty}</span>
+                        </div>
+                        <div className="mt-2.5 flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className={avatarCls(requester?.tint)}>{requester?.initials || '—'}</span>
+                            <span className="truncate text-[12px] text-slate-600">{r.requestedByName}</span>
+                          </div>
+                          {mine ? (
+                            <span className="text-[11px] font-medium text-slate-500">Your request</span>
+                          ) : isOwner ? (
+                            <div className="flex shrink-0 gap-1.5">
+                              <button
+                                type="button"
+                                aria-label={`Approve ${r.id}`}
+                                onClick={() => decideAllocation(r.id, 'approve')}
+                                className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700"
+                              >
+                                <Check size={14} />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Reject ${r.id}`}
+                                onClick={() => decideAllocation(r.id, 'reject')}
+                                className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500"
+                              >
+                                <X size={14} />
+                              </button>
                             </div>
-                          </td>
-                          <td className="font-mono text-[12px] font-medium tabular-nums">{r.qty}</td>
-                          <td>
-                            {mine ? (
-                              <span className="block text-right text-[11.5px] font-medium text-slate-500">Your request</span>
-                            ) : isOwner ? (
-                              <div className="flex justify-end gap-1.5">
-                                <button
-                                  type="button"
-                                  aria-label={`Approve ${r.id}`}
-                                  title="Approve request"
-                                  onClick={() => decideAllocation(r.id, 'approve')}
-                                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 transition hover:bg-emerald-600 hover:text-white"
-                                >
-                                  <Check size={14} />
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={`Reject ${r.id}`}
-                                  title="Reject request"
-                                  onClick={() => decideAllocation(r.id, 'reject')}
-                                  className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
-                                >
-                                  <X size={14} />
-                                </button>
+                          ) : (
+                            <span className="text-[11px] font-medium text-slate-500">Owner to decide</span>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+                <div className="table-wrapper hidden border-t border-slate-200 sm:block" tabIndex={0} role="region" aria-label="Pending allocation requests">
+                  <table className="tbl min-w-[520px]">
+                    <thead>
+                      <tr>
+                        <th scope="col">Request &amp; material</th>
+                        <th scope="col">Requested by</th>
+                        <th scope="col">Qty</th>
+                        <th scope="col" className="!text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {stats.pending.slice(0, 5).map((r) => {
+                        const mine = r.requestedBy === currentUser?.id
+                        const requester = db.users.find((u) => u.id === r.requestedBy)
+                        return (
+                          <tr key={r.id}>
+                            <td>
+                              <div className="font-mono text-[11.5px] font-semibold text-orange-600">
+                                {r.id}
+                                {r.modelNo ? ` · ${r.modelNo}` : ''}
                               </div>
-                            ) : (
-                              <span className="block text-right text-[11.5px] font-medium text-slate-500">Owner to decide</span>
-                            )}
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                              <div className="mt-0.5 text-[12.5px] font-medium text-slate-900">{r.material}</div>
+                            </td>
+                            <td>
+                              <div className="flex items-center gap-2.5">
+                                <span className={avatarCls(requester?.tint)}>{requester?.initials || '—'}</span>
+                                <span>
+                                  <span className="block whitespace-nowrap text-[12.5px] font-semibold text-slate-900">{r.requestedByName}</span>
+                                  <span className="block whitespace-nowrap text-[11px] text-slate-500">{fmtDateTime(r.createdAt)}</span>
+                                </span>
+                              </div>
+                            </td>
+                            <td className="font-mono text-[12px] font-medium tabular-nums">{r.qty}</td>
+                            <td>
+                              {mine ? (
+                                <span className="block text-right text-[11.5px] font-medium text-slate-500">Your request</span>
+                              ) : isOwner ? (
+                                <div className="flex justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    aria-label={`Approve ${r.id}`}
+                                    title="Approve request"
+                                    onClick={() => decideAllocation(r.id, 'approve')}
+                                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 transition hover:bg-emerald-600 hover:text-white"
+                                  >
+                                    <Check size={14} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Reject ${r.id}`}
+                                    title="Reject request"
+                                    onClick={() => decideAllocation(r.id, 'reject')}
+                                    className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
+                                  >
+                                    <X size={14} />
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="block text-right text-[11.5px] font-medium text-slate-500">Owner to decide</span>
+                              )}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             ) : (
               <p className="border-t border-slate-200 px-6 py-12 text-center text-[13px] text-slate-500">All caught up — no pending requests right now.</p>
             )}

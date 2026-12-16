@@ -313,6 +313,11 @@ export async function apiDeleteModel(modelNo) {
   return request(`/api/models/${encodeURIComponent(modelNo)}`, { method: 'DELETE' })
 }
 
+export async function apiGetByQr(qrOrModel) {
+  const res = await request(`/api/qr/${encodeURIComponent(qrOrModel)}`)
+  return normalizeApiModel(res.model)
+}
+
 export async function apiIndexPhotos(force = false) {
   return request('/api/photos/index', {
     method: 'POST',

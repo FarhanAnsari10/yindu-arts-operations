@@ -118,6 +118,15 @@ function Shell() {
 
   // QR deep links: /#/model/YN-4821 (only resolves to the model once signed in)
   useEffect(() => {
+    if (!menuOpen) return
+    const prev = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = prev
+    }
+  }, [menuOpen])
+
+  useEffect(() => {
     const parseHash = () => {
       const m = window.location.hash.match(/^#\/model\/([^/]+)/)
       if (m) {
@@ -130,6 +139,15 @@ function Shell() {
     window.addEventListener('hashchange', parseHash)
     return () => window.removeEventListener('hashchange', parseHash)
   }, [])
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const prev = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = prev
+    }
+  }, [menuOpen])
 
   useEffect(() => {
     const onKey = (e) => {
@@ -236,7 +254,7 @@ function Shell() {
 
   if (!authReady) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] px-4">
+      <div className="flex min-h-dvh items-center justify-center bg-[var(--bg-canvas)] px-4">
         <div className="panel flex items-center gap-3 px-6 py-4 text-[13px] font-medium text-slate-700">
           <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-300 border-t-orange-600" aria-hidden="true" />
           Verifying session…
@@ -275,15 +293,15 @@ function Shell() {
   }
 
   return (
-    <div className="app-shell min-h-screen bg-[var(--bg-canvas)] text-slate-900">
+    <div className="app-shell min-h-dvh bg-[var(--bg-canvas)] text-slate-900">
       <a href="#main-content" className="skip-link">
         Skip to main content
       </a>
 
       <aside
         aria-label="Sidebar navigation"
-        className={`fixed inset-y-0 left-0 z-40 flex flex-col border-r border-slate-800/80 bg-[#0b1120] text-white transition-all duration-300 lg:translate-x-0 ${
-          collapsed ? 'w-[260px] lg:w-[80px]' : 'w-[260px]'
+        className={`fixed inset-y-0 left-0 z-40 flex flex-col border-r border-slate-800/80 bg-[#0b1120] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-white transition-all duration-300 lg:translate-x-0 ${
+          collapsed ? 'w-[min(272px,calc(100vw-44px))] lg:w-[80px]' : 'w-[min(272px,calc(100vw-44px))] lg:w-[260px]'
         } ${menuOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full'}`}
       >
         <div className={`flex h-[68px] items-center border-b border-white/[0.08] ${collapsed ? 'justify-center px-3 lg:px-0' : 'gap-3 px-5'}`}>
@@ -311,7 +329,7 @@ function Shell() {
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-3 pb-4 pt-5">
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4 pt-5">
           {navGroups.map((g, gi) => (
             <div key={g.heading} className={gi > 0 ? 'mt-5 border-t border-white/[0.06] pt-4' : ''}>
               {!collapsed && (
@@ -352,12 +370,10 @@ function Shell() {
               </nav>
             </div>
           ))}
-        </div>
 
-        <div className="border-t border-white/[0.08] px-3 pb-4 pt-3">
           {!collapsed && (
-            <div className="mb-3 overflow-hidden rounded-2xl border border-white/[0.08] bg-white/[0.04] p-3.5">
-              <div className="flex items-center justify-between">
+            <div className="mt-5 overflow-hidden rounded-2xl border border-white/[0.08] bg-white/[0.04] p-3.5">
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-orange-500/20 text-orange-400">
                   <Sparkles size={14} />
                 </div>
@@ -383,6 +399,9 @@ function Shell() {
               </div>
             </div>
           )}
+        </div>
+
+        <div className="border-t border-white/[0.08] px-3 pb-3 pt-3">
 
           <div className="relative" ref={userMenuRef}>
             <button
@@ -466,14 +485,14 @@ function Shell() {
         />
       )}
 
-      <div className={`min-h-screen transition-all duration-300 ${collapsed ? 'lg:pl-[80px]' : 'lg:pl-[260px]'}`}>
-        <header className="sticky top-0 z-20 flex h-[68px] items-center justify-between border-b border-slate-200/90 bg-white/90 px-4 backdrop-blur-xl sm:px-7 xl:px-10">
-          <div className="flex items-center gap-3">
+      <div className={`min-h-dvh transition-all duration-300 ${collapsed ? 'lg:pl-[80px]' : 'lg:pl-[260px]'}`}>
+        <header className="sticky top-0 z-20 flex min-h-[64px] items-center justify-between gap-2 border-b border-slate-200/90 bg-white/90 px-3 pt-[env(safe-area-inset-top)] backdrop-blur-xl sm:min-h-[68px] sm:px-7 xl:px-10">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
             <button
               type="button"
               onClick={() => setMenuOpen(true)}
               aria-label="Open menu"
-              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 transition hover:bg-slate-50 lg:hidden"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 transition hover:bg-slate-50 lg:hidden"
             >
               <Menu size={18} />
             </button>
@@ -481,24 +500,24 @@ function Shell() {
               type="button"
               onClick={() => setCollapsed((c) => !c)}
               aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              className="hidden h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 lg:flex"
+              className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 lg:flex"
             >
               {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </button>
 
-            <nav aria-label="Breadcrumb" className="hidden items-center gap-2 text-[12px] text-slate-500 sm:flex">
-              <button type="button" onClick={() => go('dashboard')} className="font-medium transition hover:text-slate-900">
+            <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-2 text-[12px] text-slate-500 sm:flex">
+              <button type="button" onClick={() => go('dashboard')} className="shrink-0 font-medium transition hover:text-slate-900">
                 Workspace
               </button>
-              <ChevronRight size={14} className="text-slate-400" aria-hidden="true" />
-              <span className="rounded-lg bg-slate-100 px-2.5 py-1 font-semibold text-slate-900">
+              <ChevronRight size={14} className="shrink-0 text-slate-400" aria-hidden="true" />
+              <span className="truncate rounded-lg bg-slate-100 px-2.5 py-1 font-semibold text-slate-900">
                 {currentLabel}
               </span>
             </nav>
-            <div className="font-display text-lg text-slate-900 sm:hidden">{currentLabel}</div>
+            <div className="truncate font-display text-[16px] text-slate-900 sm:hidden">{currentLabel}</div>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-2.5">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
             {/* Global Smart Search & Quick Jump */}
             <div className="relative hidden md:block" ref={searchBoxRef}>
               <form
@@ -506,7 +525,7 @@ function Shell() {
                   e.preventDefault()
                   submitGlobalSearch()
                 }}
-                className="flex h-10 w-[260px] items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/90 px-3.5 transition focus-within:border-orange-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-orange-500/15 lg:w-[310px]"
+                className="flex h-10 w-[220px] items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/90 px-3.5 transition focus-within:border-orange-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-orange-500/15 lg:w-[290px] xl:w-[320px]"
               >
                 <Search size={15} className="shrink-0 text-slate-400" aria-hidden="true" />
                 <input
@@ -543,8 +562,8 @@ function Shell() {
               </form>
 
               {searchOpen && (
-                <div className="absolute right-0 top-full z-30 mt-2 w-[360px] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-lift">
-                  <div className="max-h-[420px] overflow-y-auto p-2">
+                <div className="absolute right-0 top-full z-30 mt-2 w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-lift">
+                  <div className="max-h-[min(420px,calc(100dvh-100px))] overflow-y-auto p-2">
                     {quickResults.models.length > 0 && (
                       <div className="mb-2">
                         <div className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -654,7 +673,7 @@ function Shell() {
                 )}
               </button>
               {notifOpen && (
-                <div className="absolute right-0 top-full z-30 mt-2 w-80 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-lift">
+                <div className="fixed inset-x-3 top-[calc(70px+env(safe-area-inset-top,0px))] z-30 max-h-[calc(100dvh-92px)] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-3.5 shadow-lift sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80">
                   <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
                     <span className="text-[12.5px] font-bold text-slate-900">Notifications</span>
                     <span className="rounded-full bg-orange-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-orange-700">
@@ -719,7 +738,7 @@ function Shell() {
               </button>
 
               {headerUserMenu && (
-                <div className="absolute right-0 top-full z-30 mt-2 w-56 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lift" role="menu">
+                <div className="absolute right-0 top-full z-30 mt-2 w-[min(224px,calc(100vw-1.5rem))] max-h-[calc(100dvh-92px)] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lift" role="menu">
                   <div className="border-b border-slate-100 px-3 py-2">
                     <div className="truncate text-[12.5px] font-semibold text-slate-900">{currentUser.name}</div>
                     <div className="truncate text-[11px] capitalize text-slate-500">
@@ -769,7 +788,7 @@ function Shell() {
           </div>
         </header>
 
-        <main id="main-content" tabIndex={-1} className="mx-auto max-w-[1520px] px-4 pb-12 pt-6 focus:outline-none sm:px-7 sm:pt-8 xl:px-10">
+        <main id="main-content" tabIndex={-1} className="mx-auto max-w-[1520px] px-3.5 pb-10 pt-5 focus:outline-none sm:px-7 sm:pb-12 sm:pt-8 xl:px-10">
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -777,7 +796,7 @@ function Shell() {
             }}
             className="mb-5 flex gap-2 md:hidden"
           >
-            <div className="flex h-10 w-full items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 shadow-sm">
+            <div className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 shadow-sm">
               <Search size={15} className="shrink-0 text-slate-400" />
               <input
                 type="search"
@@ -785,7 +804,7 @@ function Shell() {
                 value={catalogueQuery}
                 onChange={(e) => setCatalogueQuery(e.target.value)}
                 placeholder="Search model number or name…"
-                className="w-full border-0 bg-transparent p-0 text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-0"
+                className="min-w-0 w-full border-0 bg-transparent p-0 text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-0"
               />
               {catalogueQuery && (
                 <button type="button" aria-label="Clear search" onClick={() => setCatalogueQuery('')} className="text-slate-400 hover:text-slate-700">
@@ -852,12 +871,12 @@ function Shell() {
         <div
           role="status"
           aria-live="polite"
-          className="toast fixed bottom-5 right-5 z-50 flex max-w-[92vw] items-center gap-3 rounded-2xl border border-slate-700 bg-slate-900/95 px-4 py-3 text-[12.5px] font-medium text-white shadow-lift backdrop-blur-md"
+          className="toast fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-3 right-3 z-50 flex items-center gap-3 rounded-2xl border border-slate-700 bg-slate-900/95 px-4 py-3 text-[12.5px] font-medium text-white shadow-lift backdrop-blur-md sm:bottom-5 sm:left-auto sm:right-5 sm:max-w-md"
         >
           <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-400">
             <Check size={13} />
           </span>
-          <span>{toast}</span>
+          <span className="min-w-0 flex-1">{toast}</span>
           <button
             type="button"
             aria-label="Dismiss notification"

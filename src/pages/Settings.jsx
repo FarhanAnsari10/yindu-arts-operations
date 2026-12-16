@@ -54,7 +54,7 @@ export default function Settings({ go }) {
         sub="Manage company details, local data backups, QR & Excel defaults, and AI search storage."
       />
 
-      <section className="mb-6 grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4">
+      <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
         <StatCard label="Photographs stored" value={storage.photos.toLocaleString('en-IN')} hint={`Target capacity ${db.settings.photoCapacity.toLocaleString('en-IN')}`} icon={HardDrive} accent="clay" index={1} />
         <StatCard label="AI embeddings" value={`${storage.embedded} photos`} hint="Cached in browser" icon={Cpu} accent="sage" index={2} />
         <StatCard label="Workspace data" value={`${storage.appMB} MB`} hint="Browser storage" icon={Database} accent="blue" index={3} />

@@ -21,9 +21,9 @@ export function QrImage({ text, size = 150 }) {
     }
   }, [text])
   return src ? (
-    <img src={src} alt="Model QR code" style={{ width: size, height: size }} className="rounded-lg" />
+    <img src={src} alt="Model QR code" style={{ width: size, height: size }} className="h-auto max-w-full rounded-lg" />
   ) : (
-    <div style={{ width: size, height: size }} className="animate-pulse rounded-lg bg-slate-200" />
+    <div style={{ width: size, height: size }} className="max-w-full animate-pulse rounded-lg bg-slate-200" />
   )
 }
 
@@ -182,8 +182,8 @@ export default function Catalogue({ go, query, setQuery }) {
         </button>
       </div>
 
-      <search className="panel mb-5 flex flex-col gap-3 p-4 lg:flex-row lg:items-center">
-        <div className="flex h-10 flex-1 items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 focus-within:border-orange-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-orange-500/15">
+      <search className="panel mb-5 flex flex-col gap-3 p-3.5 sm:p-4 lg:flex-row lg:items-center">
+        <div className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 focus-within:border-orange-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-orange-500/15 sm:gap-2.5 sm:px-3.5">
           <Search size={15} className="shrink-0 text-slate-400" aria-hidden="true" />
           <input
             type="search"
@@ -191,36 +191,36 @@ export default function Catalogue({ go, query, setQuery }) {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Model number, name, category, maker, or craft tag…"
-            className="w-full border-0 bg-transparent p-0 text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-0"
+            className="min-w-0 w-full border-0 bg-transparent p-0 text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-0"
           />
           {query && (
             <>
               <button
                 type="button"
                 onClick={() => go('similarity', { initialQuery: query })}
-                className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg bg-orange-50 px-2.5 py-1 text-[11px] font-semibold text-orange-700 transition hover:bg-orange-100"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-orange-50 px-2 py-1 text-[11px] font-semibold text-orange-700 transition hover:bg-orange-100 sm:px-2.5"
                 title="Search semantically with AI across motifs, colors & photos"
               >
-                <Sparkles size={12} /> AI Search
+                <Sparkles size={12} /> <span className="hidden min-[380px]:inline">AI Search</span>
               </button>
-              <button type="button" onClick={() => setQuery('')} aria-label="Clear search" className="rounded p-1 text-slate-400 hover:text-slate-700">
+              <button type="button" onClick={() => setQuery('')} aria-label="Clear search" className="shrink-0 rounded p-1 text-slate-400 hover:text-slate-700">
                 <X size={14} />
               </button>
             </>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-500">
+        <div className="grid grid-cols-[1fr_1fr_auto] items-center gap-2 sm:flex sm:flex-wrap">
+          <span className="hidden items-center gap-1.5 text-[11.5px] font-semibold text-slate-500 sm:flex">
             <Filter size={13} aria-hidden="true" /> Filters
           </span>
-          <select className="inp !w-[165px]" value={maker} onChange={(e) => setMaker(e.target.value)} aria-label="Filter by maker">
+          <select className="inp min-w-0 sm:!w-[165px]" value={maker} onChange={(e) => setMaker(e.target.value)} aria-label="Filter by maker">
             <option value="All">All makers</option>
             {makers.map((c) => (
               <option key={c}>{c}</option>
             ))}
           </select>
-          <select className="inp !w-[155px]" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort models">
+          <select className="inp min-w-0 sm:!w-[155px]" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort models">
             <option value="newest">Newest first</option>
             <option value="oldest">Oldest first</option>
             <option value="modelNo">Model number</option>
@@ -283,7 +283,7 @@ export default function Catalogue({ go, query, setQuery }) {
 
       {pageItems.length ? (
         view === 'grid' ? (
-          <div className="grid grid-cols-2 gap-3.5 md:grid-cols-3 xl:grid-cols-4 xl:gap-4">
+          <div className="grid grid-cols-1 gap-3.5 min-[380px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 xl:gap-4">
             {pageItems.map((m, i) => (
               <article
                 key={m.id}
@@ -321,30 +321,63 @@ export default function Catalogue({ go, query, setQuery }) {
                     <QrCode size={14} />
                   </button>
                 </div>
-                <div className="px-4 pb-4 pt-3.5">
-                  <h3 className="truncate text-[13.5px] font-semibold text-slate-900 group-hover:text-orange-600">{m.name}</h3>
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-slate-500">
-                    <span className="truncate">{m.category}</span>
-                    <span className="whitespace-nowrap">
-                      {(m.photoCount ?? m.photos.length)} photo{(m.photoCount ?? m.photos.length) === 1 ? '' : 's'}
-                    </span>
+                  <div className="px-3.5 pb-3.5 pt-3 sm:px-4 sm:pb-4 sm:pt-3.5">
+                    <h3 className="truncate text-[13.5px] font-semibold text-slate-900 group-hover:text-orange-600">{m.name}</h3>
+                    <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-slate-500">
+                      <span className="truncate">{m.category}</span>
+                      <span className="whitespace-nowrap">
+                        {(m.photoCount ?? m.photos.length)} photo{(m.photoCount ?? m.photos.length) === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                    <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 pt-2.5 text-[11.5px]">
+                      <span className="min-w-0 truncate text-slate-500">{m.maker || '—'}</span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <span className="hidden min-[440px]:inline-flex">
+                          <Badge tone="clay">
+                            <QrCode size={10} /> QR
+                          </Badge>
+                        </span>
+                        <span className="font-mono font-bold text-slate-900 tabular-nums">{fmtINR(m.cost)}</span>
+                      </span>
+                    </div>
                   </div>
-                  <div className="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[11.5px]">
-                    <span className="truncate text-slate-500">{m.maker || '—'}</span>
-                    <span className="flex items-center gap-1.5">
-                      <Badge tone="clay">
-                        <QrCode size={10} /> QR
-                      </Badge>
-                      <span className="font-mono font-bold text-slate-900 tabular-nums">{fmtINR(m.cost)}</span>
-                    </span>
-                  </div>
-                </div>
-              </article>
-            ))}
-          </div>
-        ) : (
-          <section className="panel overflow-hidden">
-            <div className="table-wrapper" tabIndex={0} role="region" aria-label="Models table">
+                </article>
+              ))}
+            </div>
+          ) : (
+            <section className="panel overflow-hidden">
+              <div className="divide-y divide-slate-200 md:hidden">
+                {pageItems.map((m) => (
+                  <article
+                    key={m.id}
+                    className="flex items-center gap-3 p-3.5 transition hover:bg-slate-50"
+                    onClick={() => go('model-detail', { modelNo: m.modelNo })}
+                  >
+                    <img src={m.photos[0]} alt="" loading="lazy" className="h-14 w-16 shrink-0 rounded-xl bg-slate-50 object-contain p-0.5 ring-1 ring-slate-200" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] font-bold text-orange-600">{m.modelNo}</span>
+                        <span className="font-mono text-[12px] font-bold text-slate-900 tabular-nums">{fmtINR(m.cost)}</span>
+                      </div>
+                      <h3 className="mt-0.5 truncate text-[13.5px] font-semibold text-slate-900">{m.name}</h3>
+                      <div className="mt-0.5 truncate text-[11.5px] text-slate-500">
+                        {m.category} · {m.maker || '—'} · {m.photoCount ?? m.photos.length} photo{(m.photoCount ?? m.photos.length) === 1 ? '' : 's'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={btnSmall}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        go('model-detail', { modelNo: m.modelNo })
+                      }}
+                    >
+                      <QrCode size={12} /> Open
+                    </button>
+                  </article>
+                ))}
+              </div>
+              <div className="table-wrapper hidden md:block" tabIndex={0} role="region" aria-label="Models table">
               <table className="tbl min-w-[760px]">
                 <thead>
                   <tr>

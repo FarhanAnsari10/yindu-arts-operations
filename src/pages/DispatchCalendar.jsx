@@ -111,9 +111,9 @@ export default function DispatchCalendar({ go, setTab }) {
           ))}
         </div>
 
-        <div className="grid grid-cols-7 gap-1.5 text-center">
+        <div className="grid grid-cols-7 gap-1 text-center sm:gap-1.5">
           {WEEKDAYS.map((d) => (
-            <div key={d} className="py-2 font-mono text-[10.5px] font-bold uppercase tracking-wider text-slate-500">
+            <div key={d} className="py-1.5 font-mono text-[9.5px] font-bold uppercase tracking-wider text-slate-500 sm:py-2 sm:text-[10.5px]">
               {d}
             </div>
           ))}
@@ -132,7 +132,7 @@ export default function DispatchCalendar({ go, setTab }) {
                 onClick={() => setSelected(iso)}
                 aria-label={`${fmtDate(iso)}${dCount ? `, ${dCount} dispatches` : ''}${oCount ? `, ${oCount} orders` : ''}`}
                 aria-pressed={isSel}
-                className={`relative flex aspect-square flex-col items-center justify-center rounded-xl border text-[13px] transition ${
+                className={`relative flex min-h-[44px] aspect-square flex-col items-center justify-center rounded-lg border p-0.5 text-[11.5px] transition sm:rounded-xl sm:p-1 sm:text-[13px] ${
                   isSel
                     ? 'border-orange-500 bg-orange-50 shadow-sm ring-1 ring-orange-500/30'
                     : isToday
@@ -140,17 +140,17 @@ export default function DispatchCalendar({ go, setTab }) {
                       : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50'
                 }`}
               >
-                <span className={`font-semibold tabular-nums ${isToday ? 'text-emerald-700' : 'text-slate-900'}`}>{day}</span>
-                <span className="mt-1 flex h-3.5 items-center gap-1">
+                <span className={`font-semibold leading-none tabular-nums ${isToday ? 'text-emerald-700' : 'text-slate-900'}`}>{day}</span>
+                <span className="mt-0.5 flex h-3 items-center gap-0.5 sm:mt-1 sm:h-3.5 sm:gap-1">
                   {dCount > 0 && (
-                    <span className="flex items-center gap-0.5 rounded-full bg-orange-600 px-1.5 py-px font-mono text-[9px] font-bold text-white">
+                    <span className="flex items-center gap-0.5 rounded-full bg-orange-600 px-1 py-px font-mono text-[8px] font-bold text-white sm:px-1.5 sm:text-[9px]">
                       {dCount > 1 ? dCount : ''}
-                      <Truck size={9} />
+                      <Truck size={8} className="sm:h-[9px] sm:w-[9px]" />
                     </span>
                   )}
                   {windowFilter === 'all' && oCount > 0 && <span className="h-1.5 w-1.5 rounded-full bg-emerald-600" title={`${oCount} order(s)`} />}
                 </span>
-                {isToday && <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-emerald-500" />}
+                {isToday && <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-emerald-500 sm:right-1.5 sm:top-1.5" />}
               </button>
             )
           })}
@@ -214,7 +214,7 @@ export default function DispatchCalendar({ go, setTab }) {
               <div className="text-[10.5px] font-bold uppercase tracking-[0.12em] text-slate-500">Orders placed</div>
               <ul className="mt-2 space-y-2">
                 {sel.order.map((o) => (
-                  <li key={o.id} className="flex items-center justify-between text-[12px]">
+                  <li key={o.id} className="flex flex-wrap items-center justify-between gap-1 text-[12px]">
                     <button
                       type="button"
                       onClick={() => setTab?.('orders')}
@@ -234,24 +234,24 @@ export default function DispatchCalendar({ go, setTab }) {
 
         <div className="panel p-5 sm:p-6">
           <h3 className="font-display text-[17px] text-slate-900">This month at a glance</h3>
-          <dl className="mt-4 grid grid-cols-3 gap-3 text-center">
-            <div className="rounded-xl border border-slate-200 bg-slate-50 py-3.5">
-              <dd className="font-display text-[22px] text-slate-900 tabular-nums">
+          <dl className="mt-4 grid grid-cols-3 gap-2 text-center sm:gap-3">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-1 py-3 sm:py-3.5">
+              <dd className="font-display text-[18px] text-slate-900 tabular-nums sm:text-[22px]">
                 {db.dispatches.filter((d) => (d.date || '').startsWith(monthPrefix)).length}
               </dd>
-              <dt className="mt-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">Dispatches</dt>
+              <dt className="mt-1 text-[9.5px] font-bold uppercase tracking-wide text-slate-500 sm:text-[10px]">Dispatches</dt>
             </div>
-            <div className="rounded-xl border border-slate-200 bg-slate-50 py-3.5">
-              <dd className="font-display text-[22px] text-slate-900 tabular-nums">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-1 py-3 sm:py-3.5">
+              <dd className="font-display text-[18px] text-slate-900 tabular-nums sm:text-[22px]">
                 {db.dispatches.filter((d) => (d.date || '').startsWith(monthPrefix)).reduce((s, d) => s + Number(d.qty || 0), 0)}
               </dd>
-              <dt className="mt-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">Pcs sent</dt>
+              <dt className="mt-1 text-[9.5px] font-bold uppercase tracking-wide text-slate-500 sm:text-[10px]">Pcs sent</dt>
             </div>
-            <div className="rounded-xl border border-slate-200 bg-slate-50 py-3.5">
-              <dd className="font-display text-[22px] text-slate-900 tabular-nums">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-1 py-3 sm:py-3.5">
+              <dd className="font-display text-[18px] text-slate-900 tabular-nums sm:text-[22px]">
                 {db.orders.filter((o) => (o.orderDate || '').startsWith(monthPrefix)).length}
               </dd>
-              <dt className="mt-1 text-[10px] font-bold uppercase tracking-wide text-slate-500">New orders</dt>
+              <dt className="mt-1 text-[9.5px] font-bold uppercase tracking-wide text-slate-500 sm:text-[10px]">New orders</dt>
             </div>
           </dl>
           <button type="button" className={`${btnGhost} mt-4 w-full justify-center`} onClick={() => setTab ? setTab('orders') : go('orders')}>

@@ -321,7 +321,7 @@ export default function ExcelImport({ go }) {
         }
       />
 
-      <section className="mb-6 grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4">
+      <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
         <StatCard
           label="Stored Excel records"
           value={excelCount.toLocaleString('en-IN')}
@@ -372,7 +372,7 @@ export default function ExcelImport({ go }) {
             <h3 className="text-[11px] font-bold uppercase tracking-[0.14em] text-slate-600">Column Mapping (all unmapped columns are preserved automatically)</h3>
             <div className="mt-3 grid gap-2.5 md:grid-cols-2 xl:grid-cols-3">
               {headers.map((h) => (
-                <label key={h} className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-sm">
+                <label key={h} className="flex flex-col items-stretch gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-sm sm:flex-row sm:items-center sm:gap-2.5">
                   <span className="min-w-0 flex-1">
                     <span className="block truncate font-mono text-[11px] font-bold text-slate-900" title={h}>
                       {h}
@@ -380,7 +380,7 @@ export default function ExcelImport({ go }) {
                     <span className="block truncate text-[10.5px] text-slate-500">{built.find((r) => r.raw?.[h])?.raw[h] || '—'}</span>
                   </span>
                   <select
-                    className={`inp !h-8 !w-[168px] shrink-0 !text-[11px] ${mapping[h] ? '!border-emerald-300 !bg-emerald-50/50' : ''}`}
+                    className={`inp !h-8 w-full shrink-0 !text-[11px] sm:!w-[168px] ${mapping[h] ? '!border-emerald-300 !bg-emerald-50/50' : ''}`}
                     value={mapping[h] || ''}
                     onChange={(e) => setMapping({ ...mapping, [h]: e.target.value || undefined })}
                     aria-label={`Map column ${h}`}
@@ -505,7 +505,7 @@ export default function ExcelImport({ go }) {
                 <input type="checkbox" className="inp-check" checked={createOrders} onChange={(e) => setCreateOrders(e.target.checked)} /> Also create production orders for matched rows
               </label>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <button type="button" className={btnGhost} disabled={importing} onClick={() => exportRecordsToExcel(built, `yindu-preview-export.xlsx`)}>
                 <Download size={14} /> Export preview
               </button>
@@ -518,7 +518,7 @@ export default function ExcelImport({ go }) {
         </section>
       ) : (
         <section
-          className={`panel mb-6 border-2 border-dashed p-10 text-center transition ${
+          className={`panel mb-6 border-2 border-dashed p-6 text-center transition sm:p-10 ${
             dragOver ? 'border-orange-500 bg-orange-50' : 'border-slate-300 hover:border-slate-400'
           }`}
           onDragOver={(e) => {
@@ -563,7 +563,55 @@ export default function ExcelImport({ go }) {
               <Search size={12} /> Search Across All
             </button>
           </div>
-          <div className="table-wrapper border-t border-slate-200" tabIndex={0} role="region" aria-label="Uploaded Excel batches">
+          <div className="divide-y divide-slate-200 border-t border-slate-200 md:hidden">
+            {batches.map((b) => (
+              <article key={b.batch_id} className="p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13.5px] font-semibold text-slate-900">{b.source_file}</div>
+                    <div className="mt-0.5 truncate text-[11.5px] text-slate-500">{(b.sheets || []).join(', ') || 'Sheet1'}</div>
+                  </div>
+                  <span className="shrink-0 font-mono text-[12px] font-bold text-slate-900 tabular-nums">
+                    {Number(b.row_count || 0).toLocaleString('en-IN')} rows
+                  </span>
+                </div>
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                  <span className="font-mono">
+                    {b.min_order_date || b.max_order_date ? `${b.min_order_date || '—'} → ${b.max_order_date || '—'}` : '—'}
+                  </span>
+                  <span>{b.created_at ? fmtDateTime(b.created_at) : '—'}</span>
+                </div>
+                <div className="mt-3 flex flex-wrap justify-end gap-1.5">
+                  <button
+                    type="button"
+                    className={btnSmall}
+                    onClick={() =>
+                      go('date-search', {
+                        sourceFile: b.source_file,
+                        batchId: b.batch_id?.startsWith('file:') ? '' : b.batch_id,
+                      })
+                    }
+                  >
+                    <Search size={12} /> Retrieve
+                  </button>
+                  <button type="button" className={btnSmall} onClick={() => handleExportBatch(b)}>
+                    <Download size={12} /> Export
+                  </button>
+                  {can('excel:import') && (
+                    <button
+                      type="button"
+                      aria-label={`Delete ${b.source_file}`}
+                      onClick={() => setConfirmBatch(b)}
+                      className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-400 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+          <div className="table-wrapper hidden border-t border-slate-200 md:block" tabIndex={0} role="region" aria-label="Uploaded Excel batches">
             <table className="tbl min-w-[760px]">
               <thead>
                 <tr>
@@ -654,7 +702,7 @@ export default function ExcelImport({ go }) {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <input
-              className="inp !h-9 !w-[165px] !text-[11.5px]"
+              className="inp !h-9 w-full sm:!w-[165px] !text-[11.5px]"
               value={catCategory}
               onChange={(e) => setCatCategory(e.target.value)}
               placeholder="Category (optional)"
@@ -690,7 +738,7 @@ export default function ExcelImport({ go }) {
             <span>
               <strong>{catSummary.source_file}</strong>: {catSummary.created_models} new models, {catSummary.updated_models} updated, {catSummary.added_photos} photos saved ({catSummary.skipped_duplicate_photos} duplicate photos skipped).
             </span>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <button type="button" className={btnGhost} onClick={() => go('catalogue')}>View Model Library</button>
               <button type="button" className={btnPrimary} onClick={() => go('similarity')}>Open AI Search</button>
             </div>

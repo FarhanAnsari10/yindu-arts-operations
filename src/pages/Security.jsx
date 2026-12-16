@@ -209,7 +209,7 @@ export default function SecurityPage() {
               </button>
             </div>
           </div>
-          <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="mt-4 grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:grid-cols-4">
             {backupCodes.map((code) => (
               <div
                 key={code}
@@ -316,10 +316,10 @@ export default function SecurityPage() {
                       <img src={setupData.qr_data_url} alt="Google Authenticator QR code" className="h-44 w-44" />
                     </div>
                   )}
-                  <div className="min-w-0 flex-1 space-y-2.5 text-[12px]">
-                    <div>
-                      <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-500">Or enter setup key manually</span>
-                      <div className="mt-1 flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2">
+                    <div className="min-w-0 w-full flex-1 space-y-2.5 text-[12px]">
+                      <div>
+                        <span className="text-[10.5px] font-bold uppercase tracking-wider text-slate-500">Or enter setup key manually</span>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2">
                         <code className="min-w-0 flex-1 break-all font-mono text-[12px] font-semibold text-slate-900">
                           {setupData.secret}
                         </code>
@@ -504,7 +504,7 @@ export default function SecurityPage() {
               If you signed in on a shared workshop tablet or lost a device, sign out all active sessions immediately.
             </p>
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-[12px]">
-              <div>
+              <div className="min-w-0 break-words">
                 <span className="font-semibold text-slate-900">@{currentUser?.username}</span>
                 <span className="ml-2 text-slate-500">
                   Last sign-in: {currentUser?.last_login_at ? fmtDateTime(currentUser.last_login_at) : 'Current session'}
@@ -552,7 +552,7 @@ export default function SecurityPage() {
                 {disableError}
               </p>
             )}
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <button type="button" className={btnGhost} onClick={() => setShowDisableModal(false)}>
                 Cancel
               </button>
@@ -601,7 +601,7 @@ export default function SecurityPage() {
                 {regenError}
               </p>
             )}
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <button type="button" className={btnGhost} onClick={() => setShowRegenModal(false)}>
                 Cancel
               </button>

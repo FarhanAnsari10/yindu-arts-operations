@@ -33,41 +33,71 @@
 .border-line { border-color: #e2e8f0 !important; }
 .bg-ink { background-color: #0f172a !important; }
 
-* {
-  box-sizing: border-box;
-}
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
 
-html {
-  min-width: 360px;
-  scroll-behavior: smooth;
-  scroll-padding-top: calc(var(--header-height) + 16px);
-}
+  html {
+    scroll-behavior: smooth;
+    scroll-padding-top: calc(var(--header-height) + env(safe-area-inset-top, 0px) + 16px);
+    -webkit-text-size-adjust: 100%;
+  }
 
-body {
-  margin: 0;
-  min-width: 360px;
-  min-height: 100vh;
-  background-color: var(--bg-canvas);
-  background-image:
-    radial-gradient(at 88% 0%, rgba(234, 88, 12, 0.05) 0px, transparent 46%),
-    radial-gradient(at 10% 95%, rgba(5, 150, 105, 0.04) 0px, transparent 46%);
-  color: var(--ink-primary);
-  -webkit-font-smoothing: antialiased;
-}
+  body {
+    margin: 0;
+    min-height: 100vh;
+    min-height: 100dvh;
+    background-color: var(--bg-canvas);
+    background-image:
+      radial-gradient(at 88% 0%, rgba(234, 88, 12, 0.05) 0px, transparent 46%),
+      radial-gradient(at 10% 95%, rgba(5, 150, 105, 0.04) 0px, transparent 46%);
+    color: var(--ink-primary);
+    overflow-wrap: break-word;
+    -webkit-font-smoothing: antialiased;
+  }
 
-button,
-input,
-select,
-textarea {
-  font: inherit;
-}
+  img,
+  video,
+  svg {
+    max-inline-size: 100%;
+  }
 
-button {
-  cursor: pointer;
-}
+  img,
+  video {
+    block-size: auto;
+  }
 
-button:disabled {
-  cursor: not-allowed;
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  p,
+  li {
+    text-wrap: pretty;
+  }
+
+  :where(a, code) {
+    overflow-wrap: anywhere;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+
+  button {
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
 }
 
 ::selection {
@@ -210,6 +240,7 @@ button:disabled {
 }
 
 .metric-card {
+  container-type: inline-size;
   position: relative;
   overflow: hidden;
   min-width: 0;
@@ -219,6 +250,22 @@ button:disabled {
   padding: 18px 19px 17px;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px -10px rgba(15, 23, 42, 0.06);
   transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+.metric-value {
+  font-size: clamp(1.35rem, 1.05rem + 1.4vw, 2rem);
+  overflow-wrap: break-word;
+}
+
+@container (inline-size < 185px) {
+  .metric-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+  }
+  .metric-value {
+    font-size: 1.25rem;
+  }
 }
 
 .metric-card:hover {
@@ -305,7 +352,7 @@ dialog.erp-dialog {
   color: var(--ink-primary);
   box-shadow: 0 25px 65px -15px rgba(15, 23, 42, 0.34);
   max-height: min(92dvh, 840px);
-  width: calc(100vw - 24px);
+  width: calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
   opacity: 0;
@@ -385,11 +432,34 @@ dialog.erp-dialog[open]::backdrop {
 
 @media (max-width: 639px) {
   .metric-card {
-    padding: 14px 14px 13px;
+    padding: 13px 13px 12px;
     border-radius: 15px;
   }
   .panel {
     border-radius: 16px;
+  }
+  dialog.erp-dialog {
+    border-radius: 18px;
+    width: calc(100vw - 16px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+    max-height: min(94dvh, 840px);
+  }
+  .tbl th {
+    padding: 10px 12px;
+  }
+  .tbl td {
+    padding: 10.5px 12px;
+  }
+}
+
+/* Prevent iOS Safari zoom on input focus & provide comfortable touch targets */
+@media (pointer: coarse) {
+  .inp {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .inp-check {
+    width: 18px;
+    height: 18px;
   }
 }
 
@@ -465,6 +535,8 @@ select.inp {
 .table-wrapper {
   overflow-x: auto;
   max-inline-size: 100%;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .tbl {

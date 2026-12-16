@@ -371,14 +371,35 @@ export function StoreProvider({ children }) {
         log(d, currentUser, 'Photos added', `${m?.modelNo} · +${srcs.length} photograph(s)`)
       }, `${srcs.length} photograph(s) added`)
     },
-    async deleteModel(id) {
-      const target = db.models.find((x) => x.id === id)
-      if (backend.status === 'online' && target?.fromBackend) {
-        await apiDeleteModel(target.modelNo)
+    async deleteModel(id, modelHint = null) {
+      const target =
+        db.models.find((x) => x.id === id || (modelHint?.modelNo && x.modelNo === modelHint.modelNo)) ||
+        modelHint
+      let isOnline = backend.status === 'online'
+      if (!isOnline) {
+        const h = await apiHealth()
+        if (h.ok) {
+          isOnline = true
+          setBackend({
+            status: 'online',
+            ai: h.data?.ai || null,
+            rag: h.data?.rag || null,
+            storage: h.data?.storage || null,
+            database: h.data?.database || '',
+          })
+        }
+      }
+      if (isOnline && target?.modelNo && (target?.fromBackend || target?.apiId || !String(id).startsWith('m-'))) {
+        try {
+          await apiDeleteModel(target.modelNo)
+        } catch (err) {
+          showToast(err?.message || 'Could not delete model.')
+          throw err
+        }
       }
       patch((d) => {
-        const m = d.models.find((x) => x.id === id)
-        d.models = d.models.filter((x) => x.id !== id)
+        const m = d.models.find((x) => x.id === id || (target?.modelNo && x.modelNo === target.modelNo)) || target
+        d.models = d.models.filter((x) => x.id !== id && (!target?.modelNo || x.modelNo !== target.modelNo))
         log(d, currentUser, 'Model deleted', `${m?.modelNo || id} · ${m?.name || ''}`)
       }, 'Model deleted')
     },

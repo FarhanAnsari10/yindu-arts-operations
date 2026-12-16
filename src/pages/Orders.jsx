@@ -151,7 +151,7 @@ export default function Orders({ tab, setTab, go }) {
         }
       />
 
-      <div className="mb-6 inline-flex flex-wrap gap-1 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm" role="tablist" aria-label="Orders or dispatch">
+      <div className="mb-6 flex w-full flex-wrap gap-1 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm sm:inline-flex sm:w-auto" role="tablist" aria-label="Orders or dispatch">
         {[
           ['orders', `Orders (${enriched.length})`, Shirt],
           ['dispatch', `Material Dispatches (${db.dispatches.length})`, Truck],
@@ -174,7 +174,7 @@ export default function Orders({ tab, setTab, go }) {
         ))}
       </div>
 
-      <section className="mb-6 grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4">
+      <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
         <StatCard label="Required quantity" value={totals.required.toLocaleString('en-IN')} hint="Pieces across all orders" icon={Shirt} accent="clay" index={1} />
         <StatCard label="Dispatched" value={totals.done.toLocaleString('en-IN')} hint={`${db.dispatches.length} dispatch record(s)`} icon={Truck} accent="sage" index={2} />
         <StatCard label="Pending quantity" value={totals.pending.toLocaleString('en-IN')} hint="Remaining to dispatch" icon={PackageCheck} accent="gold" index={3} />
@@ -222,7 +222,74 @@ export default function Orders({ tab, setTab, go }) {
             </div>
 
             {filteredOrders.length ? (
-              <div className="table-wrapper" tabIndex={0} role="region" aria-label="Production orders table">
+              <>
+                <div className="divide-y divide-slate-200 md:hidden">
+                  {filteredOrders.map((o) => {
+                    const pct = o.requiredQty ? Math.round((o.done / o.requiredQty) * 100) : 0
+                    return (
+                      <article key={o.id} className="p-4">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-3">
+                            {o.model ? (
+                              <img src={o.model.photos[0]} alt="" className="h-12 w-14 shrink-0 rounded-lg bg-slate-50 object-contain p-0.5 ring-1 ring-slate-200" />
+                            ) : (
+                              <span className="flex h-12 w-14 shrink-0 items-center justify-center rounded-lg bg-slate-100 font-mono text-[9px] text-slate-500">
+                                no photo
+                              </span>
+                            )}
+                            <div className="min-w-0">
+                              <div className="font-mono text-[11px] font-bold text-orange-600">{o.id} · {o.modelNo}</div>
+                              <div className="truncate text-[13px] font-semibold text-slate-900">{o.customer || o.item || '—'}</div>
+                              <div className="truncate text-[11px] text-slate-500">
+                                {fmtDate(o.orderDate)}{o.location ? ` · ${o.location}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <Badge tone={statusTone(o.status)} dot>{o.status}</Badge>
+                        </div>
+
+                        <div className="mt-3 flex items-center justify-between gap-2 text-[11.5px]">
+                          <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono tabular-nums">
+                            <span>Req: <strong>{o.requiredQty}</strong></span>
+                            <span className="text-emerald-700">Sent: <strong>{o.done}</strong></span>
+                            <span className="text-amber-700">Pend: <strong>{o.pending}</strong></span>
+                          </div>
+                          <span className="font-mono text-[11px] font-bold text-slate-600 tabular-nums">{pct}%</span>
+                        </div>
+                        <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${o.status === 'Completed' ? 'bg-emerald-500' : 'bg-orange-500'}`}
+                            style={{ width: `${Math.min(100, pct)}%` }}
+                          />
+                        </div>
+
+                        <div className="mt-3 flex flex-wrap justify-end gap-1.5">
+                          {o.model && (
+                            <button type="button" className={btnSmall} onClick={() => go('model-detail', { modelNo: o.modelNo })}>
+                              Model
+                            </button>
+                          )}
+                          {writable && o.pending > 0 && (
+                            <button type="button" className={btnSmall} onClick={() => openDispatch(o.id)}>
+                              <Truck size={12} /> Dispatch
+                            </button>
+                          )}
+                          {writable && (
+                            <button
+                              type="button"
+                              aria-label={`Delete ${o.id}`}
+                              className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-400 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
+                              onClick={() => setConfirmDeleteId(o.id)}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    )
+                  })}
+                </div>
+                <div className="table-wrapper hidden md:block" tabIndex={0} role="region" aria-label="Production orders table">
                 <table className="tbl min-w-[960px]">
                   <thead>
                     <tr>
@@ -317,6 +384,7 @@ export default function Orders({ tab, setTab, go }) {
                   </tbody>
                 </table>
               </div>
+              </>
             ) : (
               <div className="px-6 py-12 text-center">
                 <p className="text-[13.5px] font-semibold text-slate-900">No matching orders</p>
@@ -356,7 +424,7 @@ export default function Orders({ tab, setTab, go }) {
               <p className="mt-0.5 text-[12px] text-slate-500">Every dispatch updates its order’s dispatched quantity immediately.</p>
             </div>
             <select
-              className="inp !w-[230px]"
+              className="inp w-full sm:!w-[230px]"
               value={filterOrder}
               onChange={(e) => setFilterOrder(e.target.value)}
               aria-label="Filter dispatches by order"
@@ -370,7 +438,26 @@ export default function Orders({ tab, setTab, go }) {
             </select>
           </div>
           {dispatchRows.length ? (
-            <div className="table-wrapper border-t border-slate-200" tabIndex={0} role="region" aria-label="Material dispatches table">
+            <>
+              <div className="divide-y divide-slate-200 border-t border-slate-200 md:hidden">
+                {dispatchRows.map((d) => (
+                  <article key={d.id} className="p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[12px] font-bold text-orange-600">{d.orderId}</span>
+                      <Badge tone="sage" dot>{d.qty} pcs</Badge>
+                    </div>
+                    <div className="mt-1 text-[13px] font-semibold text-slate-900">
+                      <span className="font-mono">{d.order?.modelNo || '—'}</span>
+                      {d.order?.item ? <span className="font-normal text-slate-600"> · {d.order.item}</span> : null}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-slate-500">
+                      <span>{fmtDate(d.date)} · {d.by || '—'}</span>
+                      {d.note && <span className="truncate">{d.note}</span>}
+                    </div>
+                  </article>
+                ))}
+              </div>
+              <div className="table-wrapper hidden border-t border-slate-200 md:block" tabIndex={0} role="region" aria-label="Material dispatches table">
               <table className="tbl min-w-[760px]">
                 <thead>
                   <tr>
@@ -403,6 +490,7 @@ export default function Orders({ tab, setTab, go }) {
                 </tbody>
               </table>
             </div>
+            </>
           ) : (
             <EmptyState
               icon={Truck}
@@ -460,7 +548,7 @@ export default function Orders({ tab, setTab, go }) {
             <Field label="Notes">
               <input className={inputCls} value={oForm.notes} onChange={(e) => setOForm({ ...oForm, notes: e.target.value })} />
             </Field>
-            <div className="flex justify-end gap-2 pt-2 sm:col-span-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 sm:col-span-2">
               <button type="button" className={btnGhost} onClick={() => setShowOrder(false)}>
                 Cancel
               </button>
@@ -547,7 +635,7 @@ export default function Orders({ tab, setTab, go }) {
                 {dError}
               </p>
             )}
-            <div className="flex justify-end gap-2 pt-2 sm:col-span-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 sm:col-span-2">
               <button type="button" className={btnGhost} onClick={() => setDispatchFor(null)}>
                 Cancel
               </button>

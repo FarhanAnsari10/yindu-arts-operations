@@ -51,7 +51,7 @@ export default function Allocations() {
         sub="Staff submit material requests here; only the owner can approve or reject them. Every decision is recorded with a timestamp."
       />
 
-      <section className="mb-6 grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4">
+      <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
         <StatCard
           label={isOwner ? 'Pending your decision' : 'Pending approval'}
           value={counts.pending}
@@ -89,7 +89,7 @@ export default function Allocations() {
                 placeholder="e.g. Antique zari thread"
               />
             </Field>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2">
               <Field label="Quantity *">
                 <input
                   required
@@ -170,9 +170,9 @@ export default function Allocations() {
                 return (
                   <article key={a.id} className="px-5 py-4 transition hover:bg-slate-50/70 sm:px-6">
                     <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="flex items-start gap-3">
+                      <div className="flex min-w-0 flex-1 items-start gap-3">
                         <span className={avatarCls(requester?.tint)}>{requester?.initials || '—'}</span>
-                        <div>
+                        <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-mono text-[11.5px] font-bold text-orange-600">{a.id}</span>
                             <Badge tone={statusTone(a.status)} dot>
@@ -181,10 +181,10 @@ export default function Allocations() {
                             {a.modelNo && <Badge tone="stone">{a.modelNo}</Badge>}
                             {mine && <Badge tone="blue">Your request</Badge>}
                           </div>
-                          <div className="mt-1.5 text-[14px] font-semibold text-slate-900">
+                          <div className="mt-1.5 break-words text-[14px] font-semibold text-slate-900">
                             {a.material} <span className="font-medium text-slate-500">· {a.qty}</span>
                           </div>
-                          <div className="mt-0.5 text-[11.5px] text-slate-500">
+                          <div className="mt-0.5 break-words text-[11.5px] text-slate-500">
                             {a.requestedByName} · {fmtDateTime(a.createdAt)}
                             {a.note ? ` · “${a.note}”` : ''}
                           </div>
@@ -209,7 +209,7 @@ export default function Allocations() {
                             <span className="px-1.5 text-[11.5px] font-medium text-slate-500">Cannot decide own request</span>
                           ) : isOwner ? (
                             deciding === a.id ? (
-                              <span className="flex items-center gap-1.5">
+                              <span className="flex flex-wrap items-center gap-1.5">
                                 <button
                                   type="button"
                                   className="inline-flex h-8 items-center gap-1 rounded-lg bg-emerald-600 px-3 text-[11.5px] font-semibold text-white transition hover:bg-emerald-700"

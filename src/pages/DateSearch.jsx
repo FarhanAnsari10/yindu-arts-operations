@@ -250,7 +250,7 @@ export default function DateSearch({ go, initialFilter }) {
         }
       />
 
-      <section className="mb-6 grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4">
+      <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
         <StatCard label="Stored records" value={excelCount.toLocaleString('en-IN')} hint={`${facets.source_files?.length || 0} workbook(s)`} icon={FileSpreadsheet} accent="clay" index={1} />
         <StatCard label="Matched records" value={totalMatched.toLocaleString('en-IN')} hint={totalQty ? `${totalQty.toLocaleString('en-IN')} total qty` : 'Current filters'} icon={Search} accent="sage" index={2} />
         <StatCard label="Date columns" value={dateFields.length} hint={dateFields[0] || '—'} icon={CalendarRange} accent="blue" index={3} />
@@ -434,7 +434,53 @@ export default function DateSearch({ go, initialFilter }) {
 
         {pageRows.length ? (
           <>
-            <div className="table-wrapper max-h-[540px] border-t border-slate-200" tabIndex={0} role="region" aria-label="Matched Excel records">
+            {!showAllCols && (
+              <div className="divide-y divide-slate-200 border-t border-slate-200 md:hidden">
+                {pageRows.map((r) => {
+                  const unmatchedRow = r.modelNo && !catalogueNos.has(r.modelNo.toLowerCase())
+                  return (
+                    <article key={r.id} className="p-4">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono text-[11px] font-semibold text-slate-500">
+                            {r.sheet} · row {r.row}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-[12.5px] font-bold text-orange-600">{r.modelNo || '—'}</span>
+                            {unmatchedRow && <Badge tone="rose">not in library</Badge>}
+                          </div>
+                        </div>
+                        {r.status && (
+                          <Badge tone={r.status.toLowerCase().includes('complet') ? 'sage' : 'gold'} dot>
+                            {r.status}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="mt-1.5 truncate text-[13px] font-medium text-slate-900">{r.designName || '—'}</div>
+                      <div className="mt-0.5 truncate text-[11.5px] text-slate-500">
+                        {r.customer || r.material || r.sourceFile}
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-slate-600">
+                        <span>Qty: <strong className="font-mono">{r.qty || '—'}</strong></span>
+                        <span>Order: {fmtDate(r.orderDate)}</span>
+                        <span>Dispatch: {fmtDate(r.dispatchDate)}</span>
+                      </div>
+                      <div className="mt-3 flex flex-wrap justify-end gap-1.5">
+                        <button type="button" className={btnSmall} onClick={() => setInspectRow(r)}>
+                          <Eye size={12} /> Inspect
+                        </button>
+                        {r.modelNo && !unmatchedRow && (
+                          <button type="button" className={btnSmall} onClick={() => go('model-detail', { modelNo: r.modelNo })}>
+                            Model
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  )
+                })}
+              </div>
+            )}
+            <div className={`table-wrapper max-h-[540px] border-t border-slate-200 ${!showAllCols ? 'hidden md:block' : ''}`} tabIndex={0} role="region" aria-label="Matched Excel records">
               <table className="tbl min-w-[920px]">
                 <thead className="sticky top-0 z-10">
                   <tr>
@@ -537,7 +583,7 @@ export default function DateSearch({ go, initialFilter }) {
               </table>
             </div>
             {pages > 1 && (
-              <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-5 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3.5 sm:px-5">
                 <span className="font-mono text-[11.5px] text-slate-500 tabular-nums">
                   Page {page} / {pages} · {totalMatched.toLocaleString('en-IN')} matched
                 </span>
@@ -595,7 +641,7 @@ export default function DateSearch({ go, initialFilter }) {
               </div>
             ))}
           </div>
-          <div className="mt-5 flex justify-end gap-2">
+          <div className="mt-5 flex flex-wrap justify-end gap-2">
             {inspectRow.modelNo && catalogueNos.has(inspectRow.modelNo.toLowerCase()) && (
               <button
                 type="button"

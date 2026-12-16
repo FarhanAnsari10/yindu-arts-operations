@@ -157,7 +157,7 @@ export default function AddModel({ go }) {
             </div>
 
             <div
-              className={`mt-4 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-8 text-center transition ${
+              className={`mt-4 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-4 py-6 text-center transition sm:px-6 sm:py-8 ${
                 dragOver ? 'border-orange-500 bg-orange-50' : 'border-slate-300 bg-slate-50 hover:border-slate-400'
               }`}
               onDragOver={(e) => {
@@ -197,7 +197,7 @@ export default function AddModel({ go }) {
             </div>
 
             {photos.length > 0 && (
-              <div className="mt-4 grid grid-cols-3 gap-2.5 sm:grid-cols-4">
+              <div className="mt-4 grid grid-cols-2 gap-2.5 min-[400px]:grid-cols-3 sm:grid-cols-4">
                 {photos.map((src, i) => (
                   <span key={i} className="group relative aspect-[4/3] overflow-hidden rounded-xl border border-slate-200 bg-slate-50 p-1">
                     <img src={src} alt={`Uploaded preview ${i + 1}`} className="h-full w-full rounded-lg object-contain" />

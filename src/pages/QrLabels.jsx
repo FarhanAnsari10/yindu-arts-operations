@@ -73,8 +73,8 @@ export default function QrLabels() {
           <QrImage text={qrPayload(m)} size={forPrint ? 110 : 122} />
         </div>
         <div className="mt-2.5 font-mono text-[11.5px] font-bold text-slate-900">{m.modelNo}</div>
-        <div className="max-w-[170px] truncate text-[12px] font-semibold text-slate-900">{m.name}</div>
-        <div className="truncate text-[10.5px] text-slate-500">{m.category}</div>
+        <div className="w-full max-w-full truncate text-[12px] font-semibold text-slate-900">{m.name}</div>
+        <div className="w-full max-w-full truncate text-[10.5px] text-slate-500">{m.category}</div>
         <div className="mt-0.5 font-mono text-[9.5px] text-slate-500">{m.qrId}</div>
         {!forPrint && (
           <div className="mt-3 flex gap-1.5">
@@ -112,7 +112,7 @@ export default function QrLabels() {
         }
       />
 
-      <section className="mb-6 grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4">
+      <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
         <StatCard label="Models with QR" value={db.models.length} hint="Auto-generated at registration" icon={QrCode} accent="clay" index={1} />
         <StatCard label="Unique QR codes" value={uniqueQr} hint={uniqueQr === db.models.length ? 'All codes unique' : 'Duplicate QR detected'} icon={QrCode} accent="sage" index={2} />
         <StatCard label="Selected for print" value={chosen.length} hint="Click any card to toggle" icon={Printer} accent="blue" index={3} />
@@ -120,7 +120,7 @@ export default function QrLabels() {
       </section>
 
       <div className="panel mb-5 flex flex-col gap-3 p-4 lg:flex-row lg:items-center">
-        <div className="flex h-10 flex-1 items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 focus-within:border-orange-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-orange-500/15">
+        <div className="flex h-10 min-w-0 flex-1 items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 focus-within:border-orange-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-orange-500/15">
           <Search size={15} className="shrink-0 text-slate-400" aria-hidden="true" />
           <input
             type="search"
@@ -128,7 +128,7 @@ export default function QrLabels() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search model number, name, or QR ID…"
-            className="w-full border-0 bg-transparent p-0 text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-0"
+            className="min-w-0 w-full border-0 bg-transparent p-0 text-[13px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-0"
           />
           {query && (
             <button type="button" onClick={() => setQuery('')} aria-label="Clear search" className="rounded p-0.5 text-slate-400 hover:text-slate-700">
@@ -162,7 +162,7 @@ export default function QrLabels() {
       </div>
 
       {filtered.length ? (
-        <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 xl:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3.5 min-[380px]:grid-cols-2 sm:grid-cols-3 xl:grid-cols-4">
           {filtered.map((m) => {
             const isSel = selected.has(m.id)
             return (

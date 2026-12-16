@@ -14,6 +14,11 @@ _TMP_DIR = tempfile.TemporaryDirectory()
 os.environ["DATABASE_URL"] = f"sqlite:///{Path(_TMP_DIR.name) / 'test_yindu.db'}"
 os.environ["STORAGE_DIR"] = str(Path(_TMP_DIR.name) / "storage")
 os.environ["WARMUP_AI_ON_BOOT"] = "false"
+os.environ["EMBED_ON_UPLOAD"] = "false"
+os.environ["CLOUDINARY_URL"] = ""
+os.environ["CLOUDINARY_CLOUD_NAME"] = ""
+os.environ["CLOUDINARY_API_KEY"] = ""
+os.environ["CLOUDINARY_API_SECRET"] = ""
 os.environ["AUTH_MAX_FAILED_ATTEMPTS"] = "3"
 os.environ["BOOTSTRAP_DEFAULT_PASSWORD"] = "TestOwner@2026"
 
@@ -227,6 +232,53 @@ class AuthAndSecurityTests(unittest.TestCase):
         self.assertTrue(csrf_tok)
         r_ok = raw_client.post("/api/auth/2fa/setup", headers={"X-CSRF-Token": csrf_tok})
         self.assertEqual(r_ok.status_code, 200)
+
+    def test_model_qr_lookup_and_delete_cascade(self) -> None:
+        import io
+        from PIL import Image
+        from app.db import Model, Photo, SessionLocal
+
+        owner = self._fresh_client()
+        self.assertEqual(owner.post("/api/auth/login", json={"username": "afzal", "password": "TestOwner@2026"}).status_code, 200)
+
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), color=(234, 88, 12)).save(buf, format="PNG")
+        buf.seek(0)
+
+        r_create = owner.post(
+            "/api/models",
+            data={"model_no": "Z99", "name": "Test Delete", "category": "Zardozi", "cost": "500"},
+            files={"photos": ("test.png", buf.getvalue(), "image/png")},
+        )
+        self.assertEqual(r_create.status_code, 201, r_create.text)
+        created = r_create.json()["model"]
+        qr_id = created["qr_id"]
+        model_id = created["id"]
+
+        # QR lookup works by QR ID and case-insensitive model number
+        r_qr = owner.get(f"/api/qr/{qr_id.lower()}")
+        self.assertEqual(r_qr.status_code, 200)
+        self.assertEqual(r_qr.json()["model"]["model_no"], "Z99")
+
+        r_no = owner.get("/api/qr/z99")
+        self.assertEqual(r_no.status_code, 200)
+        self.assertEqual(r_no.json()["model"]["qr_id"], qr_id)
+
+        # Employee cannot delete
+        emp = self._fresh_client()
+        self.assertEqual(emp.post("/api/auth/login", json={"username": "anita", "password": "TestOwner@2026"}).status_code, 200)
+        self.assertEqual(emp.delete("/api/models/Z99").status_code, 403)
+
+        # Owner deletes model (case-insensitive) and Photo rows are also removed
+        r_del = owner.delete("/api/models/z99")
+        self.assertEqual(r_del.status_code, 200, r_del.text)
+        self.assertEqual(r_del.json()["deleted"], "Z99")
+        self.assertEqual(owner.get("/api/models/Z99").status_code, 404)
+        self.assertEqual(owner.get(f"/api/qr/{qr_id}").status_code, 404)
+
+        with SessionLocal() as db:
+            self.assertIsNone(db.query(Model).filter(Model.id == model_id).first())
+            self.assertEqual(db.query(Photo).filter(Photo.model_id == model_id).count(), 0)
 
 
 if __name__ == "__main__":

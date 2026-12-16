@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { AlertTriangle, X } from 'lucide-react'
 
 export const inputCls = 'inp'
@@ -15,24 +15,24 @@ export const btnDangerSolid =
 
 export function PageHeader({ eyebrow, title, sub, actions }) {
   return (
-    <div className="mb-7 flex flex-wrap items-end justify-between gap-4 animate-in">
-      <div className="min-w-0">
+    <div className="mb-5 flex flex-col gap-3.5 animate-in sm:mb-7 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between sm:gap-4">
+      <div className="min-w-0 flex-1">
         {eyebrow && (
-          <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-orange-200/80 bg-orange-50/90 px-3 py-1 text-[10.5px] font-bold uppercase tracking-[0.14em] text-orange-700">
-            <span className="h-1.5 w-1.5 rounded-full bg-orange-500" aria-hidden="true" />
+          <div className="mb-2 inline-flex max-w-full flex-wrap items-center gap-2 rounded-full border border-orange-200/80 bg-orange-50/90 px-3 py-1 text-[10.5px] font-bold uppercase tracking-[0.14em] text-orange-700">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-500" aria-hidden="true" />
             <span>{eyebrow}</span>
           </div>
         )}
-        <h1 className="font-display text-[26px] leading-[1.15] tracking-[-0.03em] text-slate-900 sm:text-[32px]">
+        <h1 className="font-display text-[clamp(1.375rem,1.05rem+1.6vw,2rem)] leading-[1.15] tracking-[-0.03em] text-slate-900">
           {title}
         </h1>
         {sub && (
-          <p className="mt-2 max-w-[700px] text-[13.5px] leading-relaxed text-slate-600">
+          <p className="mt-2 max-w-[700px] text-[13px] leading-relaxed text-slate-600 sm:text-[13.5px]">
             {sub}
           </p>
         )}
       </div>
-      {actions && <div className="flex flex-wrap items-center gap-2.5">{actions}</div>}
+      {actions && <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">{actions}</div>}
     </div>
   )
 }
@@ -88,15 +88,15 @@ export function StatCard({ label, value, hint, icon: Icon, accent = 'clay', inde
     <>
       <span className={`absolute inset-x-0 top-0 h-[3px] ${barColor}`} aria-hidden="true" />
       <div className="flex items-start justify-between gap-2">
-        <div className="text-[12px] font-semibold text-slate-600">{label}</div>
+        <div className="min-w-0 text-[11.5px] font-semibold text-slate-600 sm:text-[12px]">{label}</div>
         <div className={`metric-icon icon-${accent} shrink-0`} aria-hidden="true">
           <Icon size={17} strokeWidth={2} />
         </div>
       </div>
-      <div className="mt-3 font-display text-[28px] leading-none tracking-[-0.035em] text-slate-900 tabular-nums sm:text-[32px]">
+      <div className="metric-value mt-2.5 font-display leading-none tracking-[-0.035em] text-slate-900 tabular-nums sm:mt-3">
         {value}
       </div>
-      {hint && <div className="mt-2.5 text-[11.5px] text-slate-500">{hint}</div>}
+      {hint && <div className="mt-2 break-words text-[11px] text-slate-500 sm:mt-2.5 sm:text-[11.5px]">{hint}</div>}
       {index != null && <div className="sr-only">{index}</div>}
     </>
   )
@@ -124,6 +124,8 @@ export function Field({ label, hint, children, className = '' }) {
 
 export function Modal({ title, sub, onClose, children, wide }) {
   const dialogRef = useRef(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   const titleId = useId()
 
   useEffect(() => {
@@ -134,7 +136,7 @@ export function Modal({ title, sub, onClose, children, wide }) {
     }
     const onDialogClose = () => {
       dialog.returnValue = ''
-      onClose?.()
+      onCloseRef.current?.()
     }
     dialog.addEventListener('close', onDialogClose)
 
@@ -160,7 +162,7 @@ export function Modal({ title, sub, onClose, children, wide }) {
       cleanupOutside?.()
       if (dialog.open) dialog.close()
     }
-  }, [onClose])
+  }, [])
 
   return (
     <dialog
@@ -169,12 +171,12 @@ export function Modal({ title, sub, onClose, children, wide }) {
       aria-labelledby={titleId}
       className={`erp-dialog ${wide ? 'max-w-3xl' : 'max-w-lg'}`}
     >
-      <div className="sticky top-0 z-10 flex items-start justify-between gap-4 border-b border-slate-200 bg-white/95 px-6 py-4 backdrop-blur-md">
+      <div className="sticky top-0 z-10 flex items-start justify-between gap-3 border-b border-slate-200 bg-white/95 px-4 py-3.5 backdrop-blur-md sm:gap-4 sm:px-6 sm:py-4">
         <div className="min-w-0">
-          <h1 id={titleId} className="font-display text-[19px] leading-tight text-slate-900">
+          <h1 id={titleId} className="font-display text-[17px] leading-tight text-slate-900 sm:text-[19px]">
             {title}
           </h1>
-          {sub && <p className="mt-1 text-[12.5px] text-slate-500">{sub}</p>}
+          {sub && <p className="mt-1 text-[12px] text-slate-500 sm:text-[12.5px]">{sub}</p>}
         </div>
         <button
           type="button"
@@ -185,14 +187,31 @@ export function Modal({ title, sub, onClose, children, wide }) {
           <X size={17} />
         </button>
       </div>
-      <div className="px-6 py-5">{children}</div>
+      <div className="px-4 py-4 sm:px-6 sm:py-5">{children}</div>
     </dialog>
   )
 }
 
 export function ConfirmDialog({ title, message, confirmLabel = 'Confirm', cancelLabel = 'Cancel', danger = true, onConfirm, onClose }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const handleConfirm = async () => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await Promise.resolve(onConfirm?.())
+      onClose?.()
+    } catch (err) {
+      setError(err?.message || 'Action failed. Please try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
-    <Modal title={title} onClose={onClose}>
+    <Modal title={title} onClose={() => { if (!busy) onClose?.() }}>
       <div className="flex items-start gap-3.5">
         <span
           className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
@@ -204,19 +223,22 @@ export function ConfirmDialog({ title, message, confirmLabel = 'Confirm', cancel
         </span>
         <p className="pt-0.5 text-[13.5px] leading-relaxed text-slate-600">{message}</p>
       </div>
-      <div className="mt-6 flex justify-end gap-2.5">
-        <button type="button" autoFocus className={btnGhost} onClick={onClose}>
+      {error && (
+        <p className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[12px] font-medium text-rose-700" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="mt-6 flex flex-wrap justify-end gap-2.5">
+        <button type="button" autoFocus disabled={busy} className={btnGhost} onClick={onClose}>
           {cancelLabel}
         </button>
         <button
           type="button"
+          disabled={busy}
           className={danger ? btnDangerSolid : btnPrimary}
-          onClick={() => {
-            onConfirm?.()
-            onClose?.()
-          }}
+          onClick={handleConfirm}
         >
-          {confirmLabel}
+          {busy ? 'Working…' : confirmLabel}
         </button>
       </div>
     </Modal>
@@ -225,7 +247,7 @@ export function ConfirmDialog({ title, message, confirmLabel = 'Confirm', cancel
 
 export function EmptyState({ icon: Icon, title, sub, action }) {
   return (
-    <div className="panel px-6 py-12 text-center">
+    <div className="panel px-4 py-10 text-center sm:px-6 sm:py-12">
       {Icon && (
         <div
           className="mx-auto mb-3.5 flex h-12 w-12 items-center justify-center rounded-2xl border border-orange-200 bg-orange-50 text-orange-600"

@@ -87,7 +87,7 @@ export default function Login() {
   }
 
   return (
-    <div className="grid min-h-screen bg-[var(--bg-canvas)] lg:grid-cols-[1.15fr_1fr]">
+    <div className="grid min-h-dvh bg-[var(--bg-canvas)] lg:grid-cols-[1.15fr_1fr]">
       <aside className="dark-card relative hidden flex-col justify-between overflow-hidden p-10 text-white lg:flex xl:p-14">
         <div
           className="pointer-events-none absolute inset-0 opacity-20"
@@ -148,7 +148,7 @@ export default function Login() {
         </div>
       </aside>
 
-      <main className="flex items-center justify-center px-5 py-10 sm:px-8">
+      <main className="flex items-center justify-center px-4 py-6 sm:px-8 sm:py-10">
         <div className="w-full max-w-[440px] animate-in">
           <div className="mb-7 text-center lg:hidden">
             <img src="/yindu-arts-logo.png" alt="Yindu Arts Ygr" className="mx-auto h-14 w-14 rounded-2xl bg-white object-contain p-1 shadow-sm" />
@@ -159,7 +159,7 @@ export default function Login() {
           </div>
 
           {isOffline && (
-            <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-[12px] text-amber-900">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-[12px] text-amber-900">
               <span>Operations backend is unreachable. Start the FastAPI server to sign in.</span>
               <button
                 type="button"

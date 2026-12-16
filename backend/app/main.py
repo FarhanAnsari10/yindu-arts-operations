@@ -16,7 +16,7 @@ from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Re
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 try:
@@ -189,7 +189,10 @@ def model_dict(model: Model, photos: list[Photo] | None = None) -> dict[str, Any
 
 
 def get_model_or_404(db: Session, model_no: str) -> Model:
-    model = db.query(Model).filter(Model.model_no == model_no).one_or_none()
+    cleaned = (model_no or "").strip()
+    model = db.query(Model).filter(Model.model_no == cleaned).one_or_none()
+    if model is None and cleaned:
+        model = db.query(Model).filter(func.lower(Model.model_no) == cleaned.lower()).first()
     if model is None:
         raise HTTPException(status_code=404, detail="Model not found")
     return model
@@ -576,17 +579,19 @@ def delete_model(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     model = get_model_or_404(db, model_no)
+    canonical_no = model.model_no
     rows = db.query(Photo).filter(Photo.model_id == model.id).all()
     for photo in rows:
         delete_photo_files(photo)
+    db.query(Photo).filter(Photo.model_id == model.id).delete(synchronize_session=False)
     db.delete(model)
-    write_audit_log(db, actor, "Model deleted", f"{model_no} · {model.name}", request.client.host if request.client else "")
+    write_audit_log(db, actor, "Model deleted", f"{canonical_no} · {model.name}", request.client.host if request.client else "")
     db.commit()
     try:
-        rag.delete_model_vectors(model_no, STORAGE_ROOT)
+        rag.delete_model_vectors(canonical_no, STORAGE_ROOT)
     except Exception:
         pass
-    return {"deleted": model_no}
+    return {"deleted": canonical_no}
 
 
 @app.post("/api/models/{model_no}/photos", status_code=201, dependencies=[Depends(require_perm("catalogue:write"))])
@@ -1003,7 +1008,11 @@ def make_qr_png(payload: str) -> bytes:
 
 @app.get("/api/qr/{qr_id}", dependencies=api_security)
 def get_by_qr(qr_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
-    model = db.query(Model).filter(or_(Model.qr_id == qr_id, Model.model_no == qr_id)).one_or_none()
+    cleaned = (qr_id or "").strip()
+    model = db.query(Model).filter(or_(Model.qr_id == cleaned, Model.model_no == cleaned)).one_or_none()
+    if model is None and cleaned:
+        low = cleaned.lower()
+        model = db.query(Model).filter(or_(func.lower(Model.qr_id) == low, func.lower(Model.model_no) == low)).first()
     if model is None:
         raise HTTPException(status_code=404, detail="QR code not found")
     rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()

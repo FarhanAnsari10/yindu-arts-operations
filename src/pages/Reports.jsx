@@ -113,7 +113,7 @@ export default function Reports() {
         }
       />
 
-      <section className="mb-6 grid grid-cols-2 gap-3.5 xl:grid-cols-4 xl:gap-4">
+      <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
         <StatCard label="Dispatch completion" value={`${completion}%`} hint={`${totalDispatched} of ${totalRequired} pcs dispatched`} icon={BarChart3} accent="clay" index={1} />
         <StatCard label="Models / photos" value={`${db.models.length} / ${db.models.reduce((s, m) => s + (m.photoCount ?? m.photos.length), 0)}`} hint={`${new Set(db.models.map((m) => m.category)).size} categories`} icon={BarChart3} accent="sage" index={2} />
         <StatCard label="Allocations decided" value={db.allocations.filter((a) => a.status !== 'Pending').length} hint={`${db.allocations.filter((a) => a.status === 'Pending').length} still pending`} icon={Activity} accent="blue" index={3} />
@@ -181,17 +181,17 @@ export default function Reports() {
                 ),
             },
           ].map((r) => (
-            <li key={r.title} className="flex items-center justify-between gap-3 px-5 py-4 transition hover:bg-slate-50 sm:px-6">
-              <div className="flex items-center gap-3">
+            <li key={r.title} className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 transition hover:bg-slate-50 sm:flex-nowrap sm:px-6">
+              <div className="flex min-w-0 items-center gap-3">
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600">
                   <FileSpreadsheet size={16} />
                 </span>
-                <span>
-                  <span className="block text-[13px] font-semibold text-slate-900">{r.title}</span>
+                <span className="min-w-0">
+                  <span className="block truncate text-[13px] font-semibold text-slate-900">{r.title}</span>
                   <span className="block text-[11.5px] text-slate-500">{r.sub}</span>
                 </span>
               </div>
-              <button type="button" className={btnSmall} disabled={!canExport} onClick={r.fn}>
+              <button type="button" className={`${btnSmall} shrink-0`} disabled={!canExport} onClick={r.fn}>
                 <Download size={12} /> Export
               </button>
             </li>
@@ -242,9 +242,9 @@ export default function Reports() {
               Sign-ins, registrations, imports, dispatches, and approvals — newest first.
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            <div className="flex h-9 items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 focus-within:border-orange-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-orange-500/15">
-              <Search size={14} className="text-slate-400" aria-hidden="true" />
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+            <div className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 focus-within:border-orange-500 focus-within:bg-white focus-within:ring-4 focus-within:ring-orange-500/15 sm:flex-none">
+              <Search size={14} className="shrink-0 text-slate-400" aria-hidden="true" />
               <input
                 type="search"
                 aria-label="Search activity log"
@@ -254,7 +254,7 @@ export default function Reports() {
                   setLogPage(1)
                 }}
                 placeholder="Search user or action…"
-                className="w-[180px] border-0 bg-transparent p-0 text-[12px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-0"
+                className="min-w-0 w-full border-0 bg-transparent p-0 text-[12px] text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-0 sm:w-[180px]"
               />
             </div>
             {canExport && (
@@ -278,7 +278,19 @@ export default function Reports() {
 
         {pageLogs.length ? (
           <>
-            <div className="table-wrapper border-t border-slate-200" tabIndex={0} role="region" aria-label="Activity log">
+            <div className="divide-y divide-slate-200 border-t border-slate-200 md:hidden">
+              {pageLogs.map((a) => (
+                <article key={a.id} className="p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Badge tone="stone">{a.action}</Badge>
+                    <time className="font-mono text-[10.5px] text-slate-500">{fmtDateTime(a.at)}</time>
+                  </div>
+                  <div className="mt-1.5 text-[12.5px] font-semibold text-slate-900">{a.userName}</div>
+                  <div className="mt-0.5 break-words text-[12px] text-slate-600">{a.detail}</div>
+                </article>
+              ))}
+            </div>
+            <div className="table-wrapper hidden border-t border-slate-200 md:block" tabIndex={0} role="region" aria-label="Activity log">
               <table className="tbl min-w-[720px]">
                 <thead>
                   <tr>
@@ -303,7 +315,7 @@ export default function Reports() {
               </table>
             </div>
             {pages > 1 && (
-              <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-5 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-4 py-3.5 sm:px-5">
                 <span className="font-mono text-[11.5px] text-slate-500 tabular-nums">
                   Page {logPage} / {pages} · {logs.length} events
                 </span>
