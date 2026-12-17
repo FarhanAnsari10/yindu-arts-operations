@@ -17,16 +17,16 @@ services:
         value: "true"
       - key: DATABASE_URL
         sync: false
-      - key: CLOUDINARY_URL
+      - key: CLOUDINARY_CLOUD_NAME
         sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
+      - key: CLOUDINARY_FOLDER
+        value: yindu-arts/models
       - key: AUTH_SECRET_KEY
         generateValue: true
-      - key: AI_WORKER_URL
-        sync: false
-      - key: HF_TOKEN
-        sync: false
-      - key: AI_WORKER_API_KEY
-        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: APP_URL

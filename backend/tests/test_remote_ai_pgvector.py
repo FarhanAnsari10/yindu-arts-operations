@@ -153,6 +153,40 @@ class RemoteAiAndPgvectorTests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_render_free_lightweight_mode_without_worker(self) -> None:
+        with (
+            patch.dict(os.environ, {"AI_WORKER_URL": "", "GEMINI_API_KEY": ""}),
+            patch.object(ai, "has_local_vision", return_value=False),
+            patch.object(rag, "_openclip_available", return_value=False),
+        ):
+            status = self.client.get("/api/rag/status", headers=self.auth_headers)
+            self.assertEqual(status.status_code, 200, status.text)
+            sdata = status.json()
+            self.assertEqual(sdata["vector_store"], "pgvector")
+            self.assertFalse(sdata["server_vision_available"])
+            self.assertFalse(sdata["remote_ai_worker_enabled"])
+
+            img_bytes = _make_png_bytes((20, 120, 180))
+            res = self.client.post(
+                "/api/models",
+                headers=self.auth_headers,
+                data={"model_no": "RF-202", "name": "Blue Mirror Dupatta", "category": "Mirror work", "maker": "Meena"},
+                files=[("photos", ("dupatta.png", img_bytes, "image/png"))],
+            )
+            self.assertEqual(res.status_code, 201, res.text)
+
+            search = self.client.post(
+                "/api/rag/search",
+                headers=self.auth_headers,
+                data={"vector_store": "chroma", "mode": "hybrid", "query": "blue mirror"},
+            )
+            self.assertEqual(search.status_code, 200, search.text)
+            hits = search.json()["results"]
+            self.assertTrue(any(h["model"]["model_no"] == "RF-202" for h in hits))
+
+            del_res = self.client.delete("/api/models/RF-202", headers=self.auth_headers)
+            self.assertEqual(del_res.status_code, 200, del_res.text)
+
     def test_ai_worker_auth_and_health_module(self) -> None:
         import importlib.util
 

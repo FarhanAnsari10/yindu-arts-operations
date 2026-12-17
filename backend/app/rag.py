@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -410,6 +411,10 @@ def _load_openclip():
         return _openclip_bundle
 
 
+def _openclip_available() -> bool:
+    return ai.is_remote_worker_enabled() or _openclip_bundle is not None or importlib.util.find_spec("open_clip") is not None
+
+
 def _encode_images_openclip_batch(images: list[Image.Image]) -> list[list[float]]:
     if not images:
         return []
@@ -420,6 +425,8 @@ def _encode_images_openclip_batch(images: list[Image.Image]) -> list[list[float]
                 return img_vecs
         except Exception:
             pass
+    if not _openclip_available():
+        return []
     try:
         model, preprocess, _, torch, _ = _load_openclip()
         batch = torch.stack([preprocess(im.convert("RGB")) for im in images])
@@ -433,12 +440,17 @@ def _encode_images_openclip_batch(images: list[Image.Image]) -> list[list[float]
 
 def _encode_image_openclip_views(image: Image.Image, *, multi_view: bool = True) -> list[list[float]]:
     """Return [primary_vec, hflip_vec] in one batched forward pass for left/right mirror invariance."""
+    if not _openclip_available():
+        return []
     from PIL import ImageOps
 
     rgb = image.convert("RGB")
     flipped = ImageOps.mirror(rgb)
     if multi_view and min(rgb.size) >= 96:
-        f_vec, c_vec, flip_vec = _encode_images_openclip_batch([rgb, ai.center_crop_image(rgb, 0.72), flipped])
+        vecs = _encode_images_openclip_batch([rgb, ai.center_crop_image(rgb, 0.72), flipped])
+        if len(vecs) < 3:
+            return []
+        f_vec, c_vec, flip_vec = vecs
         arr = 0.76 * np.asarray(f_vec, dtype=np.float32) + 0.24 * np.asarray(c_vec, dtype=np.float32)
         norm = float(np.linalg.norm(arr)) or 1.0
         return [(arr / norm).tolist(), flip_vec]
@@ -446,14 +458,20 @@ def _encode_image_openclip_views(image: Image.Image, *, multi_view: bool = True)
 
 
 def _encode_image_openclip(image: Image.Image, *, multi_view: bool = False) -> list[float]:
+    if not _openclip_available():
+        return []
     try:
         rgb = image.convert("RGB")
         if multi_view and min(rgb.size) >= 96:
-            f_vec, c_vec = _encode_images_openclip_batch([rgb, ai.center_crop_image(rgb, 0.72)])
+            vecs = _encode_images_openclip_batch([rgb, ai.center_crop_image(rgb, 0.72)])
+            if len(vecs) < 2:
+                return []
+            f_vec, c_vec = vecs
             arr = 0.72 * np.asarray(f_vec, dtype=np.float32) + 0.28 * np.asarray(c_vec, dtype=np.float32)
             norm = float(np.linalg.norm(arr)) or 1.0
             return (arr / norm).tolist()
-        return _encode_images_openclip_batch([rgb])[0]
+        vecs = _encode_images_openclip_batch([rgb])
+        return vecs[0] if vecs else []
     except Exception:
         res = ai.embed_image(image.convert("RGB"))
         return [float(x) for x in res["vector"]]
@@ -1543,11 +1561,13 @@ def index_models_rag(
                 "skipped": True,
             }
 
-    visual_emb = _build_openclip_embeddings(storage_root)
-    visual_vs = _open_vectorstore(store_type, "visual", visual_emb)
+    openclip_ready = _openclip_available()
+    visual_emb = _build_openclip_embeddings(storage_root) if openclip_ready else None
+    visual_vs = _open_vectorstore(store_type, "visual", visual_emb) if openclip_ready else None
 
-    dinov2_emb = _build_dinov2_embeddings(storage_root) if index_dinov2 else None
-    dinov2_vs = _open_vectorstore(store_type, "dinov2", dinov2_emb) if index_dinov2 else None
+    dinov2_ready = bool(index_dinov2 and ai.server_vision_available())
+    dinov2_emb = _build_dinov2_embeddings(storage_root) if dinov2_ready else None
+    dinov2_vs = _open_vectorstore(store_type, "dinov2", dinov2_emb) if dinov2_ready else None
 
     has_gemini_key = bool(_env("GEMINI_API_KEY"))
     meta_vs = None
@@ -1593,13 +1613,15 @@ def index_models_rag(
         parent_pairs.append((model.model_no, parent_doc))
 
         if store_type == "pgvector":
-            _delete_model_from_pgvector("visual", model.model_no)
+            if openclip_ready:
+                _delete_model_from_pgvector("visual", model.model_no)
             if dinov2_emb is not None:
                 _delete_model_from_pgvector("dinov2", model.model_no)
             if meta_emb is not None:
                 _delete_model_from_pgvector("metadata", model.model_no)
         elif store_type == "chroma":
-            _delete_model_from_chroma("visual", model.model_no, visual_emb)
+            if openclip_ready:
+                _delete_model_from_chroma("visual", model.model_no, visual_emb)
             if dinov2_emb is not None:
                 _delete_model_from_chroma("dinov2", model.model_no, dinov2_emb)
             if meta_emb is not None:
@@ -1616,8 +1638,9 @@ def index_models_rag(
                 "category": model.category or "",
                 "ai_category": ai_cat,
             }
-            visual_docs_to_add.append(Document(page_content=f"{_IMG_FILE_PREFIX}{photo.storage_path}", metadata=pmeta))
-            if index_dinov2:
+            if openclip_ready:
+                visual_docs_to_add.append(Document(page_content=f"{_IMG_FILE_PREFIX}{photo.storage_path}", metadata=pmeta))
+            if dinov2_ready:
                 dinov2_docs_to_add.append(Document(page_content=f"{_IMG_FILE_PREFIX}{photo.storage_path}", metadata={**pmeta, "kind": "dinov2"}))
 
         for child in _metadata_child_docs(model, ai_meta):
@@ -1908,14 +1931,14 @@ def _get_query_image_vectors(
     use_multiview = not (crop_box and len(crop_box) == 4)
     tasks: dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        if need_openclip and openclip_vecs is None:
+        if need_openclip and openclip_vecs is None and _openclip_available():
             tasks["openclip"] = pool.submit(_encode_image_openclip_views, pil_img, multi_view=use_multiview)
-        if need_dinov2 and dinov2_vecs is None:
+        if need_dinov2 and dinov2_vecs is None and ai.server_vision_available():
             tasks["dinov2"] = pool.submit(ai.embed_dinov2_views, pil_img, multi_view=use_multiview)
         if "openclip" in tasks:
-            openclip_vecs = tasks["openclip"].result()
+            openclip_vecs = tasks["openclip"].result() or None
         if "dinov2" in tasks:
-            dinov2_vecs = tasks["dinov2"].result()
+            dinov2_vecs = tasks["dinov2"].result() or None
 
     if openclip_vecs is not None or dinov2_vecs is not None:
         merged = dict(cached or {})
@@ -2374,6 +2397,7 @@ def rag_status(storage_root: Path) -> dict[str, Any]:
     return {
         "vector_store": store_type,
         "remote_ai_worker_enabled": ai.is_remote_worker_enabled(),
+        "server_vision_available": ai.server_vision_available(),
         "metadata_llm": _env("METADATA_LLM", "gemini").lower(),
         "gemini_vision_model": _env("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite"),
         "grok_vision_model": _env("GROK_VISION_MODEL", "grok-2-vision-1212"),

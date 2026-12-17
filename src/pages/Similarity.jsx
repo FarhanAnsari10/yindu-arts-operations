@@ -116,7 +116,10 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   const cancelRef = useRef(false)
 
   const backendOnline = backend?.status === 'online'
-  const useBackendRag = searchBackend === 'rag' || (searchBackend === 'auto' && backendOnline)
+  const serverVisionAvailable = ragInfo ? ragInfo.server_vision_available !== false : true
+  const preferBrowserImageSearch =
+    searchBackend === 'auto' && backendOnline && !serverVisionAvailable && Boolean(querySrc || queryFile) && ragMode !== 'multivector_llm'
+  const useBackendRag = searchBackend === 'rag' || (searchBackend === 'auto' && backendOnline && !preferBrowserImageSearch)
 
   const categoriesList = useMemo(
     () => [
@@ -380,7 +383,28 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
     setQueryAnalysis(null)
     const pool = allPhotos ? allPhotoList : excelOnlyModels.map((m) => ({ model: m, src: m.photos[0] }))
     try {
-      const qv = await embedImage(querySrc)
+      let effectiveQuerySrc = querySrc
+      if (cropBox && cropBox.length === 4) {
+        effectiveQuerySrc = await new Promise((resolve) => {
+          const im = new Image()
+          im.crossOrigin = 'anonymous'
+          im.onload = () => {
+            const [cx, cy, cw, ch] = cropBox
+            const sx = Math.max(0, Math.round(cx * im.naturalWidth))
+            const sy = Math.max(0, Math.round(cy * im.naturalHeight))
+            const sw = Math.max(16, Math.round(cw * im.naturalWidth))
+            const sh = Math.max(16, Math.round(ch * im.naturalHeight))
+            const canvas = document.createElement('canvas')
+            canvas.width = sw
+            canvas.height = sh
+            canvas.getContext('2d').drawImage(im, sx, sy, sw, sh, 0, 0, sw, sh)
+            resolve(canvas.toDataURL('image/jpeg', 0.92))
+          }
+          im.onerror = () => resolve(querySrc)
+          im.src = querySrc
+        })
+      }
+      const qv = await embedImage(effectiveQuerySrc)
       const am = getActiveModel()
       const engineLabel = am?.label || 'Browser AI'
       setUsedEngine(engineLabel)
@@ -527,7 +551,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="font-display text-[17px] text-slate-900">AI Search Index</h2>
                 <Badge tone={backendOnline ? 'sage' : 'gold'} dot>
-                  {backendOnline ? 'Server AI Ready' : 'Offline Browser AI'}
+                  {backendOnline ? (serverVisionAvailable ? 'Server AI Ready' : 'Gemini + Browser CLIP') : 'Offline Browser AI'}
                 </Badge>
                 {ragInfo && (
                   <span className="text-[12px] text-slate-600">
@@ -572,7 +596,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                 )}
               </>
             )}
-            {(!backendOnline || searchBackend === 'browser') && (
+            {(!backendOnline || searchBackend === 'browser' || !serverVisionAvailable) && (
               <>
                 {engine.status !== 'ready' && (
                   <button type="button" className={btnGhost} disabled={!!busy} onClick={loadEngine}>

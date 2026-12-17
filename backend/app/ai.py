@@ -6,6 +6,7 @@ Fallback chain: DINOv2 -> OpenCLIP (if open_clip is installed & AI_ENGINE=opencl
 deterministic Pillow perceptual embedding (always available, clearly labelled).
 No paid APIs, no custom training. Embeddings are L2-normalized; cosine = dot product.
 """
+import importlib.util
 import io
 import json
 import os
@@ -28,6 +29,14 @@ def _worker_url() -> str:
 
 def is_remote_worker_enabled() -> bool:
     return bool(_worker_url())
+
+
+def has_local_vision() -> bool:
+    return _dinov2_bundle is not None or importlib.util.find_spec("torch") is not None
+
+
+def server_vision_available() -> bool:
+    return is_remote_worker_enabled() or has_local_vision()
 
 
 def _worker_headers() -> dict[str, str]:
@@ -197,6 +206,8 @@ def embed_dinov2_batch(images):
         return []
     if is_remote_worker_enabled():
         return remote_embed_dinov2_batch(images)
+    if not has_local_vision():
+        raise RuntimeError("Local DINOv2 dependencies are not installed")
     processor, model, torch = _load_dinov2()
     rgb_imgs = [im.convert("RGB") for im in images]
     with torch.inference_mode():
@@ -322,4 +333,5 @@ def engine_info():
         "dinov2_loaded": _dinov2_bundle is not None or remote,
         "openclip_loaded": _openclip is not None or remote,
         "remote_worker_enabled": remote,
+        "server_vision_available": server_vision_available(),
     }
