@@ -2156,20 +2156,31 @@ def search_multivector(
         ).strip()
         semantic_query = f"{semantic_query} {llm_text}".strip()
         if not query_text.strip():
+            _meta_stop = {
+                "with", "and", "the", "for", "from", "into", "that", "this",
+                "hand", "work", "embroidery", "embroidered", "bead", "beads",
+                "beaded", "beadwork", "sequin", "sequins", "accent", "accents",
+                "trim", "fabric", "base", "patch", "motif", "motifs", "design",
+                "pattern", "applique", "silhouette", "cutout", "style",
+                "crafted", "handcrafted",
+            }
             meta_terms: list[str] = []
             for src_val in [
                 subj,
-                query_metadata.get("work_type", ""),
                 *(query_metadata.get("motifs") or []),
                 *(query_metadata.get("colors") or []),
             ]:
                 for tok in re.findall(r"[a-z0-9]+", str(src_val or "").lower()):
-                    if len(tok) >= 3 and tok not in meta_terms:
+                    if len(tok) >= 3 and tok not in _meta_stop and tok not in meta_terms:
+                        meta_terms.append(tok)
+            if not meta_terms and query_metadata.get("work_type"):
+                for tok in re.findall(r"[a-z0-9]+", str(query_metadata.get("work_type") or "").lower()):
+                    if len(tok) >= 3 and tok not in _meta_stop and tok not in meta_terms:
                         meta_terms.append(tok)
             if meta_terms:
                 m_lex, _, m_attrs = _score_lexical_and_filters(
                     parent_store,
-                    meta_terms[:10],
+                    meta_terms[:8],
                     category=eff_category,
                     maker=maker.strip(),
                     min_cost=eff_min_cost,
@@ -2344,6 +2355,7 @@ def search_multivector(
         "mode": chosen_mode,
         "preset": chosen_preset,
         "reranked": reranked,
+        "dinov2_query_used": bool(dinov2_qvec),
         "query_metadata": query_metadata,
         "query_analysis": query_analysis,
         "warnings": warnings,

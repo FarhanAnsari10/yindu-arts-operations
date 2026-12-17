@@ -1003,6 +1003,7 @@ async def search_rag(
         "mode": rag_res["mode"],
         "preset": rag_res.get("preset", "balanced"),
         "reranked": rag_res.get("reranked", False),
+        "dinov2_query_used": bool(rag_res.get("dinov2_query_used", False)),
         "query_metadata": rag_res["query_metadata"],
         "query_analysis": rag_res.get("query_analysis"),
         "timing_ms": rag_res.get("timing_ms"),

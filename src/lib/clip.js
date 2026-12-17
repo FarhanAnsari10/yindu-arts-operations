@@ -110,11 +110,18 @@ export async function embedImage(src, modelId) {
 
 let _dinov2Extractor = null
 let _dinov2Loading = null
+let _dinov2RawImage = null
+let _dinov2Status = { status: 'idle', error: '' }
+
+export const getDinov2Status = () => ({ ..._dinov2Status })
+
 export async function loadQueryDinov2() {
   if (_dinov2Extractor) return _dinov2Extractor
   if (_dinov2Loading) return _dinov2Loading
+  _dinov2Status = { status: 'loading', error: '' }
   _dinov2Loading = (async () => {
-    const { pipeline, env } = await import('@huggingface/transformers')
+    const { pipeline, env, RawImage } = await import('@huggingface/transformers')
+    _dinov2RawImage = RawImage
     try { if (env?.backends?.onnx?.wasm) env.backends.onnx.wasm.numThreads = 1 } catch { /* defaults apply */ }
     const candidates = [
       ['Xenova/dinov2-small', { dtype: 'q8' }],
@@ -122,12 +129,17 @@ export async function loadQueryDinov2() {
       ['onnx-community/dinov2-small-ONNX', { dtype: 'q8' }],
       ['onnx-community/dinov2-small-ONNX', {}],
     ]
+    let lastErr = ''
     for (const [modelId, opts] of candidates) {
       try {
         _dinov2Extractor = await pipeline('image-feature-extraction', modelId, opts)
+        _dinov2Status = { status: 'ready', error: '' }
         return _dinov2Extractor
-      } catch { /* try next mirror */ }
+      } catch (e) {
+        lastErr = String(e?.message || e)
+      }
     }
+    _dinov2Status = { status: 'error', error: lastErr || 'Failed to load DINOv2' }
     return null
   })().finally(() => { _dinov2Loading = null })
   return _dinov2Loading
@@ -137,22 +149,27 @@ export function preloadQueryDinov2() {
   loadQueryDinov2().catch(() => {})
 }
 
-async function mirrorImageDataUrl(src) {
+async function imageToCanvas(src, flipHorizontal = false, maxSide = 512) {
   return new Promise((resolve) => {
     const im = new Image()
     im.crossOrigin = 'anonymous'
     im.onload = () => {
       try {
-        const w = im.naturalWidth || im.width
-        const h = im.naturalHeight || im.height
+        const nw = im.naturalWidth || im.width
+        const nh = im.naturalHeight || im.height
+        const scale = Math.min(1, maxSide / Math.max(nw, nh, 1))
+        const w = Math.max(16, Math.round(nw * scale))
+        const h = Math.max(16, Math.round(nh * scale))
         const c = document.createElement('canvas')
         c.width = w
         c.height = h
         const ctx = c.getContext('2d')
-        ctx.translate(w, 0)
-        ctx.scale(-1, 1)
+        if (flipHorizontal) {
+          ctx.translate(w, 0)
+          ctx.scale(-1, 1)
+        }
         ctx.drawImage(im, 0, 0, w, h)
-        resolve(c.toDataURL('image/jpeg', 0.9))
+        resolve(c)
       } catch {
         resolve(null)
       }
@@ -170,10 +187,17 @@ export async function embedQueryDinov2Views(src, timeoutMs = 35000) {
       loadQueryDinov2(),
       new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
     ])
-    if (!extractor) return null
-    const runOne = async (imgSrc) => {
+    if (!extractor) {
+      if (_dinov2Status.status !== 'error') {
+        _dinov2Status = { status: 'error', error: 'Timed out downloading DINOv2' }
+      }
+      return null
+    }
+    const runCanvas = async (canvas) => {
+      if (!canvas) return null
+      const input = _dinov2RawImage?.fromCanvas ? _dinov2RawImage.fromCanvas(canvas) : canvas.toDataURL('image/jpeg', 0.92)
       const out = await Promise.race([
-        extractor(imgSrc),
+        extractor(input),
         new Promise((_, rej) => setTimeout(() => rej(new Error('DINOv2 query timeout')), timeoutMs)),
       ])
       const raw = Array.from(out?.data || []).slice(0, 384)
@@ -181,12 +205,14 @@ export async function embedQueryDinov2Views(src, timeoutMs = 35000) {
       const norm = Math.sqrt(raw.reduce((s, v) => s + v * v, 0)) || 1
       return raw.map((v) => Math.round((v / norm) * 1e6) / 1e6)
     }
-    const primary = await runOne(src)
+    const primaryCanvas = await imageToCanvas(src, false, 512)
+    const primary = await runCanvas(primaryCanvas)
     if (!primary) return null
-    const flippedSrc = await mirrorImageDataUrl(src)
-    const flipped = flippedSrc ? await runOne(flippedSrc).catch(() => null) : null
+    const flipCanvas = await imageToCanvas(src, true, 512)
+    const flipped = await runCanvas(flipCanvas).catch(() => null)
     return flipped ? [primary, flipped] : [primary]
-  } catch {
+  } catch (e) {
+    _dinov2Status = { status: 'error', error: String(e?.message || e) }
     return null
   }
 }

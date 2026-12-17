@@ -31,6 +31,7 @@ import {
   embeddingExists,
   filesToDataURLs,
   getActiveModel,
+  getDinov2Status,
   getEngineState,
   histogramScore,
   histogramSignature,
@@ -363,10 +364,12 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       setWasReranked(false)
       try {
         let dinov2Vecs = null
+        let dinov2Err = ''
         if (!serverVisionAvailable && querySrc && ragMode !== 'multivector_llm') {
           setProgressText('Computing visual DINOv2 signature (first load may take ~15s)…')
           const croppedSrc = await getCroppedQuerySrc(querySrc, cropBox)
           dinov2Vecs = await embedQueryDinov2Views(croppedSrc, 35000)
+          if (!dinov2Vecs) dinov2Err = getDinov2Status().error || 'DINOv2 model unavailable'
           setProgressText('')
         }
         const res = await apiRagSearch({
@@ -389,7 +392,10 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
           topK: Number(topK),
           dinov2Vecs,
         })
-        const engineLabel = `AI Hybrid (${res.preset || preset}${res.reranked ? ' + Re-ranked' : ''})`
+        const engineParts = [res.preset || preset]
+        if (res.dinov2_query_used) engineParts.push('DINOv2')
+        if (res.reranked) engineParts.push('Re-ranked')
+        const engineLabel = `AI Hybrid (${engineParts.join(' · ')})`
         setUsedEngine(engineLabel)
         setQueryMeta(res.query_metadata || null)
         setQueryAnalysis(res.query_analysis || null)
@@ -412,6 +418,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
         setResults(mapped)
         addActivity('AI visual search', `${mapped.length} matches · ${engineLabel}`)
         if (res.warnings?.length) showToast(res.warnings[0])
+        else if (dinov2Err) showToast(`Visual shape model skipped (${dinov2Err}) — matched using Gemini metadata.`)
         else if (!mapped.length) showToast('No matching designs found — try relaxing filters or updating the AI index.')
       } catch (err) {
         showToast(`Search failed: ${err?.message || err}`)
@@ -1072,7 +1079,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
               )}
               {results && (
                 <Badge tone={usedEngine === 'histogram' ? 'gold' : 'sage'} dot>
-                  {usedEngine === 'histogram' ? 'Color fallback' : `${results.length} found`}
+                  {usedEngine === 'histogram' ? 'Color fallback' : `${results.length} found · ${usedEngine}`}
                   {searchTiming?.total != null ? ` · ${searchTiming.total}ms` : ''}
                 </Badge>
               )}
