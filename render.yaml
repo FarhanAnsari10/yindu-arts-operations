@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: yindu-arts-api
+    runtime: docker
+    plan: free
+    rootDir: backend
+    dockerfilePath: ./Dockerfile.render
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: VECTOR_STORE
+        value: pgvector
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: WARMUP_AI_ON_BOOT
+        value: "true"
+      - key: DATABASE_URL
+        sync: false
+      - key: CLOUDINARY_URL
+        sync: false
+      - key: AUTH_SECRET_KEY
+        generateValue: true
+      - key: AI_WORKER_URL
+        sync: false
+      - key: HF_TOKEN
+        sync: false
+      - key: AI_WORKER_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false

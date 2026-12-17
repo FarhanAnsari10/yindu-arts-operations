@@ -69,6 +69,7 @@ _openclip_bundle = None
 _gemini_emb_singleton = None
 _genai_client_singleton = None
 _docstore_cache: dict[str, Any] = {"path": None, "mtime_ns": -1, "store": None}
+_pg_docstore_version = 0
 _vs_cache: dict[tuple[str, str], Any] = {}
 _hot_matrix_cache: dict[str, dict[str, Any]] = {}
 _openclip_text_cache: OrderedDict[str, list[float]] = OrderedDict()
@@ -193,22 +194,87 @@ def _resolve_path(raw: str, default_rel: str) -> Path:
     return p
 
 
+def _chroma_available() -> bool:
+    try:
+        import langchain_chroma  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _active_store_type(requested: str | None = None) -> str:
+    env_store = _env("VECTOR_STORE", "chroma").strip().lower()
+    if env_store in {"pgvector", "postgres", "postgresql", "supabase", "db"}:
+        env_store = "pgvector"
+    req = (requested or "").strip().lower()
+    if req in {"pgvector", "postgres", "postgresql", "supabase", "db"}:
+        return "pgvector"
+    if req == "faiss":
+        return "faiss"
+    if env_store == "pgvector" and req in {"", "chroma"}:
+        return "pgvector"
+    chosen = req or env_store or "chroma"
+    if chosen == "chroma" and not _chroma_available():
+        return "pgvector"
+    return chosen
+
+
+class _SimpleDocument:
+    def __init__(self, page_content: str = "", metadata: dict[str, Any] | None = None):
+        self.page_content = page_content
+        self.metadata = dict(metadata or {})
+
+
+class _SimpleEmbeddings:
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:  # pragma: no cover
+        raise NotImplementedError
+
+    def embed_query(self, text: str) -> list[float]:  # pragma: no cover
+        raise NotImplementedError
+
+
+class _SimpleInMemoryStore:
+    def __init__(self):
+        self.store: dict[str, Any] = {}
+
+    def mset(self, key_value_pairs: Sequence[tuple[str, Any]]) -> None:
+        for k, v in key_value_pairs:
+            self.store[k] = v
+
+    def mget(self, keys: Sequence[str]) -> list[Any]:
+        return [self.store.get(k) for k in keys]
+
+    def mdelete(self, keys: Sequence[str]) -> None:
+        for k in keys:
+            self.store.pop(k, None)
+
+
+class _SimpleMultiVectorRetriever:
+    def __init__(self, vectorstore=None, docstore=None, id_key: str = "doc_id"):
+        self.vectorstore = vectorstore
+        self.docstore = docstore
+        self.id_key = id_key
+
+
 def _import_langchain():
-    """Import LangChain primitives across 0.3 and 1.x package layouts."""
-    from langchain_core.documents import Document
-    from langchain_core.embeddings import Embeddings
-
+    """Import LangChain primitives, falling back to lightweight in-process equivalents."""
     try:
-        from langchain.retrievers.multi_vector import MultiVectorRetriever
-    except ImportError:
-        from langchain_classic.retrievers.multi_vector import MultiVectorRetriever
+        from langchain_core.documents import Document
+        from langchain_core.embeddings import Embeddings
 
-    try:
-        from langchain_core.stores import InMemoryStore
-    except ImportError:
-        from langchain.storage import InMemoryStore
+        try:
+            from langchain.retrievers.multi_vector import MultiVectorRetriever
+        except ImportError:
+            from langchain_classic.retrievers.multi_vector import MultiVectorRetriever
 
-    return Document, Embeddings, MultiVectorRetriever, InMemoryStore
+        try:
+            from langchain_core.stores import InMemoryStore
+        except ImportError:
+            from langchain.storage import InMemoryStore
+
+        return Document, Embeddings, MultiVectorRetriever, InMemoryStore
+    except Exception:
+        return _SimpleDocument, _SimpleEmbeddings, _SimpleMultiVectorRetriever, _SimpleInMemoryStore
 
 
 def _parse_json_object(raw: str) -> dict[str, Any]:
@@ -347,6 +413,13 @@ def _load_openclip():
 def _encode_images_openclip_batch(images: list[Image.Image]) -> list[list[float]]:
     if not images:
         return []
+    if ai.is_remote_worker_enabled():
+        try:
+            img_vecs, _ = ai.remote_embed_openclip(images=images)
+            if len(img_vecs) == len(images):
+                return img_vecs
+        except Exception:
+            pass
     try:
         model, preprocess, _, torch, _ = _load_openclip()
         batch = torch.stack([preprocess(im.convert("RGB")) for im in images])
@@ -391,6 +464,15 @@ def _encode_text_openclip(text: str) -> list[float]:
     cached = _lru_get(_openclip_text_cache, key)
     if cached is not None:
         return cached
+    if ai.is_remote_worker_enabled():
+        try:
+            _, txt_vecs = ai.remote_embed_openclip(texts=[key])
+            if txt_vecs:
+                vec = [float(x) for x in txt_vecs[0]]
+                _lru_set(_openclip_text_cache, key, vec, maxsize=256)
+                return vec
+        except Exception:
+            pass
     try:
         model, _, tokenizer, torch, _ = _load_openclip()
         tokens = tokenizer([key])
@@ -503,6 +585,28 @@ def _build_dinov2_embeddings(storage_root: Path):
     return DINOv2Embeddings()
 
 
+class _DirectGeminiEmbeddings:
+    def __init__(self, model_name: str):
+        self.model_name = model_name
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        client = _get_genai_client()
+        out: list[list[float]] = []
+        for start in range(0, len(texts), 50):
+            batch = [t or " " for t in texts[start : start + 50]]
+            resp = client.models.embed_content(model=self.model_name, contents=batch)
+            embs = getattr(resp, "embeddings", None) or []
+            for e in embs:
+                out.append([float(v) for v in (getattr(e, "values", None) or [])])
+        return out
+
+    def embed_query(self, text: str) -> list[float]:
+        vecs = self.embed_documents([text])
+        return vecs[0] if vecs else []
+
+
 def _build_gemini_embeddings():
     global _gemini_emb_singleton
     if _gemini_emb_singleton is not None:
@@ -513,9 +617,12 @@ def _build_gemini_embeddings():
     with _rag_lock:
         if _gemini_emb_singleton is None:
             model_name = _env("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
-            from langchain_google_genai import GoogleGenerativeAIEmbeddings
+            try:
+                from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
-            _gemini_emb_singleton = GoogleGenerativeAIEmbeddings(model=model_name, google_api_key=gemini_key)
+                _gemini_emb_singleton = GoogleGenerativeAIEmbeddings(model=model_name, google_api_key=gemini_key)
+            except Exception:
+                _gemini_emb_singleton = _DirectGeminiEmbeddings(model_name)
     return _gemini_emb_singleton
 
 
@@ -537,6 +644,37 @@ def _docstore_path() -> Path:
 
 def _load_parent_store():
     Document, _, _, InMemoryStore = _import_langchain()
+    if _active_store_type() == "pgvector":
+        from .db import RagParentDoc, SessionLocal
+
+        with _cache_lock:
+            if (
+                _docstore_cache["store"] is not None
+                and _docstore_cache["path"] == "pgvector"
+                and _docstore_cache["mtime_ns"] == _pg_docstore_version
+            ):
+                return _docstore_cache["store"]
+        store = InMemoryStore()
+        db = SessionLocal()
+        try:
+            rows = db.query(RagParentDoc).all()
+            pairs = []
+            for row in rows:
+                try:
+                    meta = json.loads(row.metadata_json or "{}")
+                except Exception:
+                    meta = {}
+                pairs.append((row.doc_id, Document(page_content=row.page_content or "", metadata=meta)))
+            if pairs:
+                store.mset(pairs)
+        except Exception:
+            pass
+        finally:
+            db.close()
+        with _cache_lock:
+            _docstore_cache.update({"path": "pgvector", "mtime_ns": _pg_docstore_version, "store": store})
+        return store
+
     path = _docstore_path()
     mtime_ns = path.stat().st_mtime_ns if path.exists() else -1
     with _cache_lock:
@@ -568,6 +706,35 @@ def _load_parent_store():
 
 
 def _save_parent_store(store) -> None:
+    global _pg_docstore_version
+    if _active_store_type() == "pgvector":
+        from .db import RagParentDoc, SessionLocal
+
+        db = SessionLocal()
+        try:
+            keys = list(store.store.keys())
+            existing = (
+                {r.doc_id: r for r in db.query(RagParentDoc).filter(RagParentDoc.doc_id.in_(keys)).all()}
+                if keys
+                else {}
+            )
+            for doc_id, doc in store.store.items():
+                content = getattr(doc, "page_content", "") or ""
+                meta_json = json.dumps(getattr(doc, "metadata", {}) or {}, ensure_ascii=False)
+                row = existing.get(doc_id)
+                if row is None:
+                    db.add(RagParentDoc(doc_id=doc_id, page_content=content, metadata_json=meta_json))
+                else:
+                    row.page_content = content
+                    row.metadata_json = meta_json
+            db.commit()
+        finally:
+            db.close()
+        with _cache_lock:
+            _pg_docstore_version += 1
+            _docstore_cache.update({"path": "pgvector", "mtime_ns": _pg_docstore_version, "store": store})
+        return
+
     path = _docstore_path()
     serializable = {}
     for doc_id, doc in store.store.items():
@@ -579,6 +746,21 @@ def _save_parent_store(store) -> None:
     mtime_ns = path.stat().st_mtime_ns if path.exists() else -1
     with _cache_lock:
         _docstore_cache.update({"path": str(path), "mtime_ns": mtime_ns, "store": store})
+
+
+def _delete_parent_doc_pgvector(model_no: str) -> None:
+    global _pg_docstore_version
+    from .db import RagParentDoc, SessionLocal
+
+    db = SessionLocal()
+    try:
+        db.query(RagParentDoc).filter(RagParentDoc.doc_id == model_no).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+    with _cache_lock:
+        _pg_docstore_version += 1
+        _docstore_cache["mtime_ns"] = -1
 
 
 def _chroma_dir(kind: str) -> Path:
@@ -596,6 +778,8 @@ def _faiss_dir(kind: str) -> Path:
 
 
 def _open_vectorstore(store_type: str, kind: str, embedding_fn):
+    if store_type == "pgvector":
+        return None
     cache_key = (store_type, kind)
     with _cache_lock:
         cached = _vs_cache.get(cache_key)
@@ -625,18 +809,147 @@ def _open_vectorstore(store_type: str, kind: str, embedding_fn):
                 _vs_cache[cache_key] = vs
             return vs
         return None
-    raise ValueError(f"Unsupported vector store '{store_type}'. Choose 'chroma' or 'faiss'.")
+    raise ValueError(f"Unsupported vector store '{store_type}'. Choose 'pgvector', 'chroma', or 'faiss'.")
 
 
 def _invalidate_store_caches(store_type: str, kind: str) -> None:
     with _cache_lock:
         _hot_matrix_cache.pop(kind, None)
+        _hot_matrix_cache.pop(f"{store_type}:{kind}", None)
         if store_type == "faiss":
             _vs_cache.pop((store_type, kind), None)
 
 
-def _get_hot_matrix(kind: str, embedding_fn) -> dict[str, Any] | None:
-    """Return cached L2-normalized float32 embedding matrix + metadatas for a Chroma collection."""
+def _delete_model_from_pgvector(kind: str, model_no: str) -> None:
+    from .db import RagVector, SessionLocal
+
+    db = SessionLocal()
+    try:
+        db.query(RagVector).filter(RagVector.kind == kind, RagVector.doc_id == model_no).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
+def _pgvector_upsert(kind: str, docs: list[Any], embedding_fn) -> int:
+    if not docs or embedding_fn is None:
+        return 0
+    from .db import RagVector, SessionLocal
+
+    texts = [getattr(d, "page_content", "") or "" for d in docs]
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), 32):
+        vectors.extend(embedding_fn.embed_documents(texts[start : start + 32]))
+
+    db = SessionLocal()
+    added = 0
+    try:
+        for doc, vec in zip(docs, vectors):
+            if not vec or not any(float(x) != 0.0 for x in vec):
+                continue
+            meta = getattr(doc, "metadata", {}) or {}
+            doc_id = str(meta.get("doc_id") or "").strip()
+            if not doc_id:
+                continue
+            compact = [round(float(x), 6) for x in vec]
+            db.add(
+                RagVector(
+                    kind=kind,
+                    doc_id=doc_id,
+                    photo_id=meta.get("photo_id"),
+                    storage_path=str(meta.get("storage_path") or ""),
+                    thumb_path=str(meta.get("thumb_path") or ""),
+                    child_kind=str(meta.get("kind") or kind),
+                    category=str(meta.get("category") or ""),
+                    ai_category=str(meta.get("ai_category") or ""),
+                    content=str(getattr(doc, "page_content", "") or ""),
+                    embedding_json=json.dumps(compact),
+                    dim=len(compact),
+                )
+            )
+            added += 1
+        db.commit()
+    finally:
+        db.close()
+    return added
+
+
+def _pgvector_count(kind: str) -> int:
+    from sqlalchemy import func
+    from .db import RagVector, SessionLocal
+
+    db = SessionLocal()
+    try:
+        return int(db.query(func.count(RagVector.id)).filter(RagVector.kind == kind).scalar() or 0)
+    except Exception:
+        return 0
+    finally:
+        db.close()
+
+
+def _get_hot_matrix(kind: str, embedding_fn, *, store_type: str | None = None) -> dict[str, Any] | None:
+    """Return cached L2-normalized float32 embedding matrix + metadatas for Chroma or pgvector."""
+    resolved_store = _active_store_type(store_type)
+    if resolved_store == "pgvector":
+        from sqlalchemy import func
+        from .db import RagVector, SessionLocal
+
+        cache_key = f"pgvector:{kind}"
+        db = SessionLocal()
+        try:
+            count_val, max_id = db.query(func.count(RagVector.id), func.max(RagVector.id)).filter(RagVector.kind == kind).one()
+            count = int(count_val or 0)
+            sig = (count, int(max_id or 0))
+            with _cache_lock:
+                cached = _hot_matrix_cache.get(cache_key)
+                if cached is not None and cached.get("sig") == sig:
+                    return cached
+            if count == 0:
+                entry = {"count": 0, "sig": sig, "matrix": None, "metadatas": []}
+                with _cache_lock:
+                    _hot_matrix_cache[cache_key] = entry
+                return entry
+            rows = db.query(RagVector).filter(RagVector.kind == kind).order_by(RagVector.id.asc()).all()
+        finally:
+            db.close()
+
+        embs: list[list[float]] = []
+        metas: list[dict[str, Any]] = []
+        expected_dim: int | None = None
+        for r in rows:
+            try:
+                vec = json.loads(r.embedding_json or "[]")
+            except Exception:
+                continue
+            if not vec:
+                continue
+            if expected_dim is None:
+                expected_dim = len(vec)
+            if len(vec) != expected_dim:
+                continue
+            embs.append(vec)
+            metas.append(
+                {
+                    "doc_id": r.doc_id,
+                    "photo_id": r.photo_id,
+                    "storage_path": r.storage_path or "",
+                    "thumb_path": r.thumb_path or "",
+                    "kind": r.child_kind or kind,
+                    "category": r.category or "",
+                    "ai_category": r.ai_category or "",
+                }
+            )
+        if not embs:
+            return {"count": 0, "sig": sig, "matrix": None, "metadatas": []}
+        mat = np.asarray(embs, dtype=np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        mat = mat / norms
+        entry = {"count": len(embs), "sig": sig, "matrix": mat, "metadatas": metas}
+        with _cache_lock:
+            _hot_matrix_cache[cache_key] = entry
+        return entry
+
     vs = _open_vectorstore("chroma", kind, embedding_fn)
     if vs is None:
         return None
@@ -674,9 +987,10 @@ def _search_hot_matrix(
     eligible_ids: set[str],
     has_facet_filter: bool,
     k: int,
+    store_type: str | None = None,
 ) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
-    """Sub-millisecond exact cosine search over cached Chroma vectors (supports multi-view query vectors)."""
-    entry = _get_hot_matrix(kind, embedding_fn)
+    """Sub-millisecond exact cosine search over cached Chroma or pgvector vectors (supports multi-view query vectors)."""
+    entry = _get_hot_matrix(kind, embedding_fn, store_type=store_type)
     if not entry or entry["matrix"] is None or not query_vec:
         return {}, {}
     mat = entry["matrix"]
@@ -816,8 +1130,16 @@ def _delete_model_from_chroma(kind: str, model_no: str, embedding_fn) -> None:
 
 def delete_model_vectors(model_no: str, storage_root: Path) -> None:
     """Remove parent and child vectors for a deleted model."""
+    store_type = _active_store_type()
     store = _load_parent_store()
     store.mdelete([model_no])
+    if store_type == "pgvector":
+        _delete_parent_doc_pgvector(model_no)
+        for kind in ("visual", "dinov2", "metadata"):
+            _delete_model_from_pgvector(kind, model_no)
+            _invalidate_store_caches("pgvector", kind)
+        return
+
     _save_parent_store(store)
     _delete_model_from_chroma("visual", model_no, _build_openclip_embeddings(storage_root))
     _delete_model_from_chroma("dinov2", model_no, _build_dinov2_embeddings(storage_root))
@@ -1201,9 +1523,9 @@ def index_models_rag(
     index_dinov2: bool = True,
     reset_faiss: bool | None = None,
 ) -> dict[str, Any]:
-    """Index models into LangChain MultiVectorRetriever (OpenCLIP + DINOv2 + Gemini metadata)."""
+    """Index models into MultiVectorRetriever (pgvector, ChromaDB, or FAISS with OpenCLIP + DINOv2 + Gemini metadata)."""
     Document, _, MultiVectorRetriever, _ = _import_langchain()
-    store_type = (vector_store or _env("VECTOR_STORE", "chroma")).lower()
+    store_type = _active_store_type(vector_store)
     parent_store = _load_parent_store()
 
     if skip_existing and len(models_with_photos) == 1:
@@ -1234,7 +1556,11 @@ def index_models_rag(
         meta_emb = _build_gemini_embeddings()
         meta_vs = _open_vectorstore(store_type, "metadata", meta_emb)
 
-    from langchain_community.vectorstores import FAISS
+    FAISS = None
+    if store_type == "faiss":
+        from langchain_community.vectorstores import FAISS as _FAISS
+
+        FAISS = _FAISS
 
     visual_docs_to_add = []
     dinov2_docs_to_add = []
@@ -1266,7 +1592,13 @@ def index_models_rag(
         parent_doc = _model_parent_doc(model, photos, ai_meta)
         parent_pairs.append((model.model_no, parent_doc))
 
-        if store_type == "chroma":
+        if store_type == "pgvector":
+            _delete_model_from_pgvector("visual", model.model_no)
+            if dinov2_emb is not None:
+                _delete_model_from_pgvector("dinov2", model.model_no)
+            if meta_emb is not None:
+                _delete_model_from_pgvector("metadata", model.model_no)
+        elif store_type == "chroma":
             _delete_model_from_chroma("visual", model.model_no, visual_emb)
             if dinov2_emb is not None:
                 _delete_model_from_chroma("dinov2", model.model_no, dinov2_emb)
@@ -1300,50 +1632,61 @@ def index_models_rag(
 
     should_reset_faiss = (len(models_with_photos) > 1) if reset_faiss is None else reset_faiss
 
+    visual_added = 0
     if visual_docs_to_add:
-        if store_type == "faiss":
+        if store_type == "pgvector":
+            visual_added = _pgvector_upsert("visual", visual_docs_to_add, visual_emb)
+        elif store_type == "faiss":
             if visual_vs is None or should_reset_faiss:
                 visual_vs = FAISS.from_documents(visual_docs_to_add, visual_emb)
             else:
                 visual_vs.add_documents(visual_docs_to_add)
             _save_faiss_if_needed("faiss", "visual", visual_vs)
+            visual_added = len(visual_docs_to_add)
         else:
             retriever_vis = MultiVectorRetriever(vectorstore=visual_vs, docstore=parent_store, id_key="doc_id")
             retriever_vis.vectorstore.add_documents(visual_docs_to_add)
+            visual_added = len(visual_docs_to_add)
 
     dinov2_added = 0
     if dinov2_docs_to_add and dinov2_emb is not None:
         try:
-            if store_type == "faiss":
+            if store_type == "pgvector":
+                dinov2_added = _pgvector_upsert("dinov2", dinov2_docs_to_add, dinov2_emb)
+            elif store_type == "faiss":
                 if dinov2_vs is None or should_reset_faiss:
                     dinov2_vs = FAISS.from_documents(dinov2_docs_to_add, dinov2_emb)
                 else:
                     dinov2_vs.add_documents(dinov2_docs_to_add)
                 _save_faiss_if_needed("faiss", "dinov2", dinov2_vs)
+                dinov2_added = len(dinov2_docs_to_add)
             else:
                 retriever_dino = MultiVectorRetriever(vectorstore=dinov2_vs, docstore=parent_store, id_key="doc_id")
                 retriever_dino.vectorstore.add_documents(dinov2_docs_to_add)
-            dinov2_added = len(dinov2_docs_to_add)
+                dinov2_added = len(dinov2_docs_to_add)
         except Exception as exc:
             errors.append({"model_no": "*", "stage": "dinov2_embedding", "error": str(exc)})
 
     meta_added = 0
     if meta_docs_to_add and meta_emb is not None:
         try:
-            batch_size = 50
-            for start in range(0, len(meta_docs_to_add), batch_size):
-                batch = meta_docs_to_add[start : start + batch_size]
-                if store_type == "faiss":
-                    if meta_vs is None or (should_reset_faiss and start == 0):
-                        meta_vs = FAISS.from_documents(batch, meta_emb)
+            if store_type == "pgvector":
+                meta_added = _pgvector_upsert("metadata", meta_docs_to_add, meta_emb)
+            else:
+                batch_size = 50
+                for start in range(0, len(meta_docs_to_add), batch_size):
+                    batch = meta_docs_to_add[start : start + batch_size]
+                    if store_type == "faiss":
+                        if meta_vs is None or (should_reset_faiss and start == 0):
+                            meta_vs = FAISS.from_documents(batch, meta_emb)
+                        else:
+                            meta_vs.add_documents(batch)
                     else:
-                        meta_vs.add_documents(batch)
-                else:
-                    retriever_meta = MultiVectorRetriever(vectorstore=meta_vs, docstore=parent_store, id_key="doc_id")
-                    retriever_meta.vectorstore.add_documents(batch)
-                meta_added += len(batch)
-            if store_type == "faiss" and meta_vs is not None:
-                _save_faiss_if_needed("faiss", "metadata", meta_vs)
+                        retriever_meta = MultiVectorRetriever(vectorstore=meta_vs, docstore=parent_store, id_key="doc_id")
+                        retriever_meta.vectorstore.add_documents(batch)
+                    meta_added += len(batch)
+                if store_type == "faiss" and meta_vs is not None:
+                    _save_faiss_if_needed("faiss", "metadata", meta_vs)
         except Exception as exc:
             errors.append({"model_no": "*", "stage": "gemini_metadata_embedding", "error": str(exc)})
 
@@ -1356,7 +1699,7 @@ def index_models_rag(
     return {
         "vector_store": store_type,
         "models_indexed": len(parent_pairs),
-        "visual_vectors_added": len(visual_docs_to_add),
+        "visual_vectors_added": visual_added,
         "dinov2_vectors_added": dinov2_added,
         "metadata_vectors_added": meta_added,
         "metadata_extracted": extracted_count,
@@ -1395,7 +1738,7 @@ def start_background_index_job(
                 "running": True,
                 "cancelled": False,
                 "phase": "starting",
-                "vector_store": (vector_store or "chroma").lower(),
+                "vector_store": _active_store_type(vector_store),
                 "total": 0,
                 "processed": 0,
                 "extracted": 0,
@@ -1411,7 +1754,7 @@ def start_background_index_job(
 
     def _worker():
         from concurrent.futures import ThreadPoolExecutor
-        from .db import Model, Photo, SessionLocal
+        from .db import IS_POSTGRES, VECTOR_DIM, Model, Photo, SessionLocal, Vector
 
         db = SessionLocal()
         try:
@@ -1493,6 +1836,8 @@ def start_background_index_job(
                             for (_, p_obj, _), vec in zip(sub, vecs):
                                 p_obj.embedding_json = json.dumps(vec)
                                 p_obj.embedding_engine = f"dinov2:{ai.DINOV2_MODEL}"
+                                if IS_POSTGRES and Vector is not None and hasattr(p_obj, "embedding") and len(vec) == VECTOR_DIM:
+                                    p_obj.embedding = vec
                         except Exception as exc:
                             with _job_lock:
                                 _index_job["errors"].append({"model_no": sub[0][0].model_no, "stage": "photo_dinov2", "error": str(exc)})
@@ -1605,7 +1950,7 @@ def search_multivector(
     """Run high-speed multi-signal hybrid search (DINOv2 + OpenCLIP + Gemini Metadata + Lexical + RRF + LLM Re-rank)."""
     t_start = time.perf_counter()
     _, _, MultiVectorRetriever, _ = _import_langchain()
-    store_type = (vector_store or _env("VECTOR_STORE", "chroma")).lower()
+    store_type = _active_store_type(vector_store)
     parent_store = _load_parent_store()
     chosen_mode = (mode or "hybrid").lower()
     chosen_preset = (preset or "balanced").lower()
@@ -1659,7 +2004,7 @@ def search_multivector(
     has_facet_filter = bool(eff_category or maker.strip() or eff_min_cost is not None or eff_max_cost is not None)
 
     def _run_faiss_or_chroma(kind: str, embedding_fn, q_vec: list[float] | None, q_str: str) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
-        if store_type == "chroma" and q_vec is not None:
+        if store_type in {"chroma", "pgvector"} and q_vec is not None:
             return _search_hot_matrix(
                 kind,
                 embedding_fn,
@@ -1667,6 +2012,7 @@ def search_multivector(
                 eligible_ids=eligible_ids,
                 has_facet_filter=has_facet_filter,
                 k=top_k,
+                store_type=store_type,
             )
         vs = _open_vectorstore(store_type, kind, embedding_fn)
         if vs is None:
@@ -1705,8 +2051,8 @@ def search_multivector(
     min_meta_coverage = max(20, len(parent_store.store) // 4)
     meta_ready = False
     if need_meta_branch and _env("GEMINI_API_KEY"):
-        if store_type == "chroma":
-            m_entry = _get_hot_matrix("metadata", _build_gemini_embeddings())
+        if store_type in {"chroma", "pgvector"}:
+            m_entry = _get_hot_matrix("metadata", _build_gemini_embeddings(), store_type=store_type)
             meta_ready = bool(m_entry and m_entry["count"] >= min_meta_coverage and enriched_count >= min_meta_coverage)
         else:
             meta_ready = (_faiss_dir("metadata") / "index.faiss").exists() and enriched_count >= min_meta_coverage
@@ -1955,51 +2301,65 @@ def search_multivector(
 
 
 def warmup_models(storage_root: Path) -> None:
-    """Pre-load docstore, OpenCLIP, DINOv2, and hot matrix caches into RAM."""
+    """Pre-load docstore, optional local AI models, and hot matrix caches into RAM."""
+    store_type = _active_store_type()
     try:
         _load_parent_store()
     except Exception:
         pass
+    if not ai.is_remote_worker_enabled():
+        try:
+            _load_openclip()
+        except Exception:
+            pass
+        try:
+            ai._load_dinov2()
+        except Exception:
+            pass
     try:
-        _load_openclip()
-    except Exception:
-        pass
-    try:
-        ai._load_dinov2()
-    except Exception:
-        pass
-    try:
-        _get_hot_matrix("visual", _build_openclip_embeddings(storage_root))
-        _get_hot_matrix("dinov2", _build_dinov2_embeddings(storage_root))
+        _get_hot_matrix("visual", _build_openclip_embeddings(storage_root), store_type=store_type)
+        _get_hot_matrix("dinov2", _build_dinov2_embeddings(storage_root), store_type=store_type)
         if _env("GEMINI_API_KEY"):
-            _get_hot_matrix("metadata", _build_gemini_embeddings())
+            _get_hot_matrix("metadata", _build_gemini_embeddings(), store_type=store_type)
     except Exception:
         pass
 
 
 def rag_status(storage_root: Path) -> dict[str, Any]:
-    """Report configuration and indexed counts for ChromaDB, FAISS, OpenCLIP, DINOv2, Gemini, and Grok."""
-    store_type = _env("VECTOR_STORE", "chroma").lower()
+    """Report configuration and indexed counts for pgvector, ChromaDB, FAISS, OpenCLIP, DINOv2, Gemini, and Grok."""
+    store_type = _active_store_type()
     parent_store = _load_parent_store()
     chroma_visual_count = 0
     chroma_dinov2_count = 0
     chroma_meta_count = 0
-    try:
-        v_chroma = _open_vectorstore("chroma", "visual", _build_openclip_embeddings(storage_root))
-        chroma_visual_count = v_chroma._collection.count() if v_chroma is not None else 0
-    except Exception:
-        pass
-    try:
-        d_chroma = _open_vectorstore("chroma", "dinov2", _build_dinov2_embeddings(storage_root))
-        chroma_dinov2_count = d_chroma._collection.count() if d_chroma is not None else 0
-    except Exception:
-        pass
-    if _env("GEMINI_API_KEY"):
+    pg_visual_count = 0
+    pg_dinov2_count = 0
+    pg_meta_count = 0
+
+    if store_type == "pgvector":
+        pg_visual_count = _pgvector_count("visual")
+        pg_dinov2_count = _pgvector_count("dinov2")
+        pg_meta_count = _pgvector_count("metadata")
+        chroma_visual_count = pg_visual_count
+        chroma_dinov2_count = pg_dinov2_count
+        chroma_meta_count = pg_meta_count
+    else:
         try:
-            m_chroma = _open_vectorstore("chroma", "metadata", _build_gemini_embeddings())
-            chroma_meta_count = m_chroma._collection.count() if m_chroma is not None else 0
+            v_chroma = _open_vectorstore("chroma", "visual", _build_openclip_embeddings(storage_root))
+            chroma_visual_count = v_chroma._collection.count() if v_chroma is not None else 0
         except Exception:
             pass
+        try:
+            d_chroma = _open_vectorstore("chroma", "dinov2", _build_dinov2_embeddings(storage_root))
+            chroma_dinov2_count = d_chroma._collection.count() if d_chroma is not None else 0
+        except Exception:
+            pass
+        if _env("GEMINI_API_KEY"):
+            try:
+                m_chroma = _open_vectorstore("chroma", "metadata", _build_gemini_embeddings())
+                chroma_meta_count = m_chroma._collection.count() if m_chroma is not None else 0
+            except Exception:
+                pass
 
     faiss_visual_ready = (_faiss_dir("visual") / "index.faiss").exists()
     faiss_dinov2_ready = (_faiss_dir("dinov2") / "index.faiss").exists()
@@ -2013,6 +2373,7 @@ def rag_status(storage_root: Path) -> dict[str, Any]:
 
     return {
         "vector_store": store_type,
+        "remote_ai_worker_enabled": ai.is_remote_worker_enabled(),
         "metadata_llm": _env("METADATA_LLM", "gemini").lower(),
         "gemini_vision_model": _env("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite"),
         "grok_vision_model": _env("GROK_VISION_MODEL", "grok-2-vision-1212"),
@@ -2023,6 +2384,11 @@ def rag_status(storage_root: Path) -> dict[str, Any]:
         "xai_api_key_set": bool(_env("XAI_API_KEY")),
         "parent_models_cached": len(parent_store.store),
         "enriched_models": enriched_models,
+        "pgvector": {
+            "visual_vectors": pg_visual_count,
+            "dinov2_vectors": pg_dinov2_count,
+            "metadata_vectors": pg_meta_count,
+        },
         "chroma": {
             "visual_vectors": chroma_visual_count,
             "dinov2_vectors": chroma_dinov2_count,

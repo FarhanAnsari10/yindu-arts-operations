@@ -1,10 +1,13 @@
 """AI embedding service.
 
-Primary engine: DINOv2 (facebook/dinov2-small, 384-dim) via HuggingFace Transformers.
+Primary engine: DINOv2 (facebook/dinov2-small, 384-dim) via HuggingFace Transformers
+or an offloaded Private Hugging Face Space worker (AI_WORKER_URL).
 Fallback chain: DINOv2 -> OpenCLIP (if open_clip is installed & AI_ENGINE=openclip) ->
 deterministic Pillow perceptual embedding (always available, clearly labelled).
 No paid APIs, no custom training. Embeddings are L2-normalized; cosine = dot product.
 """
+import io
+import json
 import os
 import threading
 
@@ -16,6 +19,110 @@ OPENCLIP_PRETRAINED = os.getenv("OPENCLIP_PRETRAINED", "laion2b_s34b_b79k")
 _lock = threading.Lock()
 _dinov2_bundle = None  # (processor, model, torch)
 _openclip = None  # (model, preprocess, torch)
+_http_session = None
+
+
+def _worker_url() -> str:
+    return os.getenv("AI_WORKER_URL", "").strip().rstrip("/")
+
+
+def is_remote_worker_enabled() -> bool:
+    return bool(_worker_url())
+
+
+def _worker_headers() -> dict[str, str]:
+    headers: dict[str, str] = {}
+    hf_token = (os.getenv("HF_TOKEN") or os.getenv("AI_WORKER_HF_TOKEN") or "").strip()
+    if hf_token:
+        headers["Authorization"] = f"Bearer {hf_token}"
+    worker_key = os.getenv("AI_WORKER_API_KEY", "").strip()
+    if worker_key:
+        headers["X-Worker-Key"] = worker_key
+    return headers
+
+
+def _get_http_session():
+    global _http_session
+    if _http_session is None:
+        import requests
+
+        _http_session = requests.Session()
+    return _http_session
+
+
+def _encode_image_jpeg_bytes(image, max_side: int = 768) -> bytes:
+    rgb = image.convert("RGB")
+    if max(rgb.size) > max_side:
+        rgb = rgb.copy()
+        rgb.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+def remote_embed_dinov2_batch(images) -> list[list[float]]:
+    url = _worker_url()
+    if not url:
+        raise RuntimeError("AI_WORKER_URL is not configured")
+    timeout = float(os.getenv("AI_WORKER_TIMEOUT", "60"))
+    session = _get_http_session()
+    vectors: list[list[float]] = []
+    for start in range(0, len(images), 16):
+        chunk = images[start : start + 16]
+        files = [
+            ("files", (f"img_{idx}.jpg", _encode_image_jpeg_bytes(im), "image/jpeg"))
+            for idx, im in enumerate(chunk)
+        ]
+        resp = session.post(f"{url}/embed/dinov2", files=files, headers=_worker_headers(), timeout=timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+        vectors.extend([[float(x) for x in row] for row in (payload.get("vectors") or [])])
+    return vectors
+
+
+def remote_embed_openclip(images=None, texts: list[str] | None = None) -> tuple[list[list[float]], list[list[float]]]:
+    url = _worker_url()
+    if not url:
+        raise RuntimeError("AI_WORKER_URL is not configured")
+    timeout = float(os.getenv("AI_WORKER_TIMEOUT", "60"))
+    session = _get_http_session()
+    imgs = list(images or [])
+    txt_list = list(texts or [])
+    image_vectors: list[list[float]] = []
+    text_vectors: list[list[float]] = []
+
+    if imgs:
+        for start in range(0, len(imgs), 16):
+            chunk = imgs[start : start + 16]
+            files = [
+                ("files", (f"img_{idx}.jpg", _encode_image_jpeg_bytes(im), "image/jpeg"))
+                for idx, im in enumerate(chunk)
+            ]
+            data = {"texts_json": json.dumps(txt_list if start == 0 else [])}
+            resp = session.post(
+                f"{url}/embed/openclip",
+                files=files,
+                data=data,
+                headers=_worker_headers(),
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            image_vectors.extend([[float(x) for x in row] for row in (payload.get("image_vectors") or [])])
+            if start == 0 and txt_list:
+                text_vectors = [[float(x) for x in row] for row in (payload.get("text_vectors") or [])]
+    elif txt_list:
+        resp = session.post(
+            f"{url}/embed/openclip",
+            data={"texts_json": json.dumps(txt_list)},
+            headers=_worker_headers(),
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        text_vectors = [[float(x) for x in row] for row in (payload.get("text_vectors") or [])]
+
+    return image_vectors, text_vectors
 
 
 def _norm(vec):
@@ -85,9 +192,11 @@ def _load_dinov2():
 
 
 def embed_dinov2_batch(images):
-    """Batch-embed list[PIL.Image] via DINOv2 with torch.inference_mode()."""
+    """Batch-embed list[PIL.Image] via DINOv2 (remote worker or local torch)."""
     if not images:
         return []
+    if is_remote_worker_enabled():
+        return remote_embed_dinov2_batch(images)
     processor, model, torch = _load_dinov2()
     rgb_imgs = [im.convert("RGB") for im in images]
     with torch.inference_mode():
@@ -135,6 +244,9 @@ def embed_dinov2(image, *, multi_view=False):
 
 
 def _openclip_embed(image):
+    if is_remote_worker_enabled():
+        img_vecs, _ = remote_embed_openclip(images=[image])
+        return img_vecs[0], f"openclip:{OPENCLIP_MODEL}/{OPENCLIP_PRETRAINED}"
     global _openclip
     with _lock:
         if _openclip is None:
@@ -202,10 +314,12 @@ def cosine(a, b):
 
 
 def engine_info():
+    remote = is_remote_worker_enabled()
     return {
         "configured_engine": AI_ENGINE,
         "dinov2_model": DINOV2_MODEL,
         "openclip_model": f"{OPENCLIP_MODEL}/{OPENCLIP_PRETRAINED}",
-        "dinov2_loaded": _dinov2_bundle is not None,
-        "openclip_loaded": _openclip is not None,
+        "dinov2_loaded": _dinov2_bundle is not None or remote,
+        "openclip_loaded": _openclip is not None or remote,
+        "remote_worker_enabled": remote,
     }

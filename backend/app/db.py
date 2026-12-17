@@ -149,7 +149,39 @@ class AuditLog(Base):
     created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
 
 
+class RagParentDoc(Base):
+    __tablename__ = "rag_parent_docs"
+    id = Column(Integer, primary_key=True)
+    doc_id = Column(Text, unique=True, nullable=False, index=True)
+    page_content = Column(Text, default="", nullable=False)
+    metadata_json = Column(Text, default="{}", nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class RagVector(Base):
+    __tablename__ = "rag_vectors"
+    id = Column(Integer, primary_key=True)
+    kind = Column(Text, nullable=False, index=True)  # visual | dinov2 | metadata
+    doc_id = Column(Text, nullable=False, index=True)
+    photo_id = Column(Integer, nullable=True)
+    storage_path = Column(Text, default="")
+    thumb_path = Column(Text, default="")
+    child_kind = Column(Text, default="")
+    category = Column(Text, default="")
+    ai_category = Column(Text, default="")
+    content = Column(Text, default="")
+    embedding_json = Column(Text, nullable=False)
+    dim = Column(Integer, default=0, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+
+
 def init_db():
+    if IS_POSTGRES:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        except Exception:
+            pass
     Base.metadata.create_all(bind=engine)
     # Lightweight forward-compatible column migration for existing SQLite / Postgres DBs.
     excel_extra_cols = (
