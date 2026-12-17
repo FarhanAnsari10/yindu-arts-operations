@@ -110,21 +110,31 @@ export async function embedImage(src, modelId) {
 
 let _dinov2Extractor = null
 let _dinov2Loading = null
-async function loadQueryDinov2() {
+export async function loadQueryDinov2() {
   if (_dinov2Extractor) return _dinov2Extractor
   if (_dinov2Loading) return _dinov2Loading
   _dinov2Loading = (async () => {
     const { pipeline, env } = await import('@huggingface/transformers')
     try { if (env?.backends?.onnx?.wasm) env.backends.onnx.wasm.numThreads = 1 } catch { /* defaults apply */ }
-    for (const modelId of ['Xenova/dinov2-small', 'onnx-community/dinov2-small-ONNX']) {
+    const candidates = [
+      ['Xenova/dinov2-small', { dtype: 'q8' }],
+      ['Xenova/dinov2-small', {}],
+      ['onnx-community/dinov2-small-ONNX', { dtype: 'q8' }],
+      ['onnx-community/dinov2-small-ONNX', {}],
+    ]
+    for (const [modelId, opts] of candidates) {
       try {
-        _dinov2Extractor = await pipeline('image-feature-extraction', modelId)
+        _dinov2Extractor = await pipeline('image-feature-extraction', modelId, opts)
         return _dinov2Extractor
       } catch { /* try next mirror */ }
     }
     return null
   })().finally(() => { _dinov2Loading = null })
   return _dinov2Loading
+}
+
+export function preloadQueryDinov2() {
+  loadQueryDinov2().catch(() => {})
 }
 
 async function mirrorImageDataUrl(src) {
@@ -153,7 +163,7 @@ async function mirrorImageDataUrl(src) {
 }
 
 /** Embed ONLY the single query image (+ horizontal flip) via browser DINOv2 for fast server pgvector lookup. */
-export async function embedQueryDinov2Views(src, timeoutMs = 8000) {
+export async function embedQueryDinov2Views(src, timeoutMs = 35000) {
   if (!src) return null
   try {
     const extractor = await Promise.race([

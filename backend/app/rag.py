@@ -2155,6 +2155,31 @@ def search_multivector(
             f"{query_metadata.get('description', '')}"
         ).strip()
         semantic_query = f"{semantic_query} {llm_text}".strip()
+        if not query_text.strip():
+            meta_terms: list[str] = []
+            for src_val in [
+                subj,
+                query_metadata.get("work_type", ""),
+                *(query_metadata.get("motifs") or []),
+                *(query_metadata.get("colors") or []),
+            ]:
+                for tok in re.findall(r"[a-z0-9]+", str(src_val or "").lower()):
+                    if len(tok) >= 3 and tok not in meta_terms:
+                        meta_terms.append(tok)
+            if meta_terms:
+                m_lex, _, m_attrs = _score_lexical_and_filters(
+                    parent_store,
+                    meta_terms[:10],
+                    category=eff_category,
+                    maker=maker.strip(),
+                    min_cost=eff_min_cost,
+                    max_cost=eff_max_cost,
+                    raw_query="",
+                )
+                lexical_scores.update(m_lex)
+                for doc_k, attrs in m_attrs.items():
+                    if attrs:
+                        matched_attrs[doc_k] = attrs
 
     # Run hot matrix lookups + optional Gemini text embedding in parallel
     with ThreadPoolExecutor(max_workers=3) as pool:

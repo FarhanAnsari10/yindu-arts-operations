@@ -35,6 +35,7 @@ import {
   histogramScore,
   histogramSignature,
   loadClipEngine,
+  preloadQueryDinov2,
   subscribeEngine,
 } from '../lib/clip.js'
 import {
@@ -147,6 +148,12 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   useEffect(() => {
     fetchRagInfo()
   }, [fetchRagInfo])
+
+  useEffect(() => {
+    if (backendOnline && ragInfo && ragInfo.server_vision_available === false) {
+      preloadQueryDinov2()
+    }
+  }, [backendOnline, ragInfo])
 
   // Keyboard navigation in Compare modal
   useEffect(() => {
@@ -357,9 +364,9 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       try {
         let dinov2Vecs = null
         if (!serverVisionAvailable && querySrc && ragMode !== 'multivector_llm') {
-          setProgressText('Computing visual signature for query photo…')
+          setProgressText('Computing visual DINOv2 signature (first load may take ~15s)…')
           const croppedSrc = await getCroppedQuerySrc(querySrc, cropBox)
-          dinov2Vecs = await embedQueryDinov2Views(croppedSrc, 8000)
+          dinov2Vecs = await embedQueryDinov2Views(croppedSrc, 35000)
           setProgressText('')
         }
         const res = await apiRagSearch({
