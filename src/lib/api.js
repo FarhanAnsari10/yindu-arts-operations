@@ -579,6 +579,7 @@ export async function apiRagSearch({
   sourceModelNo = '',
   topK = 12,
   excludeModelNo = '',
+  dinov2Vecs = null,
 }) {
   let blob = file
   if (!blob && imageUrl) {
@@ -602,6 +603,9 @@ export async function apiRagSearch({
   if (sourceModelNo) fd.append('source_model_no', sourceModelNo)
   fd.append('top_k', String(topK))
   if (excludeModelNo) fd.append('exclude_model_no', excludeModelNo)
+  if (Array.isArray(dinov2Vecs) && dinov2Vecs.length) {
+    fd.append('dinov2_vecs_json', JSON.stringify(dinov2Vecs))
+  }
 
   const res = await request('/api/rag/search', { method: 'POST', body: fd })
   return {

@@ -27,6 +27,7 @@ import {
   CLIP_MODEL_ID,
   cosine,
   embedImage,
+  embedQueryDinov2Views,
   embeddingExists,
   filesToDataURLs,
   getActiveModel,
@@ -117,9 +118,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
 
   const backendOnline = backend?.status === 'online'
   const serverVisionAvailable = ragInfo ? ragInfo.server_vision_available !== false : true
-  const preferBrowserImageSearch =
-    searchBackend === 'auto' && backendOnline && !serverVisionAvailable && Boolean(querySrc || queryFile) && ragMode !== 'multivector_llm'
-  const useBackendRag = searchBackend === 'rag' || (searchBackend === 'auto' && backendOnline && !preferBrowserImageSearch)
+  const useBackendRag = searchBackend === 'rag' || (searchBackend === 'auto' && backendOnline)
 
   const categoriesList = useMemo(
     () => [
@@ -211,7 +210,13 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       }),
     [db.models],
   )
-  const allPhotoList = useMemo(() => excelOnlyModels.flatMap((m) => (m.photos || []).map((src) => ({ model: m, src }))), [excelOnlyModels])
+  const allPhotoList = useMemo(
+    () =>
+      excelOnlyModels.flatMap((m) =>
+        (m.thumbPhotos?.length ? m.thumbPhotos : m.photos || []).map((src) => ({ model: m, src })),
+      ),
+    [excelOnlyModels],
+  )
   const indexedCount = useMemo(() => {
     void tick
     return allPhotoList.filter((p) => embeddingExists(p.src, engine.modelId || undefined)).length
@@ -305,6 +310,32 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
     if (!ranked.length) showToast('No similar photographs found in the catalogue.')
   }
 
+  const getCroppedQuerySrc = async (src, box) => {
+    if (!src || !box || box.length !== 4) return src
+    return new Promise((resolve) => {
+      const im = new Image()
+      im.crossOrigin = 'anonymous'
+      im.onload = () => {
+        try {
+          const [cx, cy, cw, ch] = box
+          const sx = Math.max(0, Math.round(cx * im.naturalWidth))
+          const sy = Math.max(0, Math.round(cy * im.naturalHeight))
+          const sw = Math.max(16, Math.round(cw * im.naturalWidth))
+          const sh = Math.max(16, Math.round(ch * im.naturalHeight))
+          const canvas = document.createElement('canvas')
+          canvas.width = sw
+          canvas.height = sh
+          canvas.getContext('2d').drawImage(im, sx, sy, sw, sh, 0, 0, sw, sh)
+          resolve(canvas.toDataURL('image/jpeg', 0.92))
+        } catch {
+          resolve(src)
+        }
+      }
+      im.onerror = () => resolve(src)
+      im.src = src
+    })
+  }
+
   const runSearch = async (overrideQuery, overrideRerank) => {
     const activeText = typeof overrideQuery === 'string' ? overrideQuery : textQuery
     const wantRerank = typeof overrideRerank === 'boolean' ? overrideRerank : rerank
@@ -324,6 +355,13 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       setSearchTiming(null)
       setWasReranked(false)
       try {
+        let dinov2Vecs = null
+        if (!serverVisionAvailable && querySrc && ragMode !== 'multivector_llm') {
+          setProgressText('Computing visual signature for query photo…')
+          const croppedSrc = await getCroppedQuerySrc(querySrc, cropBox)
+          dinov2Vecs = await embedQueryDinov2Views(croppedSrc, 8000)
+          setProgressText('')
+        }
         const res = await apiRagSearch({
           file: queryFile,
           imageUrl: queryFile ? undefined : querySrc,
@@ -342,6 +380,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
           rerank: wantRerank && Boolean(ragInfo?.gemini_api_key_set),
           sourceModelNo: queryFile ? '' : pickModelNo,
           topK: Number(topK),
+          dinov2Vecs,
         })
         const engineLabel = `AI Hybrid (${res.preset || preset}${res.reranked ? ' + Re-ranked' : ''})`
         setUsedEngine(engineLabel)
@@ -381,29 +420,11 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
     setResults(null)
     setQueryMeta(null)
     setQueryAnalysis(null)
-    const pool = allPhotos ? allPhotoList : excelOnlyModels.map((m) => ({ model: m, src: m.photos[0] }))
+    const pool = allPhotos
+      ? allPhotoList
+      : excelOnlyModels.map((m) => ({ model: m, src: (m.thumbPhotos?.[0] || m.photos?.[0]) }))
     try {
-      let effectiveQuerySrc = querySrc
-      if (cropBox && cropBox.length === 4) {
-        effectiveQuerySrc = await new Promise((resolve) => {
-          const im = new Image()
-          im.crossOrigin = 'anonymous'
-          im.onload = () => {
-            const [cx, cy, cw, ch] = cropBox
-            const sx = Math.max(0, Math.round(cx * im.naturalWidth))
-            const sy = Math.max(0, Math.round(cy * im.naturalHeight))
-            const sw = Math.max(16, Math.round(cw * im.naturalWidth))
-            const sh = Math.max(16, Math.round(ch * im.naturalHeight))
-            const canvas = document.createElement('canvas')
-            canvas.width = sw
-            canvas.height = sh
-            canvas.getContext('2d').drawImage(im, sx, sy, sw, sh, 0, 0, sw, sh)
-            resolve(canvas.toDataURL('image/jpeg', 0.92))
-          }
-          im.onerror = () => resolve(querySrc)
-          im.src = querySrc
-        })
-      }
+      const effectiveQuerySrc = await getCroppedQuerySrc(querySrc, cropBox)
       const qv = await embedImage(effectiveQuerySrc)
       const am = getActiveModel()
       const engineLabel = am?.label || 'Browser AI'
@@ -418,11 +439,12 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
         i++
         if (!embeddingExists(p.src, am?.id)) {
           await embedImage(p.src, am?.id)
-          setTick((t) => t + 1)
+          if (i % 15 === 0) setTick((t) => t + 1)
         }
         setProgressText(`Compared ${i} / ${pool.length} photos`)
         scored.push({ ...p, score: Math.max(0, cosine(qv, embeddingExists(p.src, am?.id))) })
       }
+      setTick((t) => t + 1)
       finish(
         scored.map((s) => ({ ...s, pct: Math.round(s.score * 1000) / 10, engine: engineLabel })),
         engineLabel,

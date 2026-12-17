@@ -663,18 +663,22 @@ def _docstore_path() -> Path:
 def _load_parent_store():
     Document, _, _, InMemoryStore = _import_langchain()
     if _active_store_type() == "pgvector":
+        from sqlalchemy import func
         from .db import RagParentDoc, SessionLocal
 
-        with _cache_lock:
-            if (
-                _docstore_cache["store"] is not None
-                and _docstore_cache["path"] == "pgvector"
-                and _docstore_cache["mtime_ns"] == _pg_docstore_version
-            ):
-                return _docstore_cache["store"]
         store = InMemoryStore()
         db = SessionLocal()
+        sig: tuple[int, int, int] = (0, 0, _pg_docstore_version)
         try:
+            count_val, max_id = db.query(func.count(RagParentDoc.id), func.max(RagParentDoc.id)).one()
+            sig = (int(count_val or 0), int(max_id or 0), _pg_docstore_version)
+            with _cache_lock:
+                if (
+                    _docstore_cache["store"] is not None
+                    and _docstore_cache["path"] == "pgvector"
+                    and _docstore_cache["mtime_ns"] == sig
+                ):
+                    return _docstore_cache["store"]
             rows = db.query(RagParentDoc).all()
             pairs = []
             for row in rows:
@@ -690,7 +694,7 @@ def _load_parent_store():
         finally:
             db.close()
         with _cache_lock:
-            _docstore_cache.update({"path": "pgvector", "mtime_ns": _pg_docstore_version, "store": store})
+            _docstore_cache.update({"path": "pgvector", "mtime_ns": sig, "store": store})
         return store
 
     path = _docstore_path()
@@ -1969,6 +1973,7 @@ def search_multivector(
     rerank: bool = False,
     source_model_no: str = "",
     top_k: int = 12,
+    query_dinov2_vecs: list[list[float]] | None = None,
 ) -> dict[str, Any]:
     """Run high-speed multi-signal hybrid search (DINOv2 + OpenCLIP + Gemini Metadata + Lexical + RRF + LLM Re-rank)."""
     t_start = time.perf_counter()
@@ -2062,8 +2067,8 @@ def search_multivector(
                     }
         return best, best_photo
 
-    need_openclip = chosen_mode in {"hybrid", "openclip"} and bool(pil_query_img is not None or query_analysis.get("visual_query"))
-    need_dinov2 = chosen_mode in {"hybrid", "dinov2", "openclip"} and pil_query_img is not None
+    need_openclip = chosen_mode in {"hybrid", "openclip"} and _openclip_available() and bool(pil_query_img is not None or query_analysis.get("visual_query"))
+    need_dinov2 = chosen_mode in {"hybrid", "dinov2", "openclip"} and bool(pil_query_img is not None or query_dinov2_vecs)
     need_meta_branch = chosen_mode in {"hybrid", "multivector_llm"}
 
     # Only include Gemini metadata collection in hybrid fusion once at least 25% of models have rich AI tags,
@@ -2096,15 +2101,18 @@ def search_multivector(
 
     # 2-4. Run visual embeddings + LLM query metadata + Gemini embeddings IN PARALLEL
     def _task_image_vecs():
-        if pil_query_img is None or image_bytes is None:
-            return None, None
-        return _get_query_image_vectors(
-            image_bytes,
-            pil_query_img,
-            crop_box,
-            need_openclip=need_openclip,
-            need_dinov2=need_dinov2,
-        )
+        o_qvec, d_qvec = (None, None)
+        if pil_query_img is not None and image_bytes is not None:
+            o_qvec, d_qvec = _get_query_image_vectors(
+                image_bytes,
+                pil_query_img,
+                crop_box,
+                need_openclip=need_openclip,
+                need_dinov2=need_dinov2 and not query_dinov2_vecs,
+            )
+        if d_qvec is None and query_dinov2_vecs:
+            d_qvec = query_dinov2_vecs
+        return o_qvec, d_qvec
 
     def _task_query_metadata():
         if reused_meta is not None:

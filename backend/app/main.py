@@ -881,6 +881,7 @@ async def search_rag(
     source_model_no: str = Form(""),
     top_k: int = Form(12),
     exclude_model_no: str = Form(""),
+    dinov2_vecs_json: str = Form(""),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     if top_k < 1 or top_k > 100:
@@ -911,8 +912,23 @@ async def search_rag(
         except Exception:
             crop_box = None
 
+    query_dinov2_vecs: list[list[float]] | None = None
+    if dinov2_vecs_json.strip():
+        try:
+            parsed_vecs = json.loads(dinov2_vecs_json)
+            if isinstance(parsed_vecs, list) and parsed_vecs:
+                valid = [
+                    [float(x) for x in row]
+                    for row in parsed_vecs[:2]
+                    if isinstance(row, list) and len(row) == VECTOR_DIM
+                ]
+                if valid:
+                    query_dinov2_vecs = valid
+        except Exception:
+            query_dinov2_vecs = None
+
     has_filters = bool(category.strip() or maker.strip() or min_cost_val is not None or max_cost_val is not None)
-    if not image_bytes and not query.strip() and not has_filters:
+    if not image_bytes and not query_dinov2_vecs and not query.strip() and not has_filters:
         raise HTTPException(status_code=400, detail="Provide an image file, a text query, or search filters")
 
     try:
@@ -934,6 +950,7 @@ async def search_rag(
             rerank=rerank,
             source_model_no=source_model_no.strip(),
             top_k=top_k + (2 if exclude_model_no else 0),
+            query_dinov2_vecs=query_dinov2_vecs,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

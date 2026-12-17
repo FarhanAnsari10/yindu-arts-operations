@@ -184,6 +184,36 @@ class RemoteAiAndPgvectorTests(unittest.TestCase):
             hits = search.json()["results"]
             self.assertTrue(any(h["model"]["model_no"] == "RF-202" for h in hits))
 
+            # Client-computed query DINOv2 vector search against pre-populated pgvector dinov2 rows
+            from app.db import RagVector
+            db = SessionLocal()
+            try:
+                db.add(
+                    RagVector(
+                        kind="dinov2",
+                        doc_id="RF-202",
+                        child_kind="dinov2",
+                        embedding_json=json.dumps(_unit_vec(384, 9)),
+                        dim=384,
+                    )
+                )
+                db.commit()
+            finally:
+                db.close()
+
+            dino_search = self.client.post(
+                "/api/rag/search",
+                headers=self.auth_headers,
+                data={
+                    "vector_store": "chroma",
+                    "mode": "hybrid",
+                    "dinov2_vecs_json": json.dumps([_unit_vec(384, 9)]),
+                },
+            )
+            self.assertEqual(dino_search.status_code, 200, dino_search.text)
+            dhits = dino_search.json()["results"]
+            self.assertTrue(any(h["model"]["model_no"] == "RF-202" and h["dinov2_score"] > 0.9 for h in dhits))
+
             del_res = self.client.delete("/api/models/RF-202", headers=self.auth_headers)
             self.assertEqual(del_res.status_code, 200, del_res.text)
 

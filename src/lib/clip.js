@@ -69,8 +69,16 @@ const hashKey = (src) => {
 }
 const cacheKey = (src, modelId) => `${modelId}::${hashKey(src)}`
 
-function readCache() { try { return JSON.parse(localStorage.getItem(CACHE_KEY) || '{}') } catch { return {} } }
-function writeCache(c) { try { localStorage.setItem(CACHE_KEY, JSON.stringify(c)) } catch { /* quota — session-only */ } }
+let _memCache = null
+function readCache() {
+  if (_memCache !== null) return _memCache
+  try { _memCache = JSON.parse(localStorage.getItem(CACHE_KEY) || '{}') } catch { _memCache = {} }
+  return _memCache
+}
+function writeCache(c) {
+  _memCache = c
+  try { localStorage.setItem(CACHE_KEY, JSON.stringify(c)) } catch { /* quota — session-only */ }
+}
 export function cachedEmbedding(src, modelId) {
   const cache = readCache()
   if (modelId) return cache[cacheKey(src, modelId)] || null
@@ -78,7 +86,7 @@ export function cachedEmbedding(src, modelId) {
   return null
 }
 export const embeddingExists = (src, modelId) => !!cachedEmbedding(src, modelId)
-export function clearEmbeddingCache() { try { localStorage.removeItem(CACHE_KEY) } catch { /* ignore */ } }
+export function clearEmbeddingCache() { _memCache = {}; try { localStorage.removeItem(CACHE_KEY) } catch { /* ignore */ } }
 export function cachedEmbeddingCount() { return Object.keys(readCache()).length }
 
 export async function embedImage(src, modelId) {
@@ -98,6 +106,79 @@ export async function embedImage(src, modelId) {
   cache[cacheKey(src, active.id)] = vec
   writeCache(cache)
   return vec
+}
+
+let _dinov2Extractor = null
+let _dinov2Loading = null
+async function loadQueryDinov2() {
+  if (_dinov2Extractor) return _dinov2Extractor
+  if (_dinov2Loading) return _dinov2Loading
+  _dinov2Loading = (async () => {
+    const { pipeline, env } = await import('@huggingface/transformers')
+    try { if (env?.backends?.onnx?.wasm) env.backends.onnx.wasm.numThreads = 1 } catch { /* defaults apply */ }
+    for (const modelId of ['Xenova/dinov2-small', 'onnx-community/dinov2-small-ONNX']) {
+      try {
+        _dinov2Extractor = await pipeline('image-feature-extraction', modelId)
+        return _dinov2Extractor
+      } catch { /* try next mirror */ }
+    }
+    return null
+  })().finally(() => { _dinov2Loading = null })
+  return _dinov2Loading
+}
+
+async function mirrorImageDataUrl(src) {
+  return new Promise((resolve) => {
+    const im = new Image()
+    im.crossOrigin = 'anonymous'
+    im.onload = () => {
+      try {
+        const w = im.naturalWidth || im.width
+        const h = im.naturalHeight || im.height
+        const c = document.createElement('canvas')
+        c.width = w
+        c.height = h
+        const ctx = c.getContext('2d')
+        ctx.translate(w, 0)
+        ctx.scale(-1, 1)
+        ctx.drawImage(im, 0, 0, w, h)
+        resolve(c.toDataURL('image/jpeg', 0.9))
+      } catch {
+        resolve(null)
+      }
+    }
+    im.onerror = () => resolve(null)
+    im.src = src
+  })
+}
+
+/** Embed ONLY the single query image (+ horizontal flip) via browser DINOv2 for fast server pgvector lookup. */
+export async function embedQueryDinov2Views(src, timeoutMs = 8000) {
+  if (!src) return null
+  try {
+    const extractor = await Promise.race([
+      loadQueryDinov2(),
+      new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+    ])
+    if (!extractor) return null
+    const runOne = async (imgSrc) => {
+      const out = await Promise.race([
+        extractor(imgSrc),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('DINOv2 query timeout')), timeoutMs)),
+      ])
+      const raw = Array.from(out?.data || []).slice(0, 384)
+      if (raw.length !== 384) return null
+      const norm = Math.sqrt(raw.reduce((s, v) => s + v * v, 0)) || 1
+      return raw.map((v) => Math.round((v / norm) * 1e6) / 1e6)
+    }
+    const primary = await runOne(src)
+    if (!primary) return null
+    const flippedSrc = await mirrorImageDataUrl(src)
+    const flipped = flippedSrc ? await runOne(flippedSrc).catch(() => null) : null
+    return flipped ? [primary, flipped] : [primary]
+  } catch {
+    return null
+  }
 }
 
 /** Cosine similarity. Vectors are L2-normalized, so this is a dot product in [-1, 1]. Dims must match. */
