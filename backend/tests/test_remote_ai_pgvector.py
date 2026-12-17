@@ -33,7 +33,7 @@ sys.path.insert(0, str(ROOT_DIR / "backend"))
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app import ai, rag  # noqa: E402
-from app.db import RagParentDoc, RagVector, SessionLocal  # noqa: E402
+from app.db import RagParentDoc, RagVector, SessionLocal, _normalize_database_url  # noqa: E402
 from app.main import app  # noqa: E402
 
 
@@ -186,6 +186,20 @@ class RemoteAiAndPgvectorTests(unittest.TestCase):
 
             del_res = self.client.delete("/api/models/RF-202", headers=self.auth_headers)
             self.assertEqual(del_res.status_code, 200, del_res.text)
+
+    def test_database_url_normalization_for_sqlalchemy21(self) -> None:
+        self.assertEqual(
+            _normalize_database_url("postgresql://user:pw@host:5432/postgres"),
+            "postgresql+psycopg2://user:pw@host:5432/postgres",
+        )
+        self.assertEqual(
+            _normalize_database_url("postgres://user:pw@host:5432/postgres"),
+            "postgresql+psycopg2://user:pw@host:5432/postgres",
+        )
+        self.assertEqual(
+            _normalize_database_url("postgresql+psycopg2://user:pw@host:5432/postgres"),
+            "postgresql+psycopg2://user:pw@host:5432/postgres",
+        )
 
     def test_ai_worker_auth_and_health_module(self) -> None:
         import importlib.util

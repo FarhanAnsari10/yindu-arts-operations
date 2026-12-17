@@ -18,7 +18,16 @@ except Exception:
 from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, Text, create_engine, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./yindu.db")
+def _normalize_database_url(raw_url: str) -> str:
+    url = (raw_url or "").strip() or "sqlite:///./yindu.db"
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg2://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg2://" + url[len("postgresql://") :]
+    return url
+
+
+DATABASE_URL = _normalize_database_url(os.getenv("DATABASE_URL", "sqlite:///./yindu.db"))
 VECTOR_DIM = int(os.getenv("VECTOR_DIM", "384"))  # DINOv2-small default
 IS_POSTGRES = DATABASE_URL.startswith("postgres")
 
