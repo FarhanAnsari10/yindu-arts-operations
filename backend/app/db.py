@@ -399,14 +399,6 @@ def init_db():
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_batch_id ON excel_records (batch_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_customer ON excel_records (customer)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_status ON excel_records (status)"))
-            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-            if Vector is not None:
-                conn.execute(
-                    text(
-                        "CREATE INDEX IF NOT EXISTS photos_embedding_hnsw "
-                        "ON photos USING hnsw (embedding vector_cosine_ops)"
-                    )
-                )
         else:
             model_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(models)")).fetchall()}
             if "ai_metadata_json" not in model_cols:
@@ -435,6 +427,23 @@ def init_db():
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_batch_id ON excel_records (batch_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_customer ON excel_records (customer)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_status ON excel_records (status)"))
+
+    if IS_POSTGRES and Vector is not None:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+                conn.execute(
+                    text(f"ALTER TABLE photos ADD COLUMN IF NOT EXISTS embedding vector({int(VECTOR_DIM)})")
+                )
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS photos_embedding_hnsw "
+                        "ON photos USING hnsw (embedding vector_cosine_ops)"
+                    )
+                )
+        except Exception:
+            # Do not crash backend startup if pgvector extension/HNSW privileges differ on managed Postgres.
+            pass
 
     seed_default_users()
     seed_default_materials()
