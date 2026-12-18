@@ -149,7 +149,7 @@ export function preloadQueryDinov2() {
   loadQueryDinov2().catch(() => {})
 }
 
-async function imageToCanvas(src, flipHorizontal = false, maxSide = 512) {
+async function imageToCanvas(src, flipHorizontal = false, maxSide = 512, cropRatio = 1.0) {
   return new Promise((resolve) => {
     const im = new Image()
     im.crossOrigin = 'anonymous'
@@ -157,9 +157,13 @@ async function imageToCanvas(src, flipHorizontal = false, maxSide = 512) {
       try {
         const nw = im.naturalWidth || im.width
         const nh = im.naturalHeight || im.height
-        const scale = Math.min(1, maxSide / Math.max(nw, nh, 1))
-        const w = Math.max(16, Math.round(nw * scale))
-        const h = Math.max(16, Math.round(nh * scale))
+        const sx = cropRatio < 1 ? Math.round((nw * (1 - cropRatio)) / 2) : 0
+        const sy = cropRatio < 1 ? Math.round((nh * (1 - cropRatio)) / 2) : 0
+        const sw = Math.max(16, Math.round(nw * cropRatio))
+        const sh = Math.max(16, Math.round(nh * cropRatio))
+        const scale = Math.min(1, maxSide / Math.max(sw, sh, 1))
+        const w = Math.max(16, Math.round(sw * scale))
+        const h = Math.max(16, Math.round(sh * scale))
         const c = document.createElement('canvas')
         c.width = w
         c.height = h
@@ -168,7 +172,7 @@ async function imageToCanvas(src, flipHorizontal = false, maxSide = 512) {
           ctx.translate(w, 0)
           ctx.scale(-1, 1)
         }
-        ctx.drawImage(im, 0, 0, w, h)
+        ctx.drawImage(im, sx, sy, sw, sh, 0, 0, w, h)
         resolve(c)
       } catch {
         resolve(null)
@@ -179,8 +183,8 @@ async function imageToCanvas(src, flipHorizontal = false, maxSide = 512) {
   })
 }
 
-/** Embed ONLY the single query image (+ horizontal flip) via browser DINOv2 for fast server pgvector lookup. */
-export async function embedQueryDinov2Views(src, timeoutMs = 35000) {
+/** Embed the query image (+ center crop + horizontal flip) via browser DINOv2 for fast server pgvector lookup. */
+export async function embedQueryDinov2Views(src, timeoutMs = 35000, multiView = true) {
   if (!src) return null
   try {
     const extractor = await Promise.race([
@@ -205,12 +209,19 @@ export async function embedQueryDinov2Views(src, timeoutMs = 35000) {
       const norm = Math.sqrt(raw.reduce((s, v) => s + v * v, 0)) || 1
       return raw.map((v) => Math.round((v / norm) * 1e6) / 1e6)
     }
-    const primaryCanvas = await imageToCanvas(src, false, 512)
+    const primaryCanvas = await imageToCanvas(src, false, 512, 1.0)
     const primary = await runCanvas(primaryCanvas)
     if (!primary) return null
-    const flipCanvas = await imageToCanvas(src, true, 512)
+    const views = [primary]
+    if (multiView && primaryCanvas && Math.min(primaryCanvas.width, primaryCanvas.height) >= 96) {
+      const centerCanvas = await imageToCanvas(src, false, 512, 0.72)
+      const center = await runCanvas(centerCanvas).catch(() => null)
+      if (center) views.push(center)
+    }
+    const flipCanvas = await imageToCanvas(src, true, 512, 1.0)
     const flipped = await runCanvas(flipCanvas).catch(() => null)
-    return flipped ? [primary, flipped] : [primary]
+    if (flipped) views.push(flipped)
+    return views
   } catch (e) {
     _dinov2Status = { status: 'error', error: String(e?.message || e) }
     return null

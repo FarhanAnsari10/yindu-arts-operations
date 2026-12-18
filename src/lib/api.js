@@ -546,7 +546,7 @@ export async function apiRagStopIndexJob() {
 
 const _imageBlobCache = new Map()
 
-async function fetchImageBlobCached(imageUrl) {
+export async function fetchImageBlobCached(imageUrl) {
   if (_imageBlobCache.has(imageUrl)) return _imageBlobCache.get(imageUrl)
   const isLocalApi = imageUrl.startsWith('/') || (API_BASE && imageUrl.startsWith(API_BASE))
   const r = await fetch(imageUrl, isLocalApi ? { credentials: 'include', headers: authHeaders() } : {})

@@ -103,6 +103,12 @@ SEARCH_PRESETS: dict[str, dict[str, float]] = {
     "semantic": {"dinov2": 0.14, "openclip": 0.28, "metadata": 0.42, "lexical": 0.16},
 }
 
+IMAGE_ONLY_PRESETS: dict[str, dict[str, float]] = {
+    "balanced": {"dinov2": 0.48, "openclip": 0.42, "metadata": 0.06, "lexical": 0.04},
+    "exact": {"dinov2": 0.64, "openclip": 0.32, "metadata": 0.02, "lexical": 0.02},
+    "semantic": {"dinov2": 0.28, "openclip": 0.40, "metadata": 0.22, "lexical": 0.10},
+}
+
 CRAFT_SYNONYMS: dict[str, list[str]] = {
     "sheesha": ["mirror work", "abhla", "shisha"],
     "shisha": ["mirror work", "sheesha", "abhla"],
@@ -360,7 +366,8 @@ def extract_image_metadata(raw_bytes: bytes, provider: str | None = None) -> dic
                 return out
             except Exception as exc:
                 last_exc = exc
-                if "NOT_FOUND" not in str(exc) and "404" not in str(exc):
+                err_s = str(exc)
+                if not any(tok in err_s for tok in ("NOT_FOUND", "404", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")):
                     raise
         raise last_exc or RuntimeError("No Gemini vision model succeeded")
 
@@ -439,7 +446,7 @@ def _encode_images_openclip_batch(images: list[Image.Image]) -> list[list[float]
 
 
 def _encode_image_openclip_views(image: Image.Image, *, multi_view: bool = True) -> list[list[float]]:
-    """Return [primary_vec, hflip_vec] in one batched forward pass for left/right mirror invariance."""
+    """Return [full_vec, center_crop_vec, hflip_vec] in one batched forward pass for crop & flip invariance."""
     if not _openclip_available():
         return []
     from PIL import ImageOps
@@ -449,11 +456,8 @@ def _encode_image_openclip_views(image: Image.Image, *, multi_view: bool = True)
     if multi_view and min(rgb.size) >= 96:
         vecs = _encode_images_openclip_batch([rgb, ai.center_crop_image(rgb, 0.72), flipped])
         if len(vecs) < 3:
-            return []
-        f_vec, c_vec, flip_vec = vecs
-        arr = 0.76 * np.asarray(f_vec, dtype=np.float32) + 0.24 * np.asarray(c_vec, dtype=np.float32)
-        norm = float(np.linalg.norm(arr)) or 1.0
-        return [(arr / norm).tolist(), flip_vec]
+            return vecs
+        return vecs
     return _encode_images_openclip_batch([rgb, flipped])
 
 
@@ -896,15 +900,36 @@ def _pgvector_upsert(kind: str, docs: list[Any], embedding_fn) -> int:
     return added
 
 
-def _pgvector_count(kind: str) -> int:
+def _pgvector_counts() -> dict[str, int]:
     from sqlalchemy import func
     from .db import RagVector, SessionLocal
 
     db = SessionLocal()
     try:
-        return int(db.query(func.count(RagVector.id)).filter(RagVector.kind == kind).scalar() or 0)
+        rows = db.query(RagVector.kind, func.count(RagVector.id)).group_by(RagVector.kind).all()
+        return {str(k): int(c or 0) for k, c in rows}
     except Exception:
-        return 0
+        return {}
+    finally:
+        db.close()
+
+
+def _pgvector_parent_counts() -> tuple[int, int]:
+    from sqlalchemy import func
+    from .db import Model, RagParentDoc, SessionLocal
+
+    db = SessionLocal()
+    try:
+        total_docs = int(db.query(func.count(RagParentDoc.id)).scalar() or 0)
+        enriched = int(
+            db.query(func.count(Model.id))
+            .filter(Model.ai_metadata_json.isnot(None), Model.ai_metadata_json != "")
+            .scalar()
+            or 0
+        )
+        return total_docs, enriched
+    except Exception:
+        return 0, 0
     finally:
         db.close()
 
@@ -1017,6 +1042,7 @@ def _search_hot_matrix(
         return {}, {}
     mat = entry["matrix"]
     vecs = query_vec if isinstance(query_vec[0], (list, tuple)) else [query_vec]
+    view_weights = [1.0, 0.985, 0.97, 0.96] if len(vecs) >= 3 else [1.0, 0.97]
     q_rows = []
     for idx_v, v in enumerate(vecs):
         arr = np.asarray(v, dtype=np.float32)
@@ -1026,33 +1052,26 @@ def _search_hot_matrix(
         if qn == 0.0:
             continue
         arr = arr / qn
-        # Slight 0.97 factor on mirrored view so exact same orientation wins ties
-        if idx_v > 0:
-            arr = arr * 0.97
+        vw = view_weights[idx_v] if idx_v < len(view_weights) else 0.96
+        arr = arr * vw
         q_rows.append(arr)
     if not q_rows:
         return {}, {}
     q_mat = np.stack(q_rows, axis=0)  # (V, D)
     sims = np.max(mat @ q_mat.T, axis=1)
-    n = sims.shape[0]
-    top_n = min(n, max(k * 6, 48))
-    if top_n < n:
-        idx = np.argpartition(-sims, top_n - 1)[:top_n]
-        idx = idx[np.argsort(-sims[idx])]
-    else:
-        idx = np.argsort(-sims)
 
     best: dict[str, float] = {}
     best_photo: dict[str, dict[str, Any]] = {}
     metas = entry["metadatas"]
-    for i in idx:
-        meta = metas[int(i)] or {}
+    # Aggregate across ALL indexed vectors so no candidate gets zeroed out before multi-signal fusion.
+    for i, raw_sim in enumerate(sims.tolist()):
+        meta = metas[i] or {}
         doc_id = meta.get("doc_id")
         if not doc_id:
             continue
         if has_facet_filter and (not eligible_ids or doc_id not in eligible_ids):
             continue
-        sim = max(0.0, min(1.0, float(sims[int(i)])))
+        sim = max(0.0, min(1.0, float(raw_sim)))
         if doc_id not in best or sim > best[doc_id]:
             best[doc_id] = sim
             if meta.get("storage_path"):
@@ -1441,7 +1460,7 @@ def _rerank_hits_with_llm(
     query_image: Image.Image | None = None,
     query_text: str = "",
     query_metadata: dict[str, Any] | None = None,
-    top_n: int = 8,
+    top_n: int = 20,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     """Batch Vision LLM re-ranker & match explainer over candidate thumbnails."""
     gemini_key = _env("GEMINI_API_KEY")
@@ -1474,6 +1493,9 @@ def _rerank_hits_with_llm(
         "You are an expert Indian textile & embroidery buyer for Yindu Arts Ygr.\n"
         "Compare the QUERY against EVERY CANDIDATE image below (and any metadata if present).\n"
         "Always inspect the candidate photograph directly even when metadata fields are sparse.\n"
+        "Prioritize matching the primary subject/motif (e.g. bird vs dragonfly vs plain flower), silhouette/layout, "
+        "craft technique, and color palette — do NOT score a candidate high solely because it shares a plain fabric "
+        "background or generic floral fill when the main motif differs.\n"
         "Score EVERY candidate 0-100 for true design/craft/motif/color/border similarity to the query, "
         "and write a crisp 6-14 word visual reason explaining why it matches or differs.\n"
         f"Text query context: {q_desc or '(visual photo query only)'}\n\n"
@@ -1511,8 +1533,23 @@ def _rerank_hits_with_llm(
     )
 
     configured_model = _env("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite")
+    model_candidates = [configured_model] + [
+        m for m in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite") if m != configured_model
+    ]
+    last_exc: Exception | None = None
     try:
-        resp = _gemini_generate_json(configured_model, parts, temperature=0.1, minimal_thinking=True)
+        resp = None
+        for model_name in model_candidates:
+            try:
+                resp = _gemini_generate_json(model_name, parts, temperature=0.1, minimal_thinking=True)
+                break
+            except Exception as exc:
+                last_exc = exc
+                err_s = str(exc)
+                if not any(tok in err_s for tok in ("NOT_FOUND", "404", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")):
+                    raise
+        if resp is None:
+            raise last_exc or RuntimeError("No Gemini vision model succeeded")
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.text or "").strip())
         parsed = json.loads(text)
         rankings = parsed.get("rankings") if isinstance(parsed, dict) else []
@@ -2046,7 +2083,7 @@ def search_multivector(
         if vs is None:
             return {}, {}
         retriever = MultiVectorRetriever(vectorstore=vs, docstore=parent_store, id_key="doc_id")
-        fetch_k = max(top_k * 6, 48)
+        fetch_k = max(top_k * 25, 300)
         hits = retriever.vectorstore.similarity_search_with_score(q_str, k=fetch_k)
         best: dict[str, float] = {}
         best_photo: dict[str, dict[str, Any]] = {}
@@ -2232,12 +2269,41 @@ def search_multivector(
             except Exception as exc:
                 warnings.append(f"gemini-embedding-001 search skipped: {exc}")
 
+    exact_hash_ids: set[str] = set()
+    if image_bytes and not crop_box:
+        try:
+            from .db import Model as _Model, Photo as _Photo, SessionLocal as _SessionLocal
+
+            img_digest = hashlib.sha256(image_bytes).hexdigest()
+            _hdb = _SessionLocal()
+            try:
+                h_rows = (
+                    _hdb.query(_Model.model_no)
+                    .join(_Photo, _Photo.model_id == _Model.id)
+                    .filter(_Photo.image_sha256 == img_digest)
+                    .all()
+                )
+                exact_hash_ids = {str(r[0]) for r in h_rows if r and r[0]}
+            finally:
+                _hdb.close()
+        except Exception:
+            exact_hash_ids = set()
+
     # 5. Multi-signal RRF + Calibrated Weighted Fusion
-    base_weights = dict(SEARCH_PRESETS[chosen_preset])
+    has_visual_query = bool(pil_query_img is not None or query_dinov2_vecs)
+    is_image_only = has_visual_query and not query_text.strip()
+    preset_table = IMAGE_ONLY_PRESETS if is_image_only else SEARCH_PRESETS
+    base_weights = dict(preset_table[chosen_preset])
     if chosen_mode == "openclip":
-        base_weights = {"dinov2": 0.40 if dinov2_scores else 0.0, "openclip": 0.60, "metadata": 0.0, "lexical": 0.0}
+        base_weights = {"dinov2": 0.48 if dinov2_scores else 0.0, "openclip": 0.52, "metadata": 0.0, "lexical": 0.0}
     elif chosen_mode == "multivector_llm":
         base_weights = {"dinov2": 0.0, "openclip": 0.0, "metadata": 0.80, "lexical": 0.20}
+
+    for eid in exact_hash_ids:
+        if dinov2_scores or not openclip_scores:
+            dinov2_scores[eid] = 1.0
+        if openclip_scores:
+            openclip_scores[eid] = 1.0
 
     signals = {
         "dinov2": dinov2_scores,
@@ -2246,7 +2312,27 @@ def search_multivector(
         "lexical": lexical_scores,
     }
     active_signals = {k: v for k, v in signals.items() if v and base_weights.get(k, 0) > 0}
-    total_w = sum(base_weights[k] for k in active_signals) or 1.0
+
+    def _signal_stats(s_map: dict[str, float], min_sd: float) -> tuple[float, float] | None:
+        if len(s_map) < 8:
+            return None
+        arr = np.fromiter(s_map.values(), dtype=np.float32)
+        return float(arr.mean()), max(float(arr.std()), min_sd)
+
+    dino_stats = _signal_stats(dinov2_scores, 0.05)
+    clip_stats = _signal_stats(openclip_scores, 0.04)
+    meta_stats = _signal_stats(semantic_scores, 0.03)
+
+    def _calibrate_visual(raw: float, stats: tuple[float, float] | None) -> float:
+        if raw <= 0.0:
+            return 0.0
+        if stats is None:
+            return raw
+        if raw >= 0.93:
+            return raw
+        mu, sd = stats
+        cal = 0.58 + 0.11 * ((raw - mu) / sd)
+        return max(0.0, min(0.92, cal))
 
     rrf_ranks: dict[str, dict[str, int]] = {}
     for s_name, s_map in active_signals.items():
@@ -2254,39 +2340,116 @@ def search_multivector(
         rrf_ranks[s_name] = {doc_id: idx + 1 for idx, (doc_id, _) in enumerate(ordered)}
 
     all_ids = set().union(*[set(v.keys()) for v in active_signals.values()]) if active_signals else set()
+    all_ids |= exact_hash_ids
     if has_facet_filter and not all_ids and eligible_ids and not query_text.strip() and not image_bytes:
         all_ids = set(eligible_ids)
 
     fused: list[tuple[str, float, float, float, float, float]] = []
-    max_rrf_sum = sum((base_weights[s] / total_w) / 41.0 for s in active_signals) or 1.0
-    for doc_id in all_ids:
-        if has_facet_filter and doc_id not in eligible_ids:
-            continue
-        d_sc = dinov2_scores.get(doc_id, 0.0)
-        o_sc = openclip_scores.get(doc_id, 0.0)
-        m_sc = semantic_scores.get(doc_id, 0.0)
-        l_sc = lexical_scores.get(doc_id, 0.0)
+    if is_image_only and chosen_mode == "hybrid":
+        # Image-only search: fuse calibrated visual signals fairly so un-enriched models are never penalized,
+        # then apply metadata & lexical solely as a bounded positive tie-breaker when a model matches strongly.
+        vis_signals = {k: v for k, v in active_signals.items() if k in {"dinov2", "openclip"}}
+        if vis_signals:
+            vis_total_w = sum(base_weights[k] for k in vis_signals) or 1.0
+            max_vis_rrf = sum((base_weights[s] / vis_total_w) / 41.0 for s in vis_signals) or 1.0
+            meta_cap = base_weights.get("metadata", 0.06)
+            lex_cap = base_weights.get("lexical", 0.04)
+            meta_mu = meta_stats[0] if meta_stats else 0.76
+            meta_sd = meta_stats[1] if meta_stats else 0.03
+            for doc_id in all_ids:
+                if has_facet_filter and doc_id not in eligible_ids:
+                    continue
+                d_sc = dinov2_scores.get(doc_id, 0.0)
+                o_sc = openclip_scores.get(doc_id, 0.0)
+                m_sc = semantic_scores.get(doc_id, 0.0)
+                l_sc = lexical_scores.get(doc_id, 0.0)
 
-        weighted_sim = (
-            (base_weights["dinov2"] * d_sc if "dinov2" in active_signals else 0.0)
-            + (base_weights["openclip"] * o_sc if "openclip" in active_signals else 0.0)
-            + (base_weights["metadata"] * m_sc if "metadata" in active_signals else 0.0)
-            + (base_weights["lexical"] * l_sc if "lexical" in active_signals else 0.0)
-        ) / total_w
+                d_cal = _calibrate_visual(d_sc, dino_stats)
+                o_cal = _calibrate_visual(o_sc, clip_stats)
+                vis_weighted = (
+                    (base_weights["dinov2"] * d_cal if "dinov2" in vis_signals else 0.0)
+                    + (base_weights["openclip"] * o_cal if "openclip" in vis_signals else 0.0)
+                ) / vis_total_w
 
-        rrf_raw = sum(
-            (base_weights[s] / total_w) / (40.0 + rrf_ranks[s][doc_id])
-            for s in active_signals
-            if doc_id in rrf_ranks[s]
-        )
-        rrf_norm = rrf_raw / max_rrf_sum
-        combined = 0.80 * weighted_sim + 0.20 * rrf_norm
-        if combined < float(min_score or 0.0):
-            continue
-        fused.append((doc_id, combined, o_sc, m_sc, d_sc, l_sc))
+                vis_rrf = sum(
+                    (base_weights[s] / vis_total_w) / (40.0 + rrf_ranks[s][doc_id])
+                    for s in vis_signals
+                    if doc_id in rrf_ranks[s]
+                )
+                vis_rrf_norm = vis_rrf / max_vis_rrf
+                vis_combined = 0.85 * vis_weighted + 0.15 * vis_rrf_norm
+
+                # Positive-only centered bonus (0 when un-enriched or average, up to meta_cap+lex_cap for strong motif match)
+                m_bonus = 0.0
+                if m_sc > meta_mu and meta_cap > 0:
+                    m_bonus = min(meta_cap, meta_cap * max(0.0, (m_sc - meta_mu) / (2.5 * meta_sd)))
+                l_bonus = lex_cap * min(1.0, l_sc) if l_sc > 0 else 0.0
+
+                combined = min(1.0, vis_combined + m_bonus + l_bonus)
+                if doc_id in exact_hash_ids:
+                    combined = 1.0
+                if combined < float(min_score or 0.0):
+                    continue
+                fused.append((doc_id, combined, o_sc, m_sc, d_sc, l_sc))
+        else:
+            # Fallback if no visual signals were produced (e.g. browser DINOv2 timed out & no remote worker)
+            total_w = sum(base_weights[k] for k in active_signals) or 1.0
+            max_rrf_sum = sum((base_weights[s] / total_w) / 41.0 for s in active_signals) or 1.0
+            for doc_id in all_ids:
+                if has_facet_filter and doc_id not in eligible_ids:
+                    continue
+                m_sc = semantic_scores.get(doc_id, 0.0)
+                l_sc = lexical_scores.get(doc_id, 0.0)
+                weighted_sim = (
+                    (base_weights["metadata"] * m_sc if "metadata" in active_signals else 0.0)
+                    + (base_weights["lexical"] * l_sc if "lexical" in active_signals else 0.0)
+                ) / total_w
+                rrf_raw = sum(
+                    (base_weights[s] / total_w) / (40.0 + rrf_ranks[s][doc_id])
+                    for s in active_signals
+                    if doc_id in rrf_ranks[s]
+                )
+                combined = 0.80 * weighted_sim + 0.20 * (rrf_raw / max_rrf_sum)
+                if doc_id in exact_hash_ids:
+                    combined = 1.0
+                if combined < float(min_score or 0.0):
+                    continue
+                fused.append((doc_id, combined, 0.0, m_sc, 0.0, l_sc))
+    else:
+        total_w = sum(base_weights[k] for k in active_signals) or 1.0
+        max_rrf_sum = sum((base_weights[s] / total_w) / 41.0 for s in active_signals) or 1.0
+        for doc_id in all_ids:
+            if has_facet_filter and doc_id not in eligible_ids:
+                continue
+            d_sc = dinov2_scores.get(doc_id, 0.0)
+            o_sc = openclip_scores.get(doc_id, 0.0)
+            m_sc = semantic_scores.get(doc_id, 0.0)
+            l_sc = lexical_scores.get(doc_id, 0.0)
+
+            d_cal = _calibrate_visual(d_sc, dino_stats)
+            o_cal = _calibrate_visual(o_sc, clip_stats)
+            weighted_sim = (
+                (base_weights["dinov2"] * d_cal if "dinov2" in active_signals else 0.0)
+                + (base_weights["openclip"] * o_cal if "openclip" in active_signals else 0.0)
+                + (base_weights["metadata"] * m_sc if "metadata" in active_signals else 0.0)
+                + (base_weights["lexical"] * l_sc if "lexical" in active_signals else 0.0)
+            ) / total_w
+
+            rrf_raw = sum(
+                (base_weights[s] / total_w) / (40.0 + rrf_ranks[s][doc_id])
+                for s in active_signals
+                if doc_id in rrf_ranks[s]
+            )
+            rrf_norm = rrf_raw / max_rrf_sum
+            combined = 0.80 * weighted_sim + 0.20 * rrf_norm
+            if doc_id in exact_hash_ids:
+                combined = 1.0
+            if combined < float(min_score or 0.0):
+                continue
+            fused.append((doc_id, combined, o_sc, m_sc, d_sc, l_sc))
 
     fused.sort(key=lambda item: item[1], reverse=True)
-    candidate_pool = fused[: max(top_k, 8 if rerank else top_k)]
+    candidate_pool = fused[: max(top_k, 14 if rerank else top_k)]
 
     parent_docs = parent_store.mget([item[0] for item in candidate_pool]) if candidate_pool else []
     hits = []
@@ -2320,7 +2483,7 @@ def search_multivector(
     reranked = False
     t_rerank_start = time.perf_counter()
     if rerank and hits:
-        rerank_n = min(8, len(hits))
+        rerank_n = min(14, max(top_k, 12), len(hits))
         rerank_map, rr_warn = _rerank_hits_with_llm(
             storage_root,
             hits,
@@ -2339,7 +2502,9 @@ def search_multivector(
                 rr = rerank_map.get(h["model_no"])
                 if rr:
                     llm_s = rr["llm_score"]
-                    blended = 0.55 * llm_s + 0.45 * h["score"]
+                    blended = 0.60 * llm_s + 0.40 * h["score"]
+                    if h["model_no"] in exact_hash_ids:
+                        blended = max(blended, 0.98)
                     h["llm_score"] = round(llm_s, 4)
                     h["match_reason"] = rr["reason"]
                     h["score"] = round(blended, 6)
@@ -2396,7 +2561,6 @@ def warmup_models(storage_root: Path) -> None:
 def rag_status(storage_root: Path) -> dict[str, Any]:
     """Report configuration and indexed counts for pgvector, ChromaDB, FAISS, OpenCLIP, DINOv2, Gemini, and Grok."""
     store_type = _active_store_type()
-    parent_store = _load_parent_store()
     chroma_visual_count = 0
     chroma_dinov2_count = 0
     chroma_meta_count = 0
@@ -2405,13 +2569,30 @@ def rag_status(storage_root: Path) -> dict[str, Any]:
     pg_meta_count = 0
 
     if store_type == "pgvector":
-        pg_visual_count = _pgvector_count("visual")
-        pg_dinov2_count = _pgvector_count("dinov2")
-        pg_meta_count = _pgvector_count("metadata")
+        counts = _pgvector_counts()
+        pg_visual_count = counts.get("visual", 0)
+        pg_dinov2_count = counts.get("dinov2", 0)
+        pg_meta_count = counts.get("metadata", 0)
         chroma_visual_count = pg_visual_count
         chroma_dinov2_count = pg_dinov2_count
         chroma_meta_count = pg_meta_count
+        with _cache_lock:
+            cached_store = _docstore_cache.get("store") if _docstore_cache.get("path") == "pgvector" else None
+        if cached_store is not None:
+            parent_cached_count = len(cached_store.store)
+            enriched_models = sum(
+                1 for doc in cached_store.store.values()
+                if (getattr(doc, "metadata", {}) or {}).get("ai_metadata")
+            )
+        else:
+            parent_cached_count, enriched_models = _pgvector_parent_counts()
     else:
+        parent_store = _load_parent_store()
+        parent_cached_count = len(parent_store.store)
+        enriched_models = sum(
+            1 for doc in parent_store.store.values()
+            if (getattr(doc, "metadata", {}) or {}).get("ai_metadata")
+        )
         try:
             v_chroma = _open_vectorstore("chroma", "visual", _build_openclip_embeddings(storage_root))
             chroma_visual_count = v_chroma._collection.count() if v_chroma is not None else 0
@@ -2433,12 +2614,6 @@ def rag_status(storage_root: Path) -> dict[str, Any]:
     faiss_dinov2_ready = (_faiss_dir("dinov2") / "index.faiss").exists()
     faiss_meta_ready = (_faiss_dir("metadata") / "index.faiss").exists()
 
-    enriched_models = 0
-    for doc in parent_store.store.values():
-        ai_m = (getattr(doc, "metadata", {}) or {}).get("ai_metadata") or {}
-        if ai_m:
-            enriched_models += 1
-
     return {
         "vector_store": store_type,
         "remote_ai_worker_enabled": ai.is_remote_worker_enabled(),
@@ -2451,7 +2626,7 @@ def rag_status(storage_root: Path) -> dict[str, Any]:
         "dinov2_model": ai.DINOV2_MODEL,
         "gemini_api_key_set": bool(_env("GEMINI_API_KEY")),
         "xai_api_key_set": bool(_env("XAI_API_KEY")),
-        "parent_models_cached": len(parent_store.store),
+        "parent_models_cached": parent_cached_count,
         "enriched_models": enriched_models,
         "pgvector": {
             "visual_vectors": pg_visual_count,

@@ -300,6 +300,16 @@ def root() -> dict[str, Any]:
 
 
 @app.get("/health")
+def health_liveness() -> dict[str, Any]:
+    """Fast liveness probe for Render / container health checks (<5ms, zero DB blocking)."""
+    return {
+        "status": "ok",
+        "database": "postgresql+pgvector" if IS_POSTGRES else "sqlite",
+        "storage": storage_info(STORAGE_ROOT),
+        "ai": ai.engine_info(),
+    }
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     try:
@@ -706,7 +716,22 @@ async def search_image(
     try:
         with Image.open(io.BytesIO(data)) as image:
             image.load()
-            query_result = ai.embed_image(image.convert("RGB"))
+            rgb = image.convert("RGB")
+            query_views: list[list[float]] = []
+            if ai.AI_ENGINE != "openclip" and ai.server_vision_available():
+                try:
+                    query_views = ai.embed_dinov2_views(rgb, multi_view=True)
+                    query_result = {
+                        "vector": query_views[0],
+                        "engine": f"dinov2:{ai.DINOV2_MODEL}",
+                        "dim": len(query_views[0]),
+                    }
+                except Exception:
+                    query_result = ai.embed_image(rgb)
+                    query_views = [query_result["vector"]]
+            else:
+                query_result = ai.embed_image(rgb)
+                query_views = [query_result["vector"]]
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="Unsupported or corrupt search image") from exc
 
@@ -716,32 +741,44 @@ async def search_image(
 
     if IS_POSTGRES and Vector is not None and len(query_vector) == VECTOR_DIM and hasattr(Photo, "embedding"):
         try:
-            distance = Photo.embedding.cosine_distance(query_vector)
-            rows = (
-                db.query(Photo, distance.label("distance"))
-                .filter(Photo.embedding.isnot(None))
-                .order_by(distance)
-                .limit(max(top_k * 5, 50))
-                .all()
-            )
-            for photo, dist in rows:
-                candidates.append((max(0.0, min(1.0, 1.0 - float(dist))), photo))
-            if rows:
+            view_weights = [1.0, 0.985, 0.97] if len(query_views) >= 3 else [1.0, 0.97]
+            best_by_id: dict[int, tuple[float, Photo]] = {}
+            for qv, vw in zip(query_views, view_weights):
+                if len(qv) != VECTOR_DIM:
+                    continue
+                distance = Photo.embedding.cosine_distance(qv)
+                rows = (
+                    db.query(Photo, distance.label("distance"))
+                    .filter(Photo.embedding.isnot(None))
+                    .order_by(distance)
+                    .limit(max(top_k * 5, 50))
+                    .all()
+                )
+                for photo, dist in rows:
+                    sc = max(0.0, min(1.0, (1.0 - float(dist)) * vw))
+                    cur = best_by_id.get(photo.id)
+                    if cur is None or sc > cur[0]:
+                        best_by_id[photo.id] = (sc, photo)
+            if best_by_id:
+                candidates = sorted(best_by_id.values(), key=lambda item: item[0], reverse=True)
                 backend = "pgvector"
         except Exception:
             db.rollback()
             candidates = []
 
     if not candidates:
+        view_weights = [1.0, 0.985, 0.97] if len(query_views) >= 3 else [1.0, 0.97]
         rows = db.query(Photo).filter(Photo.embedding_json != "").all()
         for photo in rows:
             try:
                 vector = json.loads(photo.embedding_json or "[]")
             except Exception:
                 continue
-            if len(vector) != len(query_vector):
-                continue
-            candidates.append((max(0.0, ai.cosine(query_vector, vector)), photo))
+            best_sc = 0.0
+            for qv, vw in zip(query_views, view_weights):
+                if len(vector) == len(qv):
+                    best_sc = max(best_sc, ai.cosine(qv, vector) * vw)
+            candidates.append((max(0.0, best_sc), photo))
         candidates.sort(key=lambda item: item[0], reverse=True)
 
     model_ids = {photo.model_id for _, photo in candidates}
@@ -919,7 +956,7 @@ async def search_rag(
             if isinstance(parsed_vecs, list) and parsed_vecs:
                 valid = [
                     [float(x) for x in row]
-                    for row in parsed_vecs[:2]
+                    for row in parsed_vecs[:4]
                     if isinstance(row, list) and len(row) == VECTOR_DIM
                 ]
                 if valid:

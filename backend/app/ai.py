@@ -223,15 +223,14 @@ def _dinov2_embed(image):
 
 
 def embed_dinov2_views(image, *, multi_view=True):
-    """Return [primary_vec, hflip_vec] in a single batched forward pass for mirror/flip-invariant shape search."""
+    """Return [full_vec, center_crop_vec, hflip_vec] in one batched pass for crop & flip invariance."""
     from PIL import ImageOps
 
     rgb = image.convert("RGB")
     flipped = ImageOps.mirror(rgb)
     if multi_view and min(rgb.size) >= 96:
         full_vec, center_vec, flip_vec = embed_dinov2_batch([rgb, center_crop_image(rgb, 0.72), flipped])
-        primary = _blend_norm([full_vec, center_vec], [0.76, 0.24])
-        return [primary, flip_vec]
+        return [full_vec, center_vec, flip_vec]
     full_vec, flip_vec = embed_dinov2_batch([rgb, flipped])
     return [full_vec, flip_vec]
 

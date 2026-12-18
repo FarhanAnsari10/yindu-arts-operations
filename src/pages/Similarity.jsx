@@ -45,6 +45,7 @@ import {
   apiRagStartIndexJob,
   apiRagStatus,
   apiRagStopIndexJob,
+  fetchImageBlobCached,
 } from '../lib/api.js'
 import { CATEGORIES } from '../lib/seed.js'
 import { fmtINR, useStore } from '../lib/store.jsx'
@@ -100,7 +101,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   const [maxCost, setMaxCost] = useState('')
   const [minMatchPct, setMinMatchPct] = useState(0)
   const [smartQuery, setSmartQuery] = useState(true)
-  const [rerank, setRerank] = useState(false)
+  const [rerank, setRerank] = useState(true)
 
   const [topK, setTopK] = useState(12)
   const [allPhotos, setAllPhotos] = useState(true)
@@ -352,23 +353,41 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       if (!querySrc && !queryFile && !activeText.trim() && !hasFilters) {
         return showToast('Upload a photo, type a description, or pick a filter to search.')
       }
-      setBusy(
-        wantRerank && ragInfo?.gemini_api_key_set
-          ? 'Comparing & ranking top matches with Vision AI…'
-          : 'Searching catalogue…',
-      )
+      let liveRagInfo = ragInfo
+      if (!liveRagInfo) {
+        try {
+          liveRagInfo = await apiRagStatus()
+          if (liveRagInfo) setRagInfo(liveRagInfo)
+        } catch {
+          /* ignore */
+        }
+      }
+      const liveServerVision = liveRagInfo ? liveRagInfo.server_vision_available !== false : true
+      const canRerank = Boolean(wantRerank && liveRagInfo?.gemini_api_key_set)
+      setBusy(canRerank ? 'Comparing & ranking top matches with Vision AI…' : 'Searching catalogue…')
       setResults(null)
       setQueryMeta(null)
       setQueryAnalysis(null)
       setSearchTiming(null)
       setWasReranked(false)
+      let tempBlobUrl = ''
       try {
         let dinov2Vecs = null
         let dinov2Err = ''
-        if (!serverVisionAvailable && querySrc && ragMode !== 'multivector_llm') {
+        if (!liveServerVision && querySrc && ragMode !== 'multivector_llm') {
           setProgressText('Computing visual DINOv2 signature (first load may take ~15s)…')
-          const croppedSrc = await getCroppedQuerySrc(querySrc, cropBox)
-          dinov2Vecs = await embedQueryDinov2Views(croppedSrc, 35000)
+          let localQuerySrc = querySrc
+          if (!queryFile && !querySrc.startsWith('data:') && !querySrc.startsWith('blob:')) {
+            try {
+              const blob = await fetchImageBlobCached(querySrc)
+              tempBlobUrl = URL.createObjectURL(blob)
+              localQuerySrc = tempBlobUrl
+            } catch {
+              localQuerySrc = querySrc
+            }
+          }
+          const croppedSrc = await getCroppedQuerySrc(localQuerySrc, cropBox)
+          dinov2Vecs = await embedQueryDinov2Views(croppedSrc, 35000, !cropBox)
           if (!dinov2Vecs) dinov2Err = getDinov2Status().error || 'DINOv2 model unavailable'
           setProgressText('')
         }
@@ -387,7 +406,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
           minScore: Number(minMatchPct || 0) / 100,
           crop: cropBox,
           smartQuery,
-          rerank: wantRerank && Boolean(ragInfo?.gemini_api_key_set),
+          rerank: canRerank,
           sourceModelNo: queryFile ? '' : pickModelNo,
           topK: Number(topK),
           dinov2Vecs,
@@ -423,6 +442,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       } catch (err) {
         showToast(`Search failed: ${err?.message || err}`)
       } finally {
+        if (tempBlobUrl) URL.revokeObjectURL(tempBlobUrl)
         setBusy('')
       }
       return
