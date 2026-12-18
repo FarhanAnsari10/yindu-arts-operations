@@ -87,6 +87,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   const [querySrc, setQuerySrc] = useState('')
   const [queryLabel, setQueryLabel] = useState('')
   const [pickModelNo, setPickModelNo] = useState('')
+  const [excludeSourceMatch, setExcludeSourceMatch] = useState(false)
 
   // Crop / Region-of-Interest (ROI)
   const [cropMode, setCropMode] = useState(false)
@@ -289,6 +290,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       setQuerySrc(m.photos[0])
       setQueryLabel(`${m.modelNo} — ${m.name}`)
       setPickModelNo(m.modelNo)
+      setExcludeSourceMatch(true)
       setCropBox(null)
       setCropMode(false)
       setResults(null)
@@ -506,8 +508,8 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
           smartQuery,
           rerank: canRerank,
           sourceModelNo: queryFile ? '' : pickModelNo,
-          excludeModelNo: queryFile ? '' : pickModelNo,
-          excludeQueryImage: true,
+          excludeModelNo: excludeSourceMatch && pickModelNo ? pickModelNo : '',
+          excludeQueryImage: Boolean(excludeSourceMatch),
           topK: Number(topK),
           dinov2Vecs,
         })
@@ -570,7 +572,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
           setBusy('')
           return
         }
-        if (p.src === querySrc || (pickModelNo && p.model?.modelNo === pickModelNo)) continue
+        if (excludeSourceMatch && (p.src === querySrc || (pickModelNo && p.model?.modelNo === pickModelNo))) continue
         i++
         if (!embeddingExists(p.src, am?.id)) {
           await embedImage(p.src, am?.id)
@@ -609,6 +611,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       setQuerySrc(url)
       setQueryLabel(f.name)
       setPickModelNo('')
+      setExcludeSourceMatch(false)
       setCropBox(null)
       setCropMode(false)
       setResults(null)
@@ -633,6 +636,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
     if (m) {
       setQuerySrc(m.photos[0])
       setQueryLabel(`${m.modelNo} — ${m.name}`)
+      setExcludeSourceMatch(true)
       setResults(null)
       setQueryMeta(null)
       setQueryAnalysis(null)
@@ -924,6 +928,15 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                     Drag a box around the motif or border you want to match.
                   </p>
                 )}
+                <label className="mt-2.5 flex cursor-pointer items-center gap-2 text-[11.5px] text-slate-600">
+                  <input
+                    type="checkbox"
+                    className="inp-check"
+                    checked={excludeSourceMatch}
+                    onChange={(e) => setExcludeSourceMatch(e.target.checked)}
+                  />
+                  Exclude exact query photo / source model from results
+                </label>
               </div>
             ) : (
               <div

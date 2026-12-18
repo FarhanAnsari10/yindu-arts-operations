@@ -423,6 +423,79 @@ class ErpFeaturesTests(unittest.TestCase):
         self.assertEqual(data["items"][0]["model_no"], "M-RENAMED-99")
         self.assertIn("has_more", data)
 
+    def test_07_newly_added_model_immediately_searchable_in_ai_search(self) -> None:
+        fresh_img = _png_bytes((55, 195, 130))
+        with (
+            patch.object(ai, "has_local_vision", return_value=False),
+            patch.object(rag, "_openclip_available", return_value=False),
+        ):
+            r_new = self.client.post(
+                "/api/models",
+                headers=self.owner_headers,
+                data={
+                    "model_no": "YN-BRANDNEW-1",
+                    "name": "Emerald Lotus Zardozi Patch",
+                    "category": "Zardozi",
+                    "dinov2_vecs_json": json.dumps([_unit_vec(384, 7)]),
+                },
+                files=[("photos", ("lotus.png", fresh_img, "image/png"))],
+            )
+            self.assertEqual(r_new.status_code, 201, r_new.text)
+
+            # 1) Default AI photo search (exclude_query_image=false) finds the newly created model #1
+            r_img = self.client.post(
+                "/api/rag/search",
+                headers=self.emp_headers,
+                data={
+                    "vector_store": "pgvector",
+                    "mode": "hybrid",
+                    "top_k": "10",
+                    "dinov2_vecs_json": json.dumps([_unit_vec(384, 7)]),
+                },
+                files={"file": ("lotus.png", fresh_img, "image/png")},
+            )
+            self.assertEqual(r_img.status_code, 200, r_img.text)
+            img_nos = [h["model"]["model_no"] for h in r_img.json()["results"]]
+            self.assertIn("YN-BRANDNEW-1", img_nos)
+            self.assertEqual(img_nos[0], "YN-BRANDNEW-1")
+
+            # 2) AI text search by design name & model number finds it immediately
+            r_name = self.client.post(
+                "/api/rag/search",
+                headers=self.emp_headers,
+                data={"vector_store": "pgvector", "mode": "hybrid", "query": "Emerald Lotus Zardozi Patch", "top_k": "10"},
+            )
+            self.assertEqual(r_name.status_code, 200, r_name.text)
+            self.assertEqual(r_name.json()["results"][0]["model"]["model_no"], "YN-BRANDNEW-1")
+
+            r_no = self.client.post(
+                "/api/rag/search",
+                headers=self.emp_headers,
+                data={"vector_store": "pgvector", "mode": "hybrid", "query": "YN-BRANDNEW-1", "top_k": "10"},
+            )
+            self.assertEqual(r_no.status_code, 200, r_no.text)
+            self.assertEqual(r_no.json()["results"][0]["model"]["model_no"], "YN-BRANDNEW-1")
+
+            # 3) Even when background_embed=true, model is immediately searchable by text/model_no
+            r_bg = self.client.post(
+                "/api/models",
+                headers=self.owner_headers,
+                data={
+                    "model_no": "YN-BG-77",
+                    "name": "Silver Paisley Velvet Motif",
+                    "background_embed": "true",
+                },
+                files=[("photos", ("paisley.png", _png_bytes((200, 200, 210)), "image/png"))],
+            )
+            self.assertEqual(r_bg.status_code, 201, r_bg.text)
+            r_bg_s = self.client.post(
+                "/api/rag/search",
+                headers=self.emp_headers,
+                data={"vector_store": "pgvector", "mode": "hybrid", "query": "Silver Paisley Velvet Motif", "top_k": "10"},
+            )
+            self.assertEqual(r_bg_s.status_code, 200, r_bg_s.text)
+            self.assertEqual(r_bg_s.json()["results"][0]["model"]["model_no"], "YN-BG-77")
+
 
 if __name__ == "__main__":
     unittest.main()

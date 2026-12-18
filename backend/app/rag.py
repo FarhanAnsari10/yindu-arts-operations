@@ -1634,6 +1634,25 @@ def _rerank_hits_with_llm(
         return {}, f"AI re-ranker skipped: {exc}"
 
 
+def upsert_parent_docs(models_with_photos: list[tuple[Any, list[Any]]]) -> None:
+    """Immediately add/update parent docstore entries so newly created/edited models are searchable via text & filters at once."""
+    if not models_with_photos:
+        return
+    parent_store = _load_parent_store()
+    pairs = []
+    for model, photos in models_with_photos:
+        ai_meta: dict[str, Any] = {}
+        if getattr(model, "ai_metadata_json", ""):
+            try:
+                ai_meta = json.loads(model.ai_metadata_json or "{}")
+            except Exception:
+                ai_meta = {}
+        pairs.append((model.model_no, _model_parent_doc(model, photos, ai_meta)))
+    if pairs:
+        parent_store.mset(pairs)
+        _save_parent_store(parent_store, doc_ids=[doc_id for doc_id, _ in pairs])
+
+
 def index_models_rag(
     models_with_photos: list[tuple[Any, list[Any]]],
     storage_root: Path,
@@ -1819,10 +1838,8 @@ def index_models_rag(
             errors.append({"model_no": "*", "stage": "gemini_metadata_embedding", "error": str(exc)})
 
     _invalidate_store_caches(store_type, "visual")
-    if dinov2_added:
-        _invalidate_store_caches(store_type, "dinov2")
-    if meta_added:
-        _invalidate_store_caches(store_type, "metadata")
+    _invalidate_store_caches(store_type, "dinov2")
+    _invalidate_store_caches(store_type, "metadata")
 
     return {
         "vector_store": store_type,
@@ -2782,6 +2799,7 @@ def search_multivector(
                     continue
                 fused.append((doc_id, combined, 0.0, m_sc, 0.0, l_sc))
     else:
+        q_text_low = (query_text or "").strip().lower()
         total_w = sum(base_weights[k] for k in active_signals) or 1.0
         max_rrf_sum = sum((base_weights[s] / total_w) / 41.0 for s in active_signals) or 1.0
         for doc_id in all_ids:
@@ -2808,6 +2826,11 @@ def search_multivector(
             )
             rrf_norm = rrf_raw / max_rrf_sum
             combined = 0.80 * weighted_sim + 0.20 * rrf_norm
+            if not has_visual_query and q_text_low:
+                if q_text_low == doc_id.lower():
+                    combined = max(combined, 0.99)
+                elif l_sc >= 0.95:
+                    combined = max(combined, 0.88)
             if doc_id in exact_hash_ids:
                 combined = 1.0
             if combined < float(min_score or 0.0):

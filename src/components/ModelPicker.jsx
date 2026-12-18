@@ -21,6 +21,7 @@ export function AiImageSearchModal({
   const [queryLabel, setQueryLabel] = useState('')
   const [srcModelNo, setSrcModelNo] = useState(excludeModelNo || '')
   const [srcPhotoId, setSrcPhotoId] = useState(null)
+  const [excludeExactMatch, setExcludeExactMatch] = useState(Boolean(excludeModelNo))
   const [textHint, setTextHint] = useState('')
   const [searching, setSearching] = useState(false)
   const [results, setResults] = useState(null)
@@ -71,7 +72,8 @@ export function AiImageSearchModal({
       setQueryLabel(f.name)
       setSrcModelNo(excludeModelNo || '')
       setSrcPhotoId(null)
-      await runVisualSearch({ file: f, src: url, modelNo: excludeModelNo || '', photoId: null })
+      setExcludeExactMatch(Boolean(excludeModelNo))
+      await runVisualSearch({ file: f, src: url, modelNo: excludeModelNo || '', photoId: null, exclExact: Boolean(excludeModelNo) })
     } catch {
       showToast('Could not read uploaded image.')
     }
@@ -85,8 +87,9 @@ export function AiImageSearchModal({
     setQueryLabel(`${m.modelNo} — ${m.name}`)
     setSrcModelNo(m.modelNo)
     setSrcPhotoId(pid)
+    setExcludeExactMatch(true)
     setTab('upload')
-    await runVisualSearch({ file: null, src, modelNo: m.modelNo, photoId: pid })
+    await runVisualSearch({ file: null, src, modelNo: m.modelNo, photoId: pid, exclExact: true })
   }
 
   const runVisualSearch = async ({
@@ -95,6 +98,7 @@ export function AiImageSearchModal({
     modelNo = srcModelNo || excludeModelNo,
     photoId = srcPhotoId,
     qText = textHint,
+    exclExact = excludeExactMatch,
   } = {}) => {
     if (!file && !src && !qText.trim()) {
       showToast('Upload or select an image first.')
@@ -130,13 +134,13 @@ export function AiImageSearchModal({
           rerank: false,
           sourceModelNo: modelNo || '',
           topK: 16,
-          excludeModelNo: modelNo || excludeModelNo || '',
-          excludePhotoId: photoId,
-          excludeQueryImage: true,
+          excludeModelNo: exclExact ? (modelNo || excludeModelNo || '') : excludeModelNo || '',
+          excludePhotoId: exclExact ? photoId : null,
+          excludeQueryImage: Boolean(exclExact),
           dinov2Vecs,
         })
         const hits = (res.results || [])
-          .filter((item) => (!modelNo || item.model?.modelNo !== modelNo) && (!photoId || item.matched_photo_id !== photoId))
+          .filter((item) => (!exclExact || ((!modelNo || item.model?.modelNo !== modelNo) && (!photoId || item.matched_photo_id !== photoId))) && (!excludeModelNo || item.model?.modelNo !== excludeModelNo))
           .slice(0, 12)
         setResults(hits)
         setTimingMs(res.timing_ms?.total ?? Math.round(performance.now() - t0))
@@ -294,6 +298,15 @@ export function AiImageSearchModal({
                   {searching ? 'Searching…' : 'Search Similar'}
                 </button>
               </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-[11.5px] text-slate-600">
+                <input
+                  type="checkbox"
+                  className="inp-check"
+                  checked={excludeExactMatch}
+                  onChange={(e) => setExcludeExactMatch(e.target.checked)}
+                />
+                Exclude exact uploaded/source image from results (only show other similar models)
+              </label>
 
               {searching ? (
                 <div className="flex h-52 items-center justify-center rounded-2xl border border-slate-200 bg-slate-50 text-[13px] text-slate-600">

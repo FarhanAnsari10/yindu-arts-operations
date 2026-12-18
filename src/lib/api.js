@@ -570,7 +570,7 @@ export async function apiSearchImage({
   sameThreshold = 0.9,
   excludeModelNo = '',
   excludePhotoId = null,
-  excludeQueryImage = true,
+  excludeQueryImage = false,
 }) {
   let blob = file
   if (!blob && imageUrl) {
@@ -701,7 +701,7 @@ export async function apiRagSearch({
   topK = 12,
   excludeModelNo = '',
   excludePhotoId = null,
-  excludeQueryImage = true,
+  excludeQueryImage = false,
   dinov2Vecs = null,
 }) {
   let blob = file

@@ -486,11 +486,13 @@ async def create_model(
             if client_items:
                 rag.upsert_dinov2_vectors(client_items, STORAGE_ROOT, db_session=db)
             if background_embed and rows:
+                rag.upsert_parent_docs([(model, rows)])
                 rag.enqueue_model_index([model.id], STORAGE_ROOT)
             else:
                 rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db)
-        except Exception:
-            pass
+        except Exception as exc:
+            import sys
+            print(f"[rag] index on create_model({model.model_no}) warning: {exc}", file=sys.stderr)
     return {"model": model_dict(model, rows), "qr_payload": qr_payload(model), "background_embedding": bool(background_embed and EMBED_ON_UPLOAD)}
 
 
@@ -1026,6 +1028,7 @@ async def add_model_photos(
             if client_items:
                 rag.upsert_dinov2_vectors(client_items, STORAGE_ROOT, db_session=db)
             if background_embed:
+                rag.upsert_parent_docs([(model, all_rows)])
                 rag.enqueue_model_index([model.id], STORAGE_ROOT)
             else:
                 rag.index_models_rag([(model, all_rows)], STORAGE_ROOT, db_session=db)
@@ -1102,7 +1105,7 @@ async def search_image(
     top_k: int = Form(12),
     exclude_model_no: str | None = Form(None),
     exclude_photo_id: int | None = Form(None),
-    exclude_query_image: bool = Form(True),
+    exclude_query_image: bool = Form(False),
     same_threshold: float = Form(0.90),
     group_by_model: bool = Form(True),
     db: Session = Depends(get_db),
@@ -1489,6 +1492,7 @@ async def search_rag(
                 "llm_score": h.get("llm_score"),
                 "match_reason": h.get("match_reason", ""),
                 "matched_attrs": h.get("matched_attrs", []),
+                "matched_photo_id": h.get("matched_photo_id"),
                 "matched_photo_url": matched_photo_url,
             }
         )
