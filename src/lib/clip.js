@@ -27,8 +27,13 @@ export async function loadClipEngine(opts = {}) {
   if (loadPromise && !opts.forceModelId) return loadPromise
   loadPromise = (async () => {
     const { pipeline, env } = await import('@huggingface/transformers')
-    // Single-threaded WASM: runs in any browser/host without COOP/COEP cross-origin isolation.
-    try { if (env?.backends?.onnx?.wasm) env.backends.onnx.wasm.numThreads = 1 } catch { /* defaults apply */ }
+    // Use multi-threaded WASM when COOP/COEP cross-origin isolation is active (2-4x faster); otherwise single-threaded.
+    try {
+      if (env?.backends?.onnx?.wasm) {
+        const cores = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency || 2) : 2
+        env.backends.onnx.wasm.numThreads = globalThis.crossOriginIsolated ? Math.min(4, Math.max(1, cores)) : 1
+      }
+    } catch { /* defaults apply */ }
     const order = opts.forceModelId
       ? [...ENGINE_MODELS.filter((m) => m.id === opts.forceModelId), ...ENGINE_MODELS.filter((m) => m.id !== opts.forceModelId)]
       : ENGINE_MODELS
@@ -122,7 +127,12 @@ export async function loadQueryDinov2() {
   _dinov2Loading = (async () => {
     const { pipeline, env, RawImage } = await import('@huggingface/transformers')
     _dinov2RawImage = RawImage
-    try { if (env?.backends?.onnx?.wasm) env.backends.onnx.wasm.numThreads = 1 } catch { /* defaults apply */ }
+    try {
+      if (env?.backends?.onnx?.wasm) {
+        const cores = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency || 2) : 2
+        env.backends.onnx.wasm.numThreads = globalThis.crossOriginIsolated ? Math.min(4, Math.max(1, cores)) : 1
+      }
+    } catch { /* defaults apply */ }
     const candidates = [
       ['Xenova/dinov2-small', { dtype: 'q8' }],
       ['Xenova/dinov2-small', {}],
@@ -183,49 +193,81 @@ async function imageToCanvas(src, flipHorizontal = false, maxSide = 512, cropRat
   })
 }
 
-/** Embed the query image (+ center crop + horizontal flip) via browser DINOv2 for fast server pgvector lookup. */
+const _dinov2QueryCache = new Map()
+const _dinov2InFlight = new Map()
+
+/** Embed the query image (+ horizontal flip, plus center crop for wide/tall photos) via browser DINOv2 with caching. */
 export async function embedQueryDinov2Views(src, timeoutMs = 35000, multiView = true) {
   if (!src) return null
-  try {
-    const extractor = await Promise.race([
-      loadQueryDinov2(),
+  const cacheKey = `${hashKey(src)}::${multiView ? 'mv' : 'crop'}`
+  if (_dinov2QueryCache.has(cacheKey)) return _dinov2QueryCache.get(cacheKey)
+  if (_dinov2InFlight.has(cacheKey)) {
+    return Promise.race([
+      _dinov2InFlight.get(cacheKey),
       new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
     ])
-    if (!extractor) {
-      if (_dinov2Status.status !== 'error') {
-        _dinov2Status = { status: 'error', error: 'Timed out downloading DINOv2' }
-      }
-      return null
-    }
-    const runCanvas = async (canvas) => {
-      if (!canvas) return null
-      const input = _dinov2RawImage?.fromCanvas ? _dinov2RawImage.fromCanvas(canvas) : canvas.toDataURL('image/jpeg', 0.92)
-      const out = await Promise.race([
-        extractor(input),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('DINOv2 query timeout')), timeoutMs)),
-      ])
-      const raw = Array.from(out?.data || []).slice(0, 384)
-      if (raw.length !== 384) return null
-      const norm = Math.sqrt(raw.reduce((s, v) => s + v * v, 0)) || 1
-      return raw.map((v) => Math.round((v / norm) * 1e6) / 1e6)
-    }
-    const primaryCanvas = await imageToCanvas(src, false, 512, 1.0)
-    const primary = await runCanvas(primaryCanvas)
-    if (!primary) return null
-    const views = [primary]
-    if (multiView && primaryCanvas && Math.min(primaryCanvas.width, primaryCanvas.height) >= 96) {
-      const centerCanvas = await imageToCanvas(src, false, 512, 0.72)
-      const center = await runCanvas(centerCanvas).catch(() => null)
-      if (center) views.push(center)
-    }
-    const flipCanvas = await imageToCanvas(src, true, 512, 1.0)
-    const flipped = await runCanvas(flipCanvas).catch(() => null)
-    if (flipped) views.push(flipped)
-    return views
-  } catch (e) {
-    _dinov2Status = { status: 'error', error: String(e?.message || e) }
-    return null
   }
+
+  const work = (async () => {
+    try {
+      const extractor = await Promise.race([
+        loadQueryDinov2(),
+        new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      ])
+      if (!extractor) {
+        if (_dinov2Status.status !== 'error') {
+          _dinov2Status = { status: 'error', error: 'Timed out downloading DINOv2' }
+        }
+        return null
+      }
+      const runCanvas = async (canvas) => {
+        if (!canvas) return null
+        const input = _dinov2RawImage?.fromCanvas ? _dinov2RawImage.fromCanvas(canvas) : canvas.toDataURL('image/jpeg', 0.90)
+        const out = await Promise.race([
+          extractor(input),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('DINOv2 query timeout')), timeoutMs)),
+        ])
+        const raw = Array.from(out?.data || []).slice(0, 384)
+        if (raw.length !== 384) return null
+        const norm = Math.sqrt(raw.reduce((s, v) => s + v * v, 0)) || 1
+        return raw.map((v) => Math.round((v / norm) * 1e6) / 1e6)
+      }
+      const primaryCanvas = await imageToCanvas(src, false, 256, 1.0)
+      const primary = await runCanvas(primaryCanvas)
+      if (!primary) return null
+      const views = [primary]
+      if (multiView && primaryCanvas) {
+        const aspect = Math.max(primaryCanvas.width, primaryCanvas.height) / Math.max(1, Math.min(primaryCanvas.width, primaryCanvas.height))
+        if (aspect > 1.45 && Math.min(primaryCanvas.width, primaryCanvas.height) >= 96) {
+          const centerCanvas = await imageToCanvas(src, false, 256, 0.72)
+          const center = await runCanvas(centerCanvas).catch(() => null)
+          if (center) views.push(center)
+        }
+      }
+      const flipCanvas = await imageToCanvas(src, true, 256, 1.0)
+      const flipped = await runCanvas(flipCanvas).catch(() => null)
+      if (flipped) views.push(flipped)
+      if (_dinov2QueryCache.size >= 16) {
+        const firstKey = _dinov2QueryCache.keys().next().value
+        _dinov2QueryCache.delete(firstKey)
+      }
+      _dinov2QueryCache.set(cacheKey, views)
+      return views
+    } catch (e) {
+      _dinov2Status = { status: 'error', error: String(e?.message || e) }
+      return null
+    } finally {
+      _dinov2InFlight.delete(cacheKey)
+    }
+  })()
+
+  _dinov2InFlight.set(cacheKey, work)
+  return work
+}
+
+export function warmQueryDinov2(src, multiView = true) {
+  if (!src) return
+  embedQueryDinov2Views(src, 35000, multiView).catch(() => {})
 }
 
 /** Cosine similarity. Vectors are L2-normalized, so this is a dot product in [-1, 1]. Dims must match. */

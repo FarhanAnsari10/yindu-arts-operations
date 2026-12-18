@@ -223,14 +223,17 @@ def _dinov2_embed(image):
 
 
 def embed_dinov2_views(image, *, multi_view=True):
-    """Return [full_vec, center_crop_vec, hflip_vec] in one batched pass for crop & flip invariance."""
+    """Return [full_vec, center_crop_vec, hflip_vec, rot180_vec] in one batched pass for crop, flip & rotation invariance."""
     from PIL import ImageOps
 
     rgb = image.convert("RGB")
     flipped = ImageOps.mirror(rgb)
     if multi_view and min(rgb.size) >= 96:
-        full_vec, center_vec, flip_vec = embed_dinov2_batch([rgb, center_crop_image(rgb, 0.72), flipped])
-        return [full_vec, center_vec, flip_vec]
+        rot180 = rgb.rotate(180)
+        full_vec, center_vec, flip_vec, rot_vec = embed_dinov2_batch(
+            [rgb, center_crop_image(rgb, 0.72), flipped, rot180]
+        )
+        return [full_vec, center_vec, flip_vec, rot_vec]
     full_vec, flip_vec = embed_dinov2_batch([rgb, flipped])
     return [full_vec, flip_vec]
 

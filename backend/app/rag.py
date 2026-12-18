@@ -187,10 +187,10 @@ def _get_genai_client():
             from google import genai
             from google.genai import types
 
-            # Fail fast on transient 503/429 spikes so model fallback runs well under Render's proxy timeout.
+            # Fail fast on transient 503/429/timeouts so our model fallback switches immediately.
             http_opts = types.HttpOptions(
-                timeout=20_000,
-                retry_options=types.HttpRetryOptions(attempts=2, initial_delay=0.5, max_delay=2.0),
+                timeout=12_000,
+                retry_options=types.HttpRetryOptions(attempts=1),
             )
             _genai_client_singleton = genai.Client(api_key=gemini_key, http_options=http_opts)
     return _genai_client_singleton
@@ -343,14 +343,14 @@ def extract_image_metadata(raw_bytes: bytes, provider: str | None = None) -> dic
     if cached is not None:
         return dict(cached)
 
-    b64, jpeg_bytes = _image_bytes_to_jpeg_b64(raw_bytes, max_side=640)
+    b64, jpeg_bytes = _image_bytes_to_jpeg_b64(raw_bytes, max_side=384)
 
     if chosen == "gemini":
         if not gemini_key:
             raise ValueError("GEMINI_API_KEY is not set in backend/.env")
         configured_model = _env("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite")
         candidates = [configured_model] + [
-            m for m in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite") if m != configured_model
+            m for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash") if m != configured_model
         ]
         from google.genai import types
 
@@ -372,8 +372,8 @@ def extract_image_metadata(raw_bytes: bytes, provider: str | None = None) -> dic
                 return out
             except Exception as exc:
                 last_exc = exc
-                err_s = str(exc)
-                if not any(tok in err_s for tok in ("NOT_FOUND", "404", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")):
+                err_s = str(exc).upper()
+                if not any(tok in err_s for tok in ("NOT_FOUND", "404", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "TIMEOUT", "DEADLINE")):
                     raise
         raise last_exc or RuntimeError("No Gemini vision model succeeded")
 
@@ -452,7 +452,7 @@ def _encode_images_openclip_batch(images: list[Image.Image]) -> list[list[float]
 
 
 def _encode_image_openclip_views(image: Image.Image, *, multi_view: bool = True) -> list[list[float]]:
-    """Return [full_vec, center_crop_vec, hflip_vec] in one batched forward pass for crop & flip invariance."""
+    """Return [full_vec, center_crop_vec, hflip_vec, rot180_vec] in one batched forward pass."""
     if not _openclip_available():
         return []
     from PIL import ImageOps
@@ -460,9 +460,7 @@ def _encode_image_openclip_views(image: Image.Image, *, multi_view: bool = True)
     rgb = image.convert("RGB")
     flipped = ImageOps.mirror(rgb)
     if multi_view and min(rgb.size) >= 96:
-        vecs = _encode_images_openclip_batch([rgb, ai.center_crop_image(rgb, 0.72), flipped])
-        if len(vecs) < 3:
-            return vecs
+        vecs = _encode_images_openclip_batch([rgb, ai.center_crop_image(rgb, 0.72), flipped, rgb.rotate(180)])
         return vecs
     return _encode_images_openclip_batch([rgb, flipped])
 
@@ -1467,7 +1465,7 @@ def _fast_candidate_thumb_bytes(m_no: str, item: dict[str, Any], storage_root: P
 
                 fast_url = re.sub(
                     r"/upload/(?:[^/]+/)?(?=v\d+/|[^/]+/)",
-                    "/upload/w_256,c_limit,f_jpg,q_78/",
+                    "/upload/w_192,c_limit,f_jpg,q_75/",
                     remote_source,
                     count=1,
                 )
@@ -1481,9 +1479,9 @@ def _fast_candidate_thumb_bytes(m_no: str, item: dict[str, Any], storage_root: P
         try:
             with open_stored_image(remote_source, storage_root) as c_img:
                 c_rgb = c_img.convert("RGB")
-                c_rgb.thumbnail((256, 256), Image.BILINEAR)
+                c_rgb.thumbnail((192, 192), Image.BILINEAR)
                 cbuf = io.BytesIO()
-                c_rgb.save(cbuf, format="JPEG", quality=78)
+                c_rgb.save(cbuf, format="JPEG", quality=75)
                 return cbuf.getvalue()
         except Exception:
             return None
@@ -1497,7 +1495,7 @@ def _rerank_hits_with_llm(
     query_image: Image.Image | None = None,
     query_text: str = "",
     query_metadata: dict[str, Any] | None = None,
-    top_n: int = 20,
+    top_n: int = 12,
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     """Batch Vision LLM re-ranker & match explainer over candidate thumbnails."""
     gemini_key = _env("GEMINI_API_KEY")
@@ -1533,17 +1531,19 @@ def _rerank_hits_with_llm(
         "Prioritize matching the primary subject/motif (e.g. bird vs dragonfly vs plain flower), silhouette/layout, "
         "craft technique, and color palette — do NOT score a candidate high solely because it shares a plain fabric "
         "background or generic floral fill when the main motif differs.\n"
-        "Score EVERY candidate 0-100 for true design/craft/motif/color/border similarity to the query, "
-        "and write a crisp 6-14 word visual reason explaining why it matches or differs.\n"
+        "Scoring rubric (0-100): 90-100 = exact design or direct variant; 75-89 = strong close match (same primary "
+        "motif/subject & craft family, even if flower/accent color differs); 55-74 = partial style/floral match; "
+        "<55 = weak/different motif.\n"
+        "Score EVERY candidate 0-100 and write a crisp 6-14 word visual reason explaining why it matches or differs.\n"
         f"Text query context: {q_desc or '(visual photo query only)'}\n\n"
     )
     parts.append(header)
 
     if query_image is not None:
         q_copy = query_image.convert("RGB")
-        q_copy.thumbnail((384, 384), Image.BILINEAR)
+        q_copy.thumbnail((288, 288), Image.BILINEAR)
         buf = io.BytesIO()
-        q_copy.save(buf, format="JPEG", quality=80)
+        q_copy.save(buf, format="JPEG", quality=75)
         parts.append("QUERY IMAGE:")
         parts.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
 
@@ -1574,7 +1574,7 @@ def _rerank_hits_with_llm(
 
     configured_model = _env("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite")
     model_candidates = [configured_model] + [
-        m for m in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite") if m != configured_model
+        m for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash") if m != configured_model
     ]
     last_exc: Exception | None = None
     try:
@@ -1585,8 +1585,8 @@ def _rerank_hits_with_llm(
                 break
             except Exception as exc:
                 last_exc = exc
-                err_s = str(exc)
-                if not any(tok in err_s for tok in ("NOT_FOUND", "404", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")):
+                err_s = str(exc).upper()
+                if not any(tok in err_s for tok in ("NOT_FOUND", "404", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "TIMEOUT", "DEADLINE")):
                     raise
         if resp is None:
             raise last_exc or RuntimeError("No Gemini vision model succeeded")
@@ -2489,7 +2489,45 @@ def search_multivector(
             fused.append((doc_id, combined, o_sc, m_sc, d_sc, l_sc))
 
     fused.sort(key=lambda item: item[1], reverse=True)
-    candidate_pool = fused[: max(top_k, 14 if rerank else top_k)]
+    pool_limit = max(top_k, 12 if rerank else top_k)
+    if rerank and len(fused) > 8:
+        # Build a diverse rerank pool: top visual/hybrid hits + top semantic & lexical matches so rotated/semantic hits get inspected.
+        by_id = {item[0]: item for item in fused}
+        chosen_ids: list[str] = []
+        seen_pool: set[str] = set()
+        vis_take = max(8, pool_limit - 4)
+        for item in fused[:vis_take]:
+            chosen_ids.append(item[0])
+            seen_pool.add(item[0])
+        if semantic_scores:
+            meta_top = sorted(semantic_scores.items(), key=lambda x: x[1], reverse=True)[:4]
+            added_meta = 0
+            for doc_id, _ in meta_top:
+                if doc_id in by_id and doc_id not in seen_pool:
+                    chosen_ids.append(doc_id)
+                    seen_pool.add(doc_id)
+                    added_meta += 1
+                    if added_meta >= 2 or len(chosen_ids) >= pool_limit:
+                        break
+        if lexical_scores and len(chosen_ids) < pool_limit:
+            lex_top = sorted(lexical_scores.items(), key=lambda x: x[1], reverse=True)[:4]
+            added_lex = 0
+            for doc_id, _ in lex_top:
+                if doc_id in by_id and doc_id not in seen_pool:
+                    chosen_ids.append(doc_id)
+                    seen_pool.add(doc_id)
+                    added_lex += 1
+                    if added_lex >= 2 or len(chosen_ids) >= pool_limit:
+                        break
+        for item in fused:
+            if len(chosen_ids) >= pool_limit:
+                break
+            if item[0] not in seen_pool:
+                chosen_ids.append(item[0])
+                seen_pool.add(item[0])
+        candidate_pool = [by_id[cid] for cid in chosen_ids]
+    else:
+        candidate_pool = fused[:pool_limit]
 
     parent_docs = parent_store.mget([item[0] for item in candidate_pool]) if candidate_pool else []
     hits = []
@@ -2523,7 +2561,7 @@ def search_multivector(
     reranked = False
     t_rerank_start = time.perf_counter()
     if rerank and hits:
-        rerank_n = min(14, max(top_k, 12), len(hits))
+        rerank_n = min(12, max(top_k, 12), len(hits))
         rerank_map, rr_warn = _rerank_hits_with_llm(
             storage_root,
             hits,
@@ -2542,7 +2580,9 @@ def search_multivector(
                 rr = rerank_map.get(h["model_no"])
                 if rr:
                     llm_s = rr["llm_score"]
-                    blended = 0.60 * llm_s + 0.40 * h["score"]
+                    blended = 0.55 * llm_s + 0.45 * h["score"]
+                    if llm_s >= 0.75:
+                        blended = max(blended, 0.75)
                     if h["model_no"] in exact_hash_ids:
                         blended = max(blended, 0.98)
                     h["llm_score"] = round(llm_s, 4)
@@ -2550,6 +2590,12 @@ def search_multivector(
                     h["score"] = round(blended, 6)
                     h["match_pct"] = round(blended * 100, 1)
             head.sort(key=lambda item: item["score"], reverse=True)
+            if tail and head:
+                min_head = head[-1]["score"]
+                for th in tail:
+                    if th["score"] >= min_head:
+                        th["score"] = round(max(0.0, min_head - 0.005), 6)
+                        th["match_pct"] = round(th["score"] * 100, 1)
             hits = head + tail
     t_rerank_ms = round((time.perf_counter() - t_rerank_start) * 1000) if rerank else 0
 
@@ -2573,13 +2619,25 @@ def search_multivector(
     }
 
 
-def warmup_models(storage_root: Path) -> None:
-    """Pre-load docstore, optional local AI models, and hot matrix caches into RAM."""
+def warmup_caches(storage_root: Path) -> None:
+    """Pre-load lightweight parent docstore and vector hot matrices into RAM (no PyTorch)."""
     store_type = _active_store_type()
     try:
         _load_parent_store()
     except Exception:
         pass
+    try:
+        _get_hot_matrix("dinov2", _build_dinov2_embeddings(storage_root), store_type=store_type)
+        if _openclip_available():
+            _get_hot_matrix("visual", _build_openclip_embeddings(storage_root), store_type=store_type)
+        if _env("GEMINI_API_KEY"):
+            _get_hot_matrix("metadata", _build_gemini_embeddings(), store_type=store_type)
+    except Exception:
+        pass
+
+
+def warmup_models(storage_root: Path) -> None:
+    """Pre-load docstore, optional local AI models, and hot matrix caches into RAM."""
     if not ai.is_remote_worker_enabled():
         try:
             _load_openclip()
@@ -2589,13 +2647,7 @@ def warmup_models(storage_root: Path) -> None:
             ai._load_dinov2()
         except Exception:
             pass
-    try:
-        _get_hot_matrix("visual", _build_openclip_embeddings(storage_root), store_type=store_type)
-        _get_hot_matrix("dinov2", _build_dinov2_embeddings(storage_root), store_type=store_type)
-        if _env("GEMINI_API_KEY"):
-            _get_hot_matrix("metadata", _build_gemini_embeddings(), store_type=store_type)
-    except Exception:
-        pass
+    warmup_caches(storage_root)
 
 
 def rag_status(storage_root: Path) -> dict[str, Any]:

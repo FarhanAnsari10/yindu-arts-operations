@@ -81,6 +81,8 @@ async def lifespan(_app: FastAPI):
     init_db()
     if os.getenv("WARMUP_AI_ON_BOOT", "true").lower() not in {"0", "false", "no", "off"}:
         threading.Thread(target=rag.warmup_models, args=(STORAGE_ROOT,), daemon=True).start()
+    else:
+        threading.Thread(target=rag.warmup_caches, args=(STORAGE_ROOT,), daemon=True).start()
     yield
 
 

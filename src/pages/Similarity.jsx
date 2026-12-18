@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Camera,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -38,6 +39,7 @@ import {
   loadClipEngine,
   preloadQueryDinov2,
   subscribeEngine,
+  warmQueryDinov2,
 } from '../lib/clip.js'
 import {
   apiRagIndexJobStatus,
@@ -117,6 +119,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   const [dragOver, setDragOver] = useState(false)
   const [tick, setTick] = useState(0)
   const fileRef = useRef(null)
+  const cameraRef = useRef(null)
   const cancelRef = useRef(false)
 
   const backendOnline = backend?.status === 'online'
@@ -154,8 +157,13 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   useEffect(() => {
     if (backendOnline && ragInfo && ragInfo.server_vision_available === false) {
       preloadQueryDinov2()
+      if (querySrc && !cropBox && ragMode !== 'multivector_llm') {
+        if (querySrc.startsWith('data:') || querySrc.startsWith('blob:')) {
+          warmQueryDinov2(querySrc, true)
+        }
+      }
     }
-  }, [backendOnline, ragInfo])
+  }, [backendOnline, ragInfo, querySrc, cropBox, ragMode])
 
   // Keyboard navigation in Compare modal
   useEffect(() => {
@@ -550,6 +558,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   const onCropPointerDown = (e) => {
     if (!cropMode) return
     e.preventDefault()
+    e.currentTarget.setPointerCapture?.(e.pointerId)
     const pt = getNormPoint(e)
     if (!pt) return
     dragStartRef.current = pt
@@ -564,7 +573,10 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
     setDragRect([Math.min(s.x, pt.x), Math.min(s.y, pt.y), Math.abs(pt.x - s.x), Math.abs(pt.y - s.y)])
   }
 
-  const onCropPointerUp = () => {
+  const onCropPointerUp = (e) => {
+    if (e?.currentTarget?.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture?.(e.pointerId)
+    }
     if (!cropMode || !dragStartRef.current) return
     dragStartRef.current = null
     if (dragRect && dragRect[2] >= 0.06 && dragRect[3] >= 0.06) {
@@ -652,7 +664,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                 )}
               </>
             )}
-            {(!backendOnline || searchBackend === 'browser' || !serverVisionAvailable) && (
+            {(!backendOnline || searchBackend === 'browser') && (
               <>
                 {engine.status !== 'ready' && (
                   <button type="button" className={btnGhost} disabled={!!busy} onClick={loadEngine}>
@@ -695,7 +707,11 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
               <button type="button" className={btnPrimary} onClick={() => fileRef.current?.click()}>
                 <ImagePlus size={14} /> Upload photo
               </button>
+              <button type="button" className={`${btnGhost} lg:hidden`} onClick={() => cameraRef.current?.click()}>
+                <Camera size={14} /> Take photo
+              </button>
               <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={pickFile} />
+              <input ref={cameraRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={pickFile} />
               <div className="w-full min-w-0 sm:min-w-[180px] sm:flex-1">
                 <select className={inputCls} value={pickModelNo} onChange={(e) => pickCatalogue(e.target.value)} aria-label="Pick catalogue model">
                   <option value="">…or pick an existing model</option>
@@ -762,6 +778,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                     onPointerDown={onCropPointerDown}
                     onPointerMove={onCropPointerMove}
                     onPointerUp={onCropPointerUp}
+                    onPointerCancel={onCropPointerUp}
                   >
                     <img
                       ref={cropImgRef}
@@ -785,7 +802,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                 </div>
                 {cropMode && (
                   <p className="mt-2 text-center text-[11px] font-medium text-orange-700">
-                    Click and drag a box around the motif or border you want to match.
+                    Drag a box around the motif or border you want to match.
                   </p>
                 )}
               </div>
