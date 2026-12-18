@@ -1,0 +1,33 @@
+name: Keep Backend Awake
+
+on:
+  schedule:
+    # Ping every 5 minutes so Render Free tier stays warm even with GitHub Actions queue jitter
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keep-awake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Wake Render FastAPI backend
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_HEALTH_URL || 'https://yindu-arts-api.onrender.com/health' }}
+          AI_WORKER_URL: ${{ vars.AI_WORKER_HEALTH_URL || '' }}
+        run: |
+          echo "Pinging backend: $BACKEND_URL"
+          curl --fail --silent --show-error --location \
+            --retry 4 --retry-delay 5 --max-time 60 \
+            "$BACKEND_URL"
+          echo ""
+          if [ -n "$AI_WORKER_URL" ]; then
+            echo "Pinging AI worker: $AI_WORKER_URL"
+            curl --fail --silent --show-error --location \
+              --retry 2 --retry-delay 5 --max-time 30 \
+              "$AI_WORKER_URL" || true
+            echo ""
+          fi

@@ -49,18 +49,23 @@ export function resolveMediaUrl(url) {
 async function request(path, opts = {}) {
   const method = String(opts.method || 'GET').toUpperCase()
   const canRetryNetwork = method === 'GET' || path === '/api/rag/search' || path === '/api/search/image'
+  const retryDelays = [1500, 2500]
   let res
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
     try {
       res = await fetch(`${API_BASE}${path}`, {
         credentials: 'include',
         ...opts,
         headers: authHeaders(opts.headers || {}),
       })
+      if (canRetryNetwork && attempt < retryDelays.length && [502, 503, 504].includes(res.status)) {
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]))
+        continue
+      }
       break
     } catch (err) {
-      if (attempt === 0 && canRetryNetwork) {
-        await new Promise((r) => setTimeout(r, 1500))
+      if (attempt < retryDelays.length && canRetryNetwork) {
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]))
         continue
       }
       const msg = String(err?.message || err || '')
@@ -195,7 +200,7 @@ export async function apiFetchAuditLogs(limit = 100, offset = 0) {
 }
 
 export async function apiHealth() {
-  for (const path of ['/api/health', '/health']) {
+  for (const path of ['/health', '/api/health']) {
     try {
       const data = await request(path)
       if (data && typeof data === 'object' && data.status === 'ok') {

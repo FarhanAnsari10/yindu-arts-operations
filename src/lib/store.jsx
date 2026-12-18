@@ -369,6 +369,21 @@ export function StoreProvider({ children }) {
     refreshBackend()
   }, [refreshBackend])
 
+  // Auto-reconnect in the background if the backend is waking up from cold sleep
+  useEffect(() => {
+    if (backend.status !== 'offline') return
+    let cancelled = false
+    const timer = setInterval(async () => {
+      if (cancelled) return
+      const ok = await refreshBackend()
+      if (ok) clearInterval(timer)
+    }, 5000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [backend.status, refreshBackend])
+
   const excelCount = backend.status === 'online' ? excelMeta.total : db.excelRecords.length
 
   const api = useMemo(() => ({

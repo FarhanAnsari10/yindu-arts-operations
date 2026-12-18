@@ -160,13 +160,13 @@ export default function Login() {
 
           {isOffline && (
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-[12px] text-amber-900">
-              <span>Operations backend is unreachable. Start the FastAPI server to sign in.</span>
+              <span>Waking up operations backend (cold start takes 20–45s). Reconnecting automatically…</span>
               <button
                 type="button"
                 onClick={refreshBackend}
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-amber-900 transition hover:bg-amber-100"
               >
-                <RefreshCw size={12} /> Retry
+                <RefreshCw size={12} className="animate-spin" /> Retry now
               </button>
             </div>
           )}
