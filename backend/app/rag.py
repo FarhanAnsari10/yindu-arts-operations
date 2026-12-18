@@ -185,8 +185,14 @@ def _get_genai_client():
     with _rag_lock:
         if _genai_client_singleton is None:
             from google import genai
+            from google.genai import types
 
-            _genai_client_singleton = genai.Client(api_key=gemini_key)
+            # Fail fast on transient 503/429 spikes so model fallback runs well under Render's proxy timeout.
+            http_opts = types.HttpOptions(
+                timeout=20_000,
+                retry_options=types.HttpRetryOptions(attempts=2, initial_delay=0.5, max_delay=2.0),
+            )
+            _genai_client_singleton = genai.Client(api_key=gemini_key, http_options=http_opts)
     return _genai_client_singleton
 
 
@@ -956,7 +962,21 @@ def _get_hot_matrix(kind: str, embedding_fn, *, store_type: str | None = None) -
                 with _cache_lock:
                     _hot_matrix_cache[cache_key] = entry
                 return entry
-            rows = db.query(RagVector).filter(RagVector.kind == kind).order_by(RagVector.id.asc()).all()
+            rows = (
+                db.query(
+                    RagVector.doc_id,
+                    RagVector.photo_id,
+                    RagVector.storage_path,
+                    RagVector.thumb_path,
+                    RagVector.child_kind,
+                    RagVector.category,
+                    RagVector.ai_category,
+                    RagVector.embedding_json,
+                )
+                .filter(RagVector.kind == kind)
+                .order_by(RagVector.id.asc())
+                .all()
+            )
         finally:
             db.close()
 
@@ -1441,6 +1461,23 @@ def _fast_candidate_thumb_bytes(m_no: str, item: dict[str, Any], storage_root: P
         else rel_path
     )
     if remote_source:
+        if remote_source.startswith(("http://", "https://")) and "res.cloudinary.com/" in remote_source and "/upload/" in remote_source:
+            try:
+                import urllib.request
+
+                fast_url = re.sub(
+                    r"/upload/(?:[^/]+/)?(?=v\d+/|[^/]+/)",
+                    "/upload/w_256,c_limit,f_jpg,q_78/",
+                    remote_source,
+                    count=1,
+                )
+                req = urllib.request.Request(fast_url, headers={"User-Agent": "YinduArtsERP/1.0"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    raw_jpg = resp.read()
+                if raw_jpg:
+                    return raw_jpg
+            except Exception:
+                pass
         try:
             with open_stored_image(remote_source, storage_root) as c_img:
                 c_rgb = c_img.convert("RGB")
@@ -1512,7 +1549,11 @@ def _rerank_hits_with_llm(
 
     parts.append("CANDIDATES:")
     included_nos: list[str] = []
-    for idx, item in enumerate(subset, start=1):
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(subset)))) as thumb_pool:
+        thumb_list = list(
+            thumb_pool.map(lambda it: _fast_candidate_thumb_bytes(it["model_no"], it, storage_root), subset)
+        )
+    for idx, (item, thumb_bytes) in enumerate(zip(subset, thumb_list), start=1):
         m_no = item["model_no"]
         pdoc = item.get("parent_doc") or {}
         ai_meta = pdoc.get("ai_metadata") or {}
@@ -1521,7 +1562,6 @@ def _rerank_hits_with_llm(
             f"category={ai_meta.get('category') or pdoc.get('category', '')} | "
             f"work={ai_meta.get('work_type', '')} | colors={ai_meta.get('colors', [])} | motifs={ai_meta.get('motifs', [])}"
         )
-        thumb_bytes = _fast_candidate_thumb_bytes(m_no, item, storage_root)
         if thumb_bytes:
             parts.append(types.Part.from_bytes(data=thumb_bytes, mime_type="image/jpeg"))
         included_nos.append(m_no)

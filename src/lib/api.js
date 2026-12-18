@@ -47,11 +47,29 @@ export function resolveMediaUrl(url) {
 }
 
 async function request(path, opts = {}) {
-  const res = await fetch(`${API_BASE}${path}`, {
-    credentials: 'include',
-    ...opts,
-    headers: authHeaders(opts.headers || {}),
-  })
+  const method = String(opts.method || 'GET').toUpperCase()
+  const canRetryNetwork = method === 'GET' || path === '/api/rag/search' || path === '/api/search/image'
+  let res
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      res = await fetch(`${API_BASE}${path}`, {
+        credentials: 'include',
+        ...opts,
+        headers: authHeaders(opts.headers || {}),
+      })
+      break
+    } catch (err) {
+      if (attempt === 0 && canRetryNetwork) {
+        await new Promise((r) => setTimeout(r, 1500))
+        continue
+      }
+      const msg = String(err?.message || err || '')
+      if (/networkerror|failed to fetch|load failed/i.test(msg)) {
+        throw new Error('Server is temporarily unreachable or restarting. Please wait a few seconds and try again.')
+      }
+      throw err
+    }
+  }
   const text = await res.text()
   let data = null
   try {
