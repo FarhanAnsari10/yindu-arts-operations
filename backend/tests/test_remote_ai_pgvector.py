@@ -184,22 +184,27 @@ class RemoteAiAndPgvectorTests(unittest.TestCase):
             hits = search.json()["results"]
             self.assertTrue(any(h["model"]["model_no"] == "RF-202" for h in hits))
 
-            # Client-computed query DINOv2 vector search against pre-populated pgvector dinov2 rows
-            from app.db import RagVector
-            db = SessionLocal()
-            try:
-                db.add(
-                    RagVector(
-                        kind="dinov2",
-                        doc_id="RF-202",
-                        child_kind="dinov2",
-                        embedding_json=json.dumps(_unit_vec(384, 9)),
-                        dim=384,
-                    )
-                )
-                db.commit()
-            finally:
-                db.close()
+            # Verify missing-dinov2 detects RF-202 and upsert-dinov2 indexes it into pgvector
+            miss = self.client.get("/api/rag/missing-dinov2", headers=self.auth_headers)
+            self.assertEqual(miss.status_code, 200, miss.text)
+            rf_missing = [m for m in miss.json()["missing"] if m["model_no"] == "RF-202"]
+            self.assertTrue(rf_missing, miss.json())
+
+            up = self.client.post(
+                "/api/rag/upsert-dinov2",
+                headers=self.auth_headers,
+                json={
+                    "items": [
+                        {
+                            "model_no": "RF-202",
+                            "photo_id": rf_missing[0]["photo_id"],
+                            "vector": _unit_vec(384, 9),
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(up.status_code, 200, up.text)
+            self.assertEqual(up.json()["upserted"], 1)
 
             dino_search = self.client.post(
                 "/api/rag/search",
@@ -214,6 +219,29 @@ class RemoteAiAndPgvectorTests(unittest.TestCase):
             dhits = dino_search.json()["results"]
             self.assertTrue(any(h["model"]["model_no"] == "RF-202" and h["dinov2_score"] > 0.9 for h in dhits))
 
+            # Also verify POST /api/models with client dinov2_vecs_json indexes immediately
+            res2 = self.client.post(
+                "/api/models",
+                headers=self.auth_headers,
+                data={
+                    "model_no": "RF-203",
+                    "name": "Client Embedded Zardozi",
+                    "dinov2_vecs_json": json.dumps([_unit_vec(384, 15)]),
+                },
+                files=[("photos", ("z.png", _make_png_bytes((200, 180, 40)), "image/png"))],
+            )
+            self.assertEqual(res2.status_code, 201, res2.text)
+            self.assertEqual(res2.json()["model"]["photos"][0]["embedding_engine"], "dinov2:client-browser")
+
+            dino_search2 = self.client.post(
+                "/api/rag/search",
+                headers=self.auth_headers,
+                data={"vector_store": "chroma", "mode": "hybrid", "dinov2_vecs_json": json.dumps([_unit_vec(384, 15)])},
+            )
+            self.assertEqual(dino_search2.status_code, 200, dino_search2.text)
+            self.assertEqual(dino_search2.json()["results"][0]["model"]["model_no"], "RF-203")
+
+            self.client.delete("/api/models/RF-203", headers=self.auth_headers)
             del_res = self.client.delete("/api/models/RF-202", headers=self.auth_headers)
             self.assertEqual(del_res.status_code, 200, del_res.text)
 

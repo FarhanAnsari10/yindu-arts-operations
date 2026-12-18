@@ -250,7 +250,7 @@ export async function apiFetchAllModels() {
   return all
 }
 
-export async function apiCreateModel(fields, files = []) {
+export async function apiCreateModel(fields, files = [], dinov2Vecs = []) {
   const fd = new FormData()
   fd.append('model_no', fields.modelNo)
   fd.append('name', fields.name)
@@ -261,6 +261,9 @@ export async function apiCreateModel(fields, files = []) {
   fd.append('description', fields.description || '')
   if (fields.aiMetadataJson) fd.append('ai_metadata_json', fields.aiMetadataJson)
   if (fields.qrId) fd.append('qr_id', fields.qrId)
+  if (Array.isArray(dinov2Vecs) && dinov2Vecs.length) {
+    fd.append('dinov2_vecs_json', JSON.stringify(dinov2Vecs))
+  }
   for (const f of files || []) {
     if (f) fd.append('photos', f)
   }
@@ -319,9 +322,12 @@ export async function apiUpdateModel(modelNo, fields) {
   return normalizeApiModel(res.model)
 }
 
-export async function apiAddModelPhotos(modelNo, files) {
+export async function apiAddModelPhotos(modelNo, files, dinov2Vecs = []) {
   const fd = new FormData()
   for (const f of files) fd.append('photos', f)
+  if (Array.isArray(dinov2Vecs) && dinov2Vecs.length) {
+    fd.append('dinov2_vecs_json', JSON.stringify(dinov2Vecs))
+  }
   await request(`/api/models/${encodeURIComponent(modelNo)}/photos`, { method: 'POST', body: fd })
   const res = await request(`/api/models/${encodeURIComponent(modelNo)}`)
   return normalizeApiModel(res.model)
@@ -560,6 +566,18 @@ export async function apiRagIndexJobStatus() {
 
 export async function apiRagStopIndexJob() {
   return request('/api/rag/index-job', { method: 'DELETE' })
+}
+
+export async function apiRagMissingDinov2(limit = 50) {
+  return request(`/api/rag/missing-dinov2?limit=${encodeURIComponent(limit)}`)
+}
+
+export async function apiRagUpsertDinov2(items) {
+  return request('/api/rag/upsert-dinov2', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+  })
 }
 
 const _imageBlobCache = new Map()

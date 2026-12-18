@@ -167,6 +167,42 @@ def crop_normalized(image, crop_box=None):
     return image.crop((left, top, right, bottom))
 
 
+def trim_uniform_border(image, threshold: int = 18, min_shrink: float = 0.10):
+    """Trim uniform screenshot/backdrop borders if they surround a centered design."""
+    import numpy as np
+
+    rgb = image.convert("RGB")
+    iw, ih = rgb.size
+    if iw < 48 or ih < 48:
+        return None
+    small = rgb.resize((min(256, iw), min(256, ih)))
+    arr = np.asarray(small, dtype=np.int16)
+    sw, sh = small.size[0], small.size[1]
+    edges = np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]], axis=0)
+    bg = np.median(edges, axis=0)
+    diff = np.max(np.abs(arr - bg), axis=2)
+    ys, xs = np.where(diff > threshold)
+    if len(xs) < 16 or len(ys) < 16:
+        return None
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    bw = (x1 - x0) / sw
+    bh = (y1 - y0) / sh
+    if bw < 0.25 or bh < 0.25:
+        return None
+    if bw > (1.0 - min_shrink) and bh > (1.0 - min_shrink):
+        return None
+    pad_x = max(2, int(round((x1 - x0) * 0.04)))
+    pad_y = max(2, int(round((y1 - y0) * 0.04)))
+    left = max(0, int(round((x0 - pad_x) / sw * iw)))
+    top = max(0, int(round((y0 - pad_y) / sh * ih)))
+    right = min(iw, int(round((x1 + pad_x) / sw * iw)))
+    bottom = min(ih, int(round((y1 + pad_y) / sh * ih)))
+    if right - left < 24 or bottom - top < 24:
+        return None
+    return rgb.crop((left, top, right, bottom))
+
+
 def center_crop_image(image, ratio=0.72):
     """Extract a centered focus crop to emphasize central motif/embroidery."""
     iw, ih = image.size
@@ -223,17 +259,17 @@ def _dinov2_embed(image):
 
 
 def embed_dinov2_views(image, *, multi_view=True):
-    """Return [full_vec, center_crop_vec, hflip_vec, rot180_vec] in one batched pass for crop, flip & rotation invariance."""
+    """Return [full_vec, focus/trim_vec, hflip_vec, rot180_vec] in one batched pass."""
     from PIL import ImageOps
 
     rgb = image.convert("RGB")
     flipped = ImageOps.mirror(rgb)
     if multi_view and min(rgb.size) >= 96:
+        trimmed = trim_uniform_border(rgb)
+        focus_im = trimmed if trimmed is not None else center_crop_image(rgb, 0.72)
         rot180 = rgb.rotate(180)
-        full_vec, center_vec, flip_vec, rot_vec = embed_dinov2_batch(
-            [rgb, center_crop_image(rgb, 0.72), flipped, rot180]
-        )
-        return [full_vec, center_vec, flip_vec, rot_vec]
+        full_vec, focus_vec, flip_vec, rot_vec = embed_dinov2_batch([rgb, focus_im, flipped, rot180])
+        return [full_vec, focus_vec, flip_vec, rot_vec]
     full_vec, flip_vec = embed_dinov2_batch([rgb, flipped])
     return [full_vec, flip_vec]
 

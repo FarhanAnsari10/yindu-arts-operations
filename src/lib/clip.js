@@ -193,13 +193,66 @@ async function imageToCanvas(src, flipHorizontal = false, maxSide = 512, cropRat
   })
 }
 
+function trimUniformBorderCanvas(canvas, threshold = 18, minShrink = 0.10) {
+  if (!canvas || canvas.width < 48 || canvas.height < 48) return null
+  try {
+    const w = canvas.width
+    const h = canvas.height
+    const ctx = canvas.getContext('2d')
+    const { data } = ctx.getImageData(0, 0, w, h)
+    const sample = (x, y) => {
+      const i = (y * w + x) * 4
+      return [data[i], data[i + 1], data[i + 2]]
+    }
+    const corners = [
+      sample(0, 0), sample(w - 1, 0), sample(0, h - 1), sample(w - 1, h - 1),
+      sample(Math.floor(w / 2), 0), sample(Math.floor(w / 2), h - 1),
+      sample(0, Math.floor(h / 2)), sample(w - 1, Math.floor(h / 2)),
+    ]
+    const med = [0, 1, 2].map((c) => corners.map((p) => p[c]).sort((a, b) => a - b)[4])
+    let minX = w, minY = h, maxX = -1, maxY = -1, fg = 0
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4
+        const d = Math.max(Math.abs(data[i] - med[0]), Math.abs(data[i + 1] - med[1]), Math.abs(data[i + 2] - med[2]))
+        if (d > threshold) {
+          fg++
+          if (x < minX) minX = x
+          if (x > maxX) maxX = x
+          if (y < minY) minY = y
+          if (y > maxY) maxY = y
+        }
+      }
+    }
+    if (fg < 24 || maxX <= minX || maxY <= minY) return null
+    const bw = (maxX - minX + 1) / w
+    const bh = (maxY - minY + 1) / h
+    if (bw < 0.25 || bh < 0.25) return null
+    if (bw > 1 - minShrink && bh > 1 - minShrink) return null
+    const padX = Math.max(2, Math.round((maxX - minX) * 0.04))
+    const padY = Math.max(2, Math.round((maxY - minY) * 0.04))
+    const sx = Math.max(0, minX - padX)
+    const sy = Math.max(0, minY - padY)
+    const sw = Math.min(w - sx, maxX - minX + 1 + padX * 2)
+    const sh = Math.min(h - sy, maxY - minY + 1 + padY * 2)
+    if (sw < 24 || sh < 24) return null
+    const out = document.createElement('canvas')
+    out.width = sw
+    out.height = sh
+    out.getContext('2d').drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh)
+    return out
+  } catch {
+    return null
+  }
+}
+
 const _dinov2QueryCache = new Map()
 const _dinov2InFlight = new Map()
 
-/** Embed the query image (+ horizontal flip, plus center crop for wide/tall photos) via browser DINOv2 with caching. */
+/** Embed the query image (+ border-trimmed or center view + horizontal flip when multiView) via browser DINOv2. */
 export async function embedQueryDinov2Views(src, timeoutMs = 35000, multiView = true) {
   if (!src) return null
-  const cacheKey = `${hashKey(src)}::${multiView ? 'mv' : 'crop'}`
+  const cacheKey = `${hashKey(src)}::${multiView ? 'mv' : 'single'}`
   if (_dinov2QueryCache.has(cacheKey)) return _dinov2QueryCache.get(cacheKey)
   if (_dinov2InFlight.has(cacheKey)) {
     return Promise.race([
@@ -237,16 +290,22 @@ export async function embedQueryDinov2Views(src, timeoutMs = 35000, multiView = 
       if (!primary) return null
       const views = [primary]
       if (multiView && primaryCanvas) {
-        const aspect = Math.max(primaryCanvas.width, primaryCanvas.height) / Math.max(1, Math.min(primaryCanvas.width, primaryCanvas.height))
-        if (aspect > 1.45 && Math.min(primaryCanvas.width, primaryCanvas.height) >= 96) {
-          const centerCanvas = await imageToCanvas(src, false, 256, 0.72)
-          const center = await runCanvas(centerCanvas).catch(() => null)
-          if (center) views.push(center)
+        const trimmedCanvas = trimUniformBorderCanvas(primaryCanvas)
+        if (trimmedCanvas) {
+          const trimmedVec = await runCanvas(trimmedCanvas).catch(() => null)
+          if (trimmedVec) views.push(trimmedVec)
+        } else {
+          const aspect = Math.max(primaryCanvas.width, primaryCanvas.height) / Math.max(1, Math.min(primaryCanvas.width, primaryCanvas.height))
+          if (aspect > 1.45 && Math.min(primaryCanvas.width, primaryCanvas.height) >= 96) {
+            const centerCanvas = await imageToCanvas(src, false, 256, 0.72)
+            const center = await runCanvas(centerCanvas).catch(() => null)
+            if (center) views.push(center)
+          }
         }
+        const flipCanvas = await imageToCanvas(src, true, 256, 1.0)
+        const flipped = await runCanvas(flipCanvas).catch(() => null)
+        if (flipped) views.push(flipped)
       }
-      const flipCanvas = await imageToCanvas(src, true, 256, 1.0)
-      const flipped = await runCanvas(flipCanvas).catch(() => null)
-      if (flipped) views.push(flipped)
       if (_dinov2QueryCache.size >= 16) {
         const firstKey = _dinov2QueryCache.keys().next().value
         _dinov2QueryCache.delete(firstKey)

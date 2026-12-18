@@ -224,9 +224,13 @@ def delete_photo_files(photo: Photo) -> None:
     )
 
 
-def _apply_embedding(photo: Photo, image: Image.Image) -> dict[str, Any]:
-    result = ai.embed_image(image.convert("RGB"))
-    vector = result["vector"]
+def _apply_embedding(photo: Photo, image: Image.Image, precomputed_vector: list[float] | None = None) -> dict[str, Any]:
+    if precomputed_vector and len(precomputed_vector) == VECTOR_DIM:
+        vector = [round(float(x), 6) for x in precomputed_vector]
+        result = {"vector": vector, "engine": f"dinov2:client-browser", "dim": len(vector)}
+    else:
+        result = ai.embed_image(image.convert("RGB"))
+        vector = result["vector"]
     photo.embedding_json = json.dumps(vector)
     photo.embedding_engine = result["engine"]
     if IS_POSTGRES and Vector is not None and hasattr(photo, "embedding") and len(vector) == VECTOR_DIM:
@@ -239,7 +243,13 @@ def embed_photo(photo: Photo) -> dict[str, Any]:
         return _apply_embedding(photo, image)
 
 
-def save_photo_bytes(db: Session, model: Model, data: bytes, filename_hint: str = "photo") -> Photo:
+def save_photo_bytes(
+    db: Session,
+    model: Model,
+    data: bytes,
+    filename_hint: str = "photo",
+    precomputed_vector: list[float] | None = None,
+) -> Photo:
     try:
         ext, thumb_bytes, digest = prepare_image_bytes(data)
     except ValueError as exc:
@@ -261,18 +271,23 @@ def save_photo_bytes(db: Session, model: Model, data: bytes, filename_hint: str 
         if EMBED_ON_UPLOAD:
             with Image.open(io.BytesIO(data)) as image:
                 image.load()
-                _apply_embedding(photo, image)
+                _apply_embedding(photo, image, precomputed_vector=precomputed_vector)
         return photo
     except Exception:
         delete_photo_files(photo)
         raise
 
 
-async def save_photo(db: Session, model: Model, upload: UploadFile) -> Photo:
+async def save_photo(
+    db: Session,
+    model: Model,
+    upload: UploadFile,
+    precomputed_vector: list[float] | None = None,
+) -> Photo:
     data = _read_limited_bytes(await upload.read(), MAX_IMAGE_BYTES, upload.filename or "Photo")
     if not data:
         raise HTTPException(status_code=400, detail=f"Empty upload: {upload.filename or 'photo'}")
-    return save_photo_bytes(db, model, data, upload.filename or "photo")
+    return save_photo_bytes(db, model, data, upload.filename or "photo", precomputed_vector=precomputed_vector)
 
 
 def generate_qr_id(db: Session, supplied: str | None) -> str:
@@ -327,6 +342,24 @@ def health() -> dict[str, Any]:
     }
 
 
+def _parse_client_dinov2_list(raw_json: str) -> list[list[float]]:
+    if not raw_json or not raw_json.strip():
+        return []
+    try:
+        parsed = json.loads(raw_json)
+        if not isinstance(parsed, list):
+            return []
+        out: list[list[float]] = []
+        for row in parsed:
+            if isinstance(row, list) and len(row) == VECTOR_DIM:
+                out.append([float(x) for x in row])
+            else:
+                out.append([])
+        return out
+    except Exception:
+        return []
+
+
 @app.post("/api/models", status_code=201)
 async def create_model(
     request: Request,
@@ -339,6 +372,7 @@ async def create_model(
     description: str = Form(""),
     ai_metadata_json: str = Form(""),
     qr_id: str | None = Form(None),
+    dinov2_vecs_json: str = Form(""),
     photos: list[UploadFile] = File(default=[]),
     actor: User = Depends(require_perm("catalogue:write")),
     db: Session = Depends(get_db),
@@ -349,6 +383,7 @@ async def create_model(
     if db.query(Model.id).filter(Model.model_no == model_no).first():
         raise HTTPException(status_code=409, detail="Model number already exists")
 
+    client_vecs = _parse_client_dinov2_list(dinov2_vecs_json) if not ai.server_vision_available() else []
     qr_value = generate_qr_id(db, qr_id)
     model = Model(
         model_no=model_no,
@@ -362,13 +397,20 @@ async def create_model(
         qr_id=qr_value,
     )
     saved: list[Photo] = []
+    client_items: list[tuple[Model, Photo, list[float]]] = []
     try:
         db.add(model)
         db.flush()
+        photo_idx = 0
         for upload in photos or []:
             if not (upload.filename or "").strip():
                 continue
-            saved.append(await save_photo(db, model, upload))
+            cvec = client_vecs[photo_idx] if photo_idx < len(client_vecs) and client_vecs[photo_idx] else None
+            ph = await save_photo(db, model, upload, precomputed_vector=cvec)
+            saved.append(ph)
+            if cvec:
+                client_items.append((model, ph, cvec))
+            photo_idx += 1
         write_audit_log(
             db,
             actor,
@@ -393,6 +435,8 @@ async def create_model(
     if EMBED_ON_UPLOAD:
         try:
             rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db)
+            if client_items:
+                rag.upsert_dinov2_vectors(client_items, STORAGE_ROOT, db_session=db)
         except Exception:
             pass
     return {"model": model_dict(model, rows), "qr_payload": qr_payload(model)}
@@ -610,15 +654,22 @@ def delete_model(
 async def add_model_photos(
     model_no: str,
     photos: list[UploadFile] = File(...),
+    dinov2_vecs_json: str = Form(""),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     model = get_model_or_404(db, model_no)
     if not photos:
         raise HTTPException(status_code=422, detail="At least one photo is required")
+    client_vecs = _parse_client_dinov2_list(dinov2_vecs_json) if not ai.server_vision_available() else []
     saved: list[Photo] = []
+    client_items: list[tuple[Model, Photo, list[float]]] = []
     try:
-        for upload in photos:
-            saved.append(await save_photo(db, model, upload))
+        for idx, upload in enumerate(photos):
+            cvec = client_vecs[idx] if idx < len(client_vecs) and client_vecs[idx] else None
+            ph = await save_photo(db, model, upload, precomputed_vector=cvec)
+            saved.append(ph)
+            if cvec:
+                client_items.append((model, ph, cvec))
         db.commit()
     except HTTPException:
         db.rollback()
@@ -634,6 +685,8 @@ async def add_model_photos(
         try:
             all_rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
             rag.index_models_rag([(model, all_rows)], STORAGE_ROOT, db_session=db)
+            if client_items:
+                rag.upsert_dinov2_vectors(client_items, STORAGE_ROOT, db_session=db)
         except Exception:
             pass
     return {"photos": [photo_dict(photo, model) for photo in saved]}
@@ -899,6 +952,47 @@ def get_rag_index_job() -> dict[str, Any]:
 @app.delete("/api/rag/index-job", dependencies=[Depends(require_perm("catalogue:write"))])
 def stop_rag_index_job() -> dict[str, Any]:
     return {"job": rag.cancel_index_job(), "status": rag.rag_status(STORAGE_ROOT)}
+
+
+@app.get("/api/rag/missing-dinov2", dependencies=api_security)
+def get_missing_dinov2(
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    res = rag.list_missing_dinov2(db, STORAGE_ROOT, storage_url)
+    return {
+        "synced": res["synced"],
+        "total_missing": res["total_missing"],
+        "missing": res["missing"][:limit],
+    }
+
+
+@app.post("/api/rag/upsert-dinov2", dependencies=[Depends(require_perm("catalogue:write"))])
+def upsert_dinov2_from_client(
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    raw_items = payload.get("items") or []
+    if not isinstance(raw_items, list) or not raw_items:
+        raise HTTPException(status_code=400, detail="Provide non-empty items list")
+    photo_ids = [int(it["photo_id"]) for it in raw_items if isinstance(it, dict) and it.get("photo_id") is not None]
+    photos_by_id = {p.id: p for p in db.query(Photo).filter(Photo.id.in_(photo_ids)).all()} if photo_ids else {}
+    model_ids = {p.model_id for p in photos_by_id.values()}
+    models_by_id = {m.id: m for m in db.query(Model).filter(Model.id.in_(model_ids)).all()} if model_ids else {}
+    to_save: list[tuple[Model, Photo, list[float]]] = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        pid = it.get("photo_id")
+        vec = it.get("vector")
+        if pid is None or not isinstance(vec, list) or len(vec) != VECTOR_DIM:
+            continue
+        ph = photos_by_id.get(int(pid))
+        m = models_by_id.get(ph.model_id) if ph else None
+        if ph and m:
+            to_save.append((m, ph, [float(x) for x in vec]))
+    added = rag.upsert_dinov2_vectors(to_save, STORAGE_ROOT, db_session=db)
+    return {"upserted": added, "status": rag.rag_status(STORAGE_ROOT)}
 
 
 @app.post("/api/rag/search", dependencies=api_security)

@@ -43,10 +43,12 @@ import {
 } from '../lib/clip.js'
 import {
   apiRagIndexJobStatus,
+  apiRagMissingDinov2,
   apiRagSearch,
   apiRagStartIndexJob,
   apiRagStatus,
   apiRagStopIndexJob,
+  apiRagUpsertDinov2,
   fetchImageBlobCached,
 } from '../lib/api.js'
 import { CATEGORIES } from '../lib/seed.js'
@@ -121,6 +123,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   const fileRef = useRef(null)
   const cameraRef = useRef(null)
   const cancelRef = useRef(false)
+  const backfillStartedRef = useRef(false)
 
   const backendOnline = backend?.status === 'online'
   const serverVisionAvailable = ragInfo ? ragInfo.server_vision_available !== false : true
@@ -154,16 +157,56 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
     fetchRagInfo()
   }, [fetchRagInfo])
 
+  const backfillMissingDinov2 = useCallback(async (limit = 25, showFeedback = false) => {
+    try {
+      const missingRes = await apiRagMissingDinov2(limit)
+      const list = missingRes?.missing || []
+      if (!list.length) {
+        if (missingRes?.synced > 0) fetchRagInfo()
+        return 0
+      }
+      const items = []
+      for (const row of list) {
+        let blobUrl = ''
+        try {
+          const blob = await fetchImageBlobCached(row.photo_url)
+          blobUrl = URL.createObjectURL(blob)
+          const vecs = await embedQueryDinov2Views(blobUrl, 15000, false)
+          if (vecs?.[0]?.length === 384) {
+            items.push({ model_no: row.model_no, photo_id: row.photo_id, vector: vecs[0] })
+          }
+        } catch {
+          /* skip individual failed photo */
+        } finally {
+          if (blobUrl) URL.revokeObjectURL(blobUrl)
+        }
+      }
+      if (items.length) {
+        const up = await apiRagUpsertDinov2(items)
+        if (up?.status) setRagInfo(up.status)
+        if (showFeedback) showToast(`Indexed ${up?.upserted || items.length} missing photo(s) for visual search.`)
+        return up?.upserted || items.length
+      }
+    } catch {
+      /* ignore background backfill error */
+    }
+    return 0
+  }, [fetchRagInfo, showToast])
+
   useEffect(() => {
     if (backendOnline && ragInfo && ragInfo.server_vision_available === false) {
       preloadQueryDinov2()
+      if (!backfillStartedRef.current) {
+        backfillStartedRef.current = true
+        backfillMissingDinov2(25, false)
+      }
       if (querySrc && !cropBox && ragMode !== 'multivector_llm') {
         if (querySrc.startsWith('data:') || querySrc.startsWith('blob:')) {
           warmQueryDinov2(querySrc, true)
         }
       }
     }
-  }, [backendOnline, ragInfo, querySrc, cropBox, ragMode])
+  }, [backendOnline, ragInfo, querySrc, cropBox, ragMode, backfillMissingDinov2])
 
   // Keyboard navigation in Compare modal
   useEffect(() => {
@@ -289,6 +332,9 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
 
   const startBackgroundIndex = async () => {
     try {
+      if (!serverVisionAvailable) {
+        await backfillMissingDinov2(50, true)
+      }
       const res = await apiRagStartIndexJob({
         vectorStore,
         extractMetadata: extractOnIndex,

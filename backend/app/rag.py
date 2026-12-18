@@ -452,7 +452,7 @@ def _encode_images_openclip_batch(images: list[Image.Image]) -> list[list[float]
 
 
 def _encode_image_openclip_views(image: Image.Image, *, multi_view: bool = True) -> list[list[float]]:
-    """Return [full_vec, center_crop_vec, hflip_vec, rot180_vec] in one batched forward pass."""
+    """Return [full_vec, focus/trim_vec, hflip_vec, rot180_vec] in one batched forward pass."""
     if not _openclip_available():
         return []
     from PIL import ImageOps
@@ -460,7 +460,9 @@ def _encode_image_openclip_views(image: Image.Image, *, multi_view: bool = True)
     rgb = image.convert("RGB")
     flipped = ImageOps.mirror(rgb)
     if multi_view and min(rgb.size) >= 96:
-        vecs = _encode_images_openclip_batch([rgb, ai.center_crop_image(rgb, 0.72), flipped, rgb.rotate(180)])
+        trimmed = ai.trim_uniform_border(rgb)
+        focus_im = trimmed if trimmed is not None else ai.center_crop_image(rgb, 0.72)
+        vecs = _encode_images_openclip_batch([rgb, focus_im, flipped, rgb.rotate(180)])
         return vecs
     return _encode_images_openclip_batch([rgb, flipped])
 
@@ -1812,6 +1814,167 @@ def index_models_rag(
     }
 
 
+def upsert_dinov2_vectors(
+    items: list[tuple[Any, Any, list[float]]],
+    storage_root: Path,
+    *,
+    db_session=None,
+    engine_label: str = "dinov2:client-browser",
+) -> int:
+    """Persist precomputed 384-dim DINOv2 vectors into Photo + RagVector/Chroma without PyTorch."""
+    if not items:
+        return 0
+    from .db import IS_POSTGRES, VECTOR_DIM, RagVector, SessionLocal, Vector
+
+    store_type = _active_store_type()
+    own_db = db_session is None
+    db = db_session or SessionLocal()
+    added = 0
+    try:
+        pg_rows = []
+        chroma_ids: list[str] = []
+        chroma_embs: list[list[float]] = []
+        chroma_docs: list[str] = []
+        chroma_metas: list[dict[str, Any]] = []
+
+        for model, photo, raw_vec in items:
+            if not raw_vec or len(raw_vec) != VECTOR_DIM:
+                continue
+            arr = np.asarray(raw_vec, dtype=np.float32)
+            norm = float(np.linalg.norm(arr))
+            if norm <= 0.0:
+                continue
+            compact = [round(float(x), 6) for x in (arr / norm).tolist()]
+            if not getattr(photo, "embedding_json", "") or getattr(photo, "embedding_engine", "") == "pillow-fallback":
+                photo.embedding_json = json.dumps(compact)
+                photo.embedding_engine = engine_label
+                if IS_POSTGRES and Vector is not None and hasattr(photo, "embedding"):
+                    photo.embedding = compact
+
+            ai_cat = ""
+            if getattr(model, "ai_metadata_json", ""):
+                try:
+                    ai_cat = str((json.loads(model.ai_metadata_json or "{}") or {}).get("category") or "")
+                except Exception:
+                    ai_cat = ""
+
+            pmeta = {
+                "doc_id": model.model_no,
+                "photo_id": photo.id,
+                "storage_path": photo.storage_path,
+                "thumb_path": getattr(photo, "thumb_path", "") or "",
+                "kind": "dinov2",
+                "category": model.category or "",
+                "ai_category": ai_cat,
+            }
+
+            if store_type == "pgvector":
+                db.query(RagVector).filter(
+                    RagVector.kind == "dinov2",
+                    RagVector.doc_id == model.model_no,
+                    RagVector.photo_id == photo.id,
+                ).delete(synchronize_session=False)
+                pg_rows.append(
+                    RagVector(
+                        kind="dinov2",
+                        doc_id=model.model_no,
+                        photo_id=photo.id,
+                        storage_path=photo.storage_path,
+                        thumb_path=getattr(photo, "thumb_path", "") or "",
+                        child_kind="dinov2",
+                        category=model.category or "",
+                        ai_category=ai_cat,
+                        content=f"{_IMG_FILE_PREFIX}{photo.storage_path}",
+                        embedding_json=json.dumps(compact),
+                        dim=len(compact),
+                    )
+                )
+            else:
+                chroma_ids.append(f"dinov2:{photo.id}")
+                chroma_embs.append(compact)
+                chroma_docs.append(f"{_IMG_FILE_PREFIX}{photo.storage_path}")
+                chroma_metas.append(pmeta)
+            added += 1
+
+        if store_type == "pgvector" and pg_rows:
+            db.add_all(pg_rows)
+        db.commit()
+
+        if store_type == "chroma" and chroma_ids:
+            vs = _open_vectorstore("chroma", "dinov2", _build_dinov2_embeddings(storage_root))
+            if vs is not None:
+                vs._collection.upsert(
+                    ids=chroma_ids,
+                    embeddings=chroma_embs,
+                    documents=chroma_docs,
+                    metadatas=chroma_metas,
+                )
+        elif store_type == "faiss" and chroma_embs:
+            # FAISS rebuilds cleanly from embedding fn if needed; hot matrix isn't used for FAISS
+            pass
+        _invalidate_store_caches(store_type, "dinov2")
+        return added
+    finally:
+        if own_db:
+            db.close()
+
+
+def list_missing_dinov2(db_session, storage_root: Path, url_fn) -> dict[str, Any]:
+    """Sync any DB Photo.embedding_json DINOv2 vectors missing from vector store, then list remaining photos."""
+    from .db import VECTOR_DIM, Model, Photo
+
+    store_type = _active_store_type()
+    entry = _get_hot_matrix("dinov2", _build_dinov2_embeddings(storage_root), store_type=store_type)
+    indexed_photo_ids: set[int] = set()
+    indexed_doc_ids: set[str] = set()
+    if entry and entry.get("metadatas"):
+        for m in entry["metadatas"]:
+            if not m:
+                continue
+            pid = m.get("photo_id")
+            if pid is not None:
+                try:
+                    indexed_photo_ids.add(int(pid))
+                except Exception:
+                    pass
+            elif m.get("doc_id"):
+                indexed_doc_ids.add(str(m["doc_id"]))
+
+    rows = (
+        db_session.query(Model, Photo)
+        .join(Photo, Photo.model_id == Model.id)
+        .order_by(Model.id.desc(), Photo.id.asc())
+        .all()
+    )
+    to_sync: list[tuple[Any, Any, list[float]]] = []
+    missing: list[dict[str, Any]] = []
+    for model, photo in rows:
+        if photo.id in indexed_photo_ids or (model.model_no in indexed_doc_ids and not indexed_photo_ids):
+            continue
+        # Check if Photo already holds a valid DINOv2 vector from upload/migration
+        eng = (photo.embedding_engine or "").lower()
+        if photo.embedding_json and ("dinov2" in eng or (eng == "" and ai.AI_ENGINE == "dinov2")):
+            try:
+                vec = json.loads(photo.embedding_json)
+                if isinstance(vec, list) and len(vec) == VECTOR_DIM:
+                    to_sync.append((model, photo, [float(x) for x in vec]))
+                    continue
+            except Exception:
+                pass
+        src = photo.thumb_path or photo.storage_path
+        if src:
+            missing.append(
+                {
+                    "model_no": model.model_no,
+                    "photo_id": photo.id,
+                    "photo_url": url_fn(src),
+                }
+            )
+
+    synced = upsert_dinov2_vectors(to_sync, storage_root, db_session=db_session, engine_label="dinov2:synced") if to_sync else 0
+    return {"synced": synced, "missing": missing, "total_missing": len(missing)}
+
+
 def get_index_job_status() -> dict[str, Any]:
     with _job_lock:
         return {**_index_job, "errors": list(_index_job["errors"][-20:])}
@@ -2578,13 +2741,17 @@ def search_multivector(
             tail = hits[rerank_n:]
             for h in head:
                 rr = rerank_map.get(h["model_no"])
+                exact_vis = max(float(h.get("dinov2_score") or 0.0), float(h.get("openclip_score") or 0.0))
                 if rr:
                     llm_s = rr["llm_score"]
                     blended = 0.55 * llm_s + 0.45 * h["score"]
                     if llm_s >= 0.75:
                         blended = max(blended, 0.75)
-                    if h["model_no"] in exact_hash_ids:
-                        blended = max(blended, 0.98)
+                    # Never let LLM thumbnail reranking downgrade an exact or near-exact visual match.
+                    if exact_vis >= 0.88:
+                        blended = max(blended, exact_vis)
+                    if exact_vis >= 0.94 or h["model_no"] in exact_hash_ids:
+                        blended = max(blended, 0.96 if exact_vis >= 0.94 else 0.98)
                     h["llm_score"] = round(llm_s, 4)
                     h["match_reason"] = rr["reason"]
                     h["score"] = round(blended, 6)

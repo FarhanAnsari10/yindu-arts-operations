@@ -28,6 +28,7 @@ import {
   setUnauthorizedHandler,
 } from './api.js'
 import { exportModelsToExcel } from './excel.js'
+import { embedQueryDinov2Views, filesToDataURLs } from './clip.js'
 import { makeQrId, nextModelNo, seedDB } from './seed.js'
 
 const KEY = 'yindu-arts-erp-v1'
@@ -315,7 +316,21 @@ export function StoreProvider({ children }) {
         }
       }
       if (isOnline) {
-        const created = await apiCreateModel({ ...fields, modelNo }, rawFiles || [])
+        let clientVecs = []
+        if (backend?.ai?.server_vision_available === false && rawFiles?.length) {
+          try {
+            const srcs = photoSrcs?.length === rawFiles.length ? photoSrcs : await filesToDataURLs(rawFiles)
+            clientVecs = await Promise.all(
+              srcs.map(async (s) => {
+                const vs = await embedQueryDinov2Views(s, 12000, false)
+                return vs?.[0] || []
+              }),
+            )
+          } catch {
+            clientVecs = []
+          }
+        }
+        const created = await apiCreateModel({ ...fields, modelNo }, rawFiles || [], clientVecs)
         patch((d) => {
           d.models = [created, ...d.models.filter((m) => m.modelNo !== created.modelNo)]
           log(d, currentUser, 'Model registered', `${created.modelNo} · ${created.name} · QR ${created.qrId}`)
@@ -357,7 +372,21 @@ export function StoreProvider({ children }) {
     async addModelPhotos(id, srcs, rawFiles = []) {
       const target = db.models.find((x) => x.id === id)
       if (backend.status === 'online' && target?.fromBackend && rawFiles?.length) {
-        const updated = await apiAddModelPhotos(target.modelNo, rawFiles)
+        let clientVecs = []
+        if (backend?.ai?.server_vision_available === false) {
+          try {
+            const list = srcs?.length === rawFiles.length ? srcs : await filesToDataURLs(rawFiles)
+            clientVecs = await Promise.all(
+              list.map(async (s) => {
+                const vs = await embedQueryDinov2Views(s, 12000, false)
+                return vs?.[0] || []
+              }),
+            )
+          } catch {
+            clientVecs = []
+          }
+        }
+        const updated = await apiAddModelPhotos(target.modelNo, rawFiles, clientVecs)
         patch((d) => {
           const idx = d.models.findIndex((x) => x.id === id)
           if (idx >= 0) d.models[idx] = updated
