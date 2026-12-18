@@ -207,10 +207,13 @@ export async function apiHealth() {
 }
 
 export function normalizeApiModel(m) {
-  const photoObjs = Array.isArray(m.photos) ? m.photos : []
+  const photoObjs = Array.isArray(m.photos)
+    ? [...m.photos].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || (a.id ?? 0) - (b.id ?? 0))
+    : []
   const thumbs = photoObjs.map((p) => resolveMediaUrl(p.thumb_url || p.url)).filter(Boolean)
   const fulls = photoObjs.map((p) => resolveMediaUrl(p.url || p.thumb_url)).filter(Boolean)
   const embeddedCount = photoObjs.filter((p) => p.embedded).length
+  const createdDate = (m.created_at || '').slice(0, 10) || new Date().toISOString().slice(0, 10)
   return {
     id: `api-${m.id}`,
     apiId: m.id,
@@ -230,22 +233,53 @@ export function normalizeApiModel(m) {
     embeddedCount,
     qrId: m.qr_id,
     qrPayload: m.qr_payload,
-    createdAt: (m.created_at || '').slice(0, 10) || new Date().toISOString().slice(0, 10),
+    modelDate: (m.model_date || createdDate).slice(0, 10),
+    createdAt: createdDate,
     createdAtFull: m.created_at || '',
+    updatedAt: (m.updated_at || m.created_at || '').slice(0, 10),
+    updatedAtFull: m.updated_at || m.created_at || '',
     fromBackend: true,
   }
 }
 
-export async function apiFetchAllModels() {
+export async function apiFetchModelsPage(params = {}) {
+  const qs = buildQuery({
+    q: params.q,
+    category: params.category,
+    maker: params.maker,
+    date_field: params.dateField,
+    from: params.from,
+    to: params.to,
+    month: params.month,
+    year: params.year,
+    sort: params.sort,
+    include_facets: params.includeFacets ? 'true' : undefined,
+    limit: params.limit ?? 48,
+    offset: params.offset ?? 0,
+  })
+  const page = await request(`/api/models${qs}`)
+  return {
+    items: (page.items || []).map(normalizeApiModel),
+    total: page.total || 0,
+    limit: page.limit || 48,
+    offset: page.offset || 0,
+    hasMore: Boolean(page.has_more),
+    facets: page.facets || null,
+  }
+}
+
+export async function apiFetchAllModels(maxItems = 1000) {
   const all = []
   let offset = 0
-  const limit = 500
-  while (true) {
-    const page = await request(`/api/models?limit=${limit}&offset=${offset}`)
+  const limit = 250
+  let total = 0
+  while (all.length < maxItems) {
+    const page = await request(`/api/models?limit=${limit}&offset=${offset}${offset === 0 ? '&include_facets=true' : ''}`)
     const items = page.items || []
+    total = page.total || 0
     all.push(...items.map(normalizeApiModel))
     offset += items.length
-    if (!items.length || offset >= (page.total || 0)) break
+    if (!items.length || offset >= total) break
   }
   return all
 }
@@ -259,6 +293,8 @@ export async function apiCreateModel(fields, files = [], dinov2Vecs = []) {
   fd.append('material', fields.material || '')
   fd.append('cost', String(Number(fields.cost || 0)))
   fd.append('description', fields.description || '')
+  if (fields.modelDate) fd.append('model_date', fields.modelDate)
+  if (fields.backgroundEmbed != null) fd.append('background_embed', String(Boolean(fields.backgroundEmbed)))
   if (fields.aiMetadataJson) fd.append('ai_metadata_json', fields.aiMetadataJson)
   if (fields.qrId) fd.append('qr_id', fields.qrId)
   if (Array.isArray(dinov2Vecs) && dinov2Vecs.length) {
@@ -322,19 +358,58 @@ export async function apiUpdateModel(modelNo, fields) {
   return normalizeApiModel(res.model)
 }
 
-export async function apiAddModelPhotos(modelNo, files, dinov2Vecs = []) {
+export async function apiAddModelPhotos(modelNo, files, dinov2Vecs = [], { backgroundEmbed = false } = {}) {
   const fd = new FormData()
   for (const f of files) fd.append('photos', f)
   if (Array.isArray(dinov2Vecs) && dinov2Vecs.length) {
     fd.append('dinov2_vecs_json', JSON.stringify(dinov2Vecs))
   }
-  await request(`/api/models/${encodeURIComponent(modelNo)}/photos`, { method: 'POST', body: fd })
-  const res = await request(`/api/models/${encodeURIComponent(modelNo)}`)
+  if (backgroundEmbed) fd.append('background_embed', 'true')
+  const res = await request(`/api/models/${encodeURIComponent(modelNo)}/photos`, { method: 'POST', body: fd })
+  if (res?.model) return normalizeApiModel(res.model)
+  const fresh = await request(`/api/models/${encodeURIComponent(modelNo)}`)
+  return normalizeApiModel(fresh.model)
+}
+
+export async function apiReplaceModelPhoto(modelNo, photoId, file, dinov2Vec = null) {
+  const fd = new FormData()
+  fd.append('photo', file)
+  if (Array.isArray(dinov2Vec) && dinov2Vec.length) {
+    fd.append('dinov2_vec_json', JSON.stringify(dinov2Vec))
+  }
+  const res = await request(`/api/models/${encodeURIComponent(modelNo)}/photos/${encodeURIComponent(photoId)}`, {
+    method: 'PUT',
+    body: fd,
+  })
   return normalizeApiModel(res.model)
+}
+
+export async function apiReorderModelPhotos(modelNo, photoIds) {
+  const res = await request(`/api/models/${encodeURIComponent(modelNo)}/photos/reorder`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ photo_ids: photoIds }),
+  })
+  return normalizeApiModel(res.model)
+}
+
+export async function apiGetModelContext(modelNo) {
+  const res = await request(`/api/models/${encodeURIComponent(modelNo)}/context`)
+  return {
+    ...res,
+    model: res.model ? normalizeApiModel(res.model) : null,
+  }
 }
 
 export async function apiDeleteModel(modelNo) {
   return request(`/api/models/${encodeURIComponent(modelNo)}`, { method: 'DELETE' })
+}
+
+export async function apiDeleteModelPhoto(modelNo, photoId) {
+  const res = await request(`/api/models/${encodeURIComponent(modelNo)}/photos/${encodeURIComponent(photoId)}`, {
+    method: 'DELETE',
+  })
+  return normalizeApiModel(res.model)
 }
 
 export async function apiGetByQr(qrOrModel) {
@@ -488,7 +563,15 @@ export async function apiDownloadExcelExport(params = {}, filename = 'yindu-exce
   return downloadAuthenticatedFile(`/api/excel/export${qs}`, filename)
 }
 
-export async function apiSearchImage({ file, imageUrl, topK = 12, sameThreshold = 0.9, excludeModelNo = '' }) {
+export async function apiSearchImage({
+  file,
+  imageUrl,
+  topK = 12,
+  sameThreshold = 0.9,
+  excludeModelNo = '',
+  excludePhotoId = null,
+  excludeQueryImage = true,
+}) {
   let blob = file
   if (!blob && imageUrl) {
     const isLocalApi = imageUrl.startsWith('/') || (API_BASE && imageUrl.startsWith(API_BASE))
@@ -503,7 +586,9 @@ export async function apiSearchImage({ file, imageUrl, topK = 12, sameThreshold 
   fd.append('top_k', String(topK))
   fd.append('same_threshold', String(sameThreshold))
   fd.append('group_by_model', 'true')
+  fd.append('exclude_query_image', String(Boolean(excludeQueryImage)))
   if (excludeModelNo) fd.append('exclude_model_no', excludeModelNo)
+  if (excludePhotoId != null) fd.append('exclude_photo_id', String(excludePhotoId))
 
   return request('/api/search/image', { method: 'POST', body: fd })
 }
@@ -615,6 +700,8 @@ export async function apiRagSearch({
   sourceModelNo = '',
   topK = 12,
   excludeModelNo = '',
+  excludePhotoId = null,
+  excludeQueryImage = true,
   dinov2Vecs = null,
 }) {
   let blob = file
@@ -638,7 +725,9 @@ export async function apiRagSearch({
   fd.append('rerank', String(Boolean(rerank)))
   if (sourceModelNo) fd.append('source_model_no', sourceModelNo)
   fd.append('top_k', String(topK))
+  fd.append('exclude_query_image', String(Boolean(excludeQueryImage)))
   if (excludeModelNo) fd.append('exclude_model_no', excludeModelNo)
+  if (excludePhotoId != null) fd.append('exclude_photo_id', String(excludePhotoId))
   if (Array.isArray(dinov2Vecs) && dinov2Vecs.length) {
     fd.append('dinov2_vecs_json', JSON.stringify(dinov2Vecs))
   }
@@ -652,4 +741,244 @@ export async function apiRagSearch({
       model: normalizeApiModel(item.model),
     })),
   }
+}
+
+// ---------------------------------------------------------------------------
+// Costings API
+// ---------------------------------------------------------------------------
+
+export async function apiFetchCostings(params = {}) {
+  const qs = buildQuery({
+    model_no: params.modelNo,
+    order_code: params.orderCode,
+    status: params.status,
+    method: params.method,
+    q: params.q,
+    from: params.from,
+    to: params.to,
+    limit: params.limit || 200,
+    offset: params.offset || 0,
+  })
+  return request(`/api/costings${qs}`)
+}
+
+export async function apiCreateCosting(payload) {
+  return request('/api/costings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiUpdateCosting(id, payload) {
+  return request(`/api/costings/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiDeleteCosting(id) {
+  return request(`/api/costings/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+// ---------------------------------------------------------------------------
+// Materials, Model BOMs, Allocations & Movement History API
+// ---------------------------------------------------------------------------
+
+export async function apiFetchMaterials(q = '') {
+  return request(`/api/materials${buildQuery({ q })}`)
+}
+
+export async function apiCreateMaterial(payload) {
+  return request('/api/materials', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiUpdateMaterial(id, payload) {
+  return request(`/api/materials/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiGetModelMaterials(modelNo) {
+  return request(`/api/models/${encodeURIComponent(modelNo)}/materials`)
+}
+
+export async function apiSaveModelMaterials(modelNo, items) {
+  return request(`/api/models/${encodeURIComponent(modelNo)}/materials`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+  })
+}
+
+export async function apiFetchAllocations(params = {}) {
+  const qs = buildQuery({
+    status: params.status,
+    model_no: params.modelNo,
+    mine: params.mine ? 'true' : undefined,
+  })
+  return request(`/api/allocations${qs}`)
+}
+
+export async function apiCreateAllocation(payload) {
+  return request('/api/allocations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiDecideAllocation(id, payload) {
+  return request(`/api/allocations/${encodeURIComponent(id)}/decide`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiFetchMaterialMovements(params = {}) {
+  const qs = buildQuery({
+    material_id: params.materialId,
+    model_no: params.modelNo,
+    limit: params.limit || 150,
+  })
+  return request(`/api/material-movements${qs}`)
+}
+
+// ---------------------------------------------------------------------------
+// Orders & Dispatches API
+// ---------------------------------------------------------------------------
+
+export async function apiFetchOrders(params = {}) {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    from: params.from,
+    to: params.to,
+    date_field: params.dateField,
+  })
+  return request(`/api/orders${qs}`)
+}
+
+export async function apiCreateOrder(payload) {
+  return request('/api/orders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiUpdateOrder(orderRef, payload) {
+  return request(`/api/orders/${encodeURIComponent(orderRef)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiDeleteOrder(orderRef) {
+  return request(`/api/orders/${encodeURIComponent(orderRef)}`, { method: 'DELETE' })
+}
+
+export async function apiCreateDispatch(payload) {
+  return request('/api/dispatches', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Monthly Order Status Excel Manager API
+// ---------------------------------------------------------------------------
+
+export async function apiFetchMonthlySheets(params = {}) {
+  const qs = buildQuery({ year: params.year, month: params.month })
+  return request(`/api/monthly-sheets${qs}`)
+}
+
+export async function apiCreateMonthlySheet(payload) {
+  return request('/api/monthly-sheets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiUpdateMonthlySheet(sheetId, payload) {
+  return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiDeleteMonthlySheet(sheetId) {
+  return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}`, { method: 'DELETE' })
+}
+
+export async function apiFetchMonthlySheetRows(sheetId, params = {}) {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    date_field: params.dateField,
+    from: params.from,
+    to: params.to,
+    limit: params.limit || 500,
+    offset: params.offset || 0,
+  })
+  const res = await request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/rows${qs}`)
+  return {
+    ...res,
+    items: (res.items || []).map((row) => ({
+      ...row,
+      image_url: row.image_url ? resolveMediaUrl(row.image_url) : '',
+    })),
+  }
+}
+
+export async function apiCreateMonthlyRow(sheetId, payload) {
+  const res = await request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/rows`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (res?.row?.image_url) res.row.image_url = resolveMediaUrl(res.row.image_url)
+  return res
+}
+
+export async function apiUpdateMonthlyRow(sheetId, rowId, payload) {
+  const res = await request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/rows/${encodeURIComponent(rowId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (res?.row?.image_url) res.row.image_url = resolveMediaUrl(res.row.image_url)
+  return res
+}
+
+export async function apiDeleteMonthlyRow(sheetId, rowId) {
+  return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/rows/${encodeURIComponent(rowId)}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function apiImportMonthlySheet(sheetId, file) {
+  const fd = new FormData()
+  fd.append('file', file)
+  return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/import`, { method: 'POST', body: fd })
+}
+
+export async function apiDownloadMonthlySheetExport(sheetId, filename = 'monthly-order-status.xlsx', includeImages = true) {
+  return downloadAuthenticatedFile(
+    `/api/monthly-sheets/${encodeURIComponent(sheetId)}/export?include_images=${includeImages ? 'true' : 'false'}`,
+    filename,
+  )
 }

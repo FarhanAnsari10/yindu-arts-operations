@@ -335,7 +335,7 @@ export default function UsersPage({ go }) {
           <table className="tbl min-w-[640px]">
             <thead>
               <tr>
-                <th scope="col">Capability</th>
+                <th scope="col" className="sticky left-0 z-10 bg-[#f8fafc]">Capability</th>
                 <th scope="col">Owner</th>
                 <th scope="col">Admin</th>
                 <th scope="col">Employee</th>
@@ -344,7 +344,7 @@ export default function UsersPage({ go }) {
             <tbody>
               {ALL_PERMS.map((p) => (
                 <tr key={p}>
-                  <td>
+                  <td className="sticky left-0 z-10 bg-white">
                     <span className="font-medium text-slate-900">{PERM_LABELS[p]}</span>
                   </td>
                   {['owner', 'admin', 'employee'].map((r) => (
@@ -363,7 +363,7 @@ export default function UsersPage({ go }) {
                 </tr>
               ))}
               <tr>
-                <td>
+                <td className="sticky left-0 z-10 bg-white">
                   <span className="font-medium text-slate-900">
                     Submit material requests, search catalogue &amp; AI similarity, scan QR labels
                   </span>

@@ -110,6 +110,8 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   const [topK, setTopK] = useState(12)
   const [allPhotos, setAllPhotos] = useState(true)
   const [busy, setBusy] = useState('')
+  const [startingIndex, setStartingIndex] = useState(false)
+  const [dinoSyncState, setDinoSyncState] = useState({ running: false, done: 0, remaining: 0 })
   const [progressText, setProgressText] = useState('')
   const [results, setResults] = useState(null)
   const [queryMeta, setQueryMeta] = useState(null)
@@ -124,6 +126,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   const cameraRef = useRef(null)
   const cancelRef = useRef(false)
   const backfillStartedRef = useRef(false)
+  const backfillingRef = useRef(false)
 
   const backendOnline = backend?.status === 'online'
   const serverVisionAvailable = ragInfo ? ragInfo.server_vision_available !== false : true
@@ -157,40 +160,63 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
     fetchRagInfo()
   }, [fetchRagInfo])
 
-  const backfillMissingDinov2 = useCallback(async (limit = 25, showFeedback = false) => {
+  const backfillMissingDinov2 = useCallback(async (batchLimit = 20, showFeedback = false, maxBatches = 1) => {
+    if (backfillingRef.current) return 0
+    backfillingRef.current = true
+    let totalUpserted = 0
+    const failedIds = new Set()
     try {
-      const missingRes = await apiRagMissingDinov2(limit)
-      const list = missingRes?.missing || []
-      if (!list.length) {
-        if (missingRes?.synced > 0) fetchRagInfo()
-        return 0
-      }
-      const items = []
-      for (const row of list) {
-        let blobUrl = ''
-        try {
-          const blob = await fetchImageBlobCached(row.photo_url)
-          blobUrl = URL.createObjectURL(blob)
-          const vecs = await embedQueryDinov2Views(blobUrl, 15000, false)
-          if (vecs?.[0]?.length === 384) {
-            items.push({ model_no: row.model_no, photo_id: row.photo_id, vector: vecs[0] })
-          }
-        } catch {
-          /* skip individual failed photo */
-        } finally {
-          if (blobUrl) URL.revokeObjectURL(blobUrl)
+      for (let batch = 0; batch < maxBatches; batch++) {
+        const reqLimit = Math.min(200, batchLimit + failedIds.size)
+        const missingRes = await apiRagMissingDinov2(reqLimit)
+        const rawList = missingRes?.missing || []
+        const list = rawList.filter((r) => !failedIds.has(r.photo_id)).slice(0, batchLimit)
+        if (!list.length) {
+          if (missingRes?.synced > 0) fetchRagInfo()
+          break
         }
+        const totalMissing = Math.max(0, Number(missingRes?.total_missing || list.length) - failedIds.size)
+        setDinoSyncState({ running: true, done: totalUpserted, remaining: totalMissing })
+        const items = []
+        for (const row of list) {
+          let blobUrl = ''
+          try {
+            const blob = await fetchImageBlobCached(row.photo_url)
+            blobUrl = URL.createObjectURL(blob)
+            const vecs = await embedQueryDinov2Views(blobUrl, 15000, false)
+            if (vecs?.[0]?.length === 384) {
+              items.push({ model_no: row.model_no, photo_id: row.photo_id, vector: vecs[0] })
+            } else {
+              failedIds.add(row.photo_id)
+            }
+          } catch {
+            failedIds.add(row.photo_id)
+          } finally {
+            if (blobUrl) URL.revokeObjectURL(blobUrl)
+          }
+        }
+        if (items.length) {
+          const up = await apiRagUpsertDinov2(items)
+          const addedNow = up?.upserted || items.length
+          totalUpserted += addedNow
+          if (up?.status) setRagInfo(up.status)
+          setDinoSyncState({ running: true, done: totalUpserted, remaining: Math.max(0, totalMissing - addedNow) })
+        } else {
+          break
+        }
+        if (totalMissing <= list.length) break
       }
-      if (items.length) {
-        const up = await apiRagUpsertDinov2(items)
-        if (up?.status) setRagInfo(up.status)
-        if (showFeedback) showToast(`Indexed ${up?.upserted || items.length} missing photo(s) for visual search.`)
-        return up?.upserted || items.length
+      if (totalUpserted > 0 && showFeedback) {
+        showToast(`Indexed ${totalUpserted} missing photo(s) for visual search.`)
       }
+      return totalUpserted
     } catch {
       /* ignore background backfill error */
+    } finally {
+      backfillingRef.current = false
+      setDinoSyncState({ running: false, done: 0, remaining: 0 })
     }
-    return 0
+    return totalUpserted
   }, [fetchRagInfo, showToast])
 
   useEffect(() => {
@@ -198,7 +224,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       preloadQueryDinov2()
       if (!backfillStartedRef.current) {
         backfillStartedRef.current = true
-        backfillMissingDinov2(25, false)
+        backfillMissingDinov2(20, false, 2)
       }
       if (querySrc && !cropBox && ragMode !== 'multivector_llm') {
         if (querySrc.startsWith('data:') || querySrc.startsWith('blob:')) {
@@ -228,9 +254,18 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
         if (res?.job) setIndexJob(res.job)
         if (res?.status) setRagInfo(res.status)
         if (res?.job && !res.job.running) {
+          fetchRagInfo()
           refreshBackend()
-          if (res.job.phase === 'done') {
-            showToast(`Indexing complete — ${res.job.processed} models updated`)
+          if (res.job.phase === 'error') {
+            showToast(`Indexing failed: ${res.job.errors?.[0]?.error || 'Check server logs'}`)
+          } else if (res.job.phase === 'done') {
+            if (res.job.total === 0) {
+              showToast('AI search index is already up to date')
+            } else if (res.job.errors?.length) {
+              showToast(`Updated ${res.job.processed} model(s) with ${res.job.errors.length} error(s)`)
+            } else {
+              showToast(`Indexing complete — ${res.job.processed} model(s) updated`)
+            }
           }
         }
       } catch {
@@ -238,7 +273,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       }
     }, 2000)
     return () => clearInterval(id)
-  }, [backendOnline, indexJob?.running, refreshBackend, showToast])
+  }, [backendOnline, indexJob?.running, fetchRagInfo, refreshBackend, showToast])
 
   useEffect(() => {
     if (initialQuery) {
@@ -331,10 +366,9 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
   }
 
   const startBackgroundIndex = async () => {
+    if (startingIndex) return
+    setStartingIndex(true)
     try {
-      if (!serverVisionAvailable) {
-        await backfillMissingDinov2(50, true)
-      }
       const res = await apiRagStartIndexJob({
         vectorStore,
         extractMetadata: extractOnIndex,
@@ -344,10 +378,20 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
       })
       if (res?.job) setIndexJob(res.job)
       if (res?.status) setRagInfo(res.status)
-      showToast('Updating AI search index in the background…')
+      if (res?.job && !res.job.running && res.job.phase === 'done' && res.job.total === 0) {
+        showToast('Server AI metadata index is already up to date')
+      } else {
+        showToast('Updating AI search index in the background…')
+      }
       addActivity('AI index job started', `${vectorStore} · extractMetadata=${extractOnIndex}`)
+      if (!serverVisionAvailable) {
+        // Sync all missing browser DINOv2 vectors in batches without blocking the server job
+        backfillMissingDinov2(20, true, 40)
+      }
     } catch (err) {
       showToast(`Could not start indexing job: ${err?.message || err}`)
+    } finally {
+      setStartingIndex(false)
     }
   }
 
@@ -462,6 +506,8 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
           smartQuery,
           rerank: canRerank,
           sourceModelNo: queryFile ? '' : pickModelNo,
+          excludeModelNo: queryFile ? '' : pickModelNo,
+          excludeQueryImage: true,
           topK: Number(topK),
           dinov2Vecs,
         })
@@ -524,6 +570,7 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
           setBusy('')
           return
         }
+        if (p.src === querySrc || (pickModelNo && p.model?.modelNo === pickModelNo)) continue
         i++
         if (!embeddingExists(p.src, am?.id)) {
           await embedImage(p.src, am?.id)
@@ -671,6 +718,11 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                   <span className="text-[12px] text-slate-600">
                     <strong className="font-semibold text-slate-900 tabular-nums">{ragInfo.enriched_models ?? 0}</strong> of{' '}
                     <strong className="font-semibold text-slate-900 tabular-nums">{db.models.length}</strong> models indexed
+                    {!serverVisionAvailable && (ragInfo.chroma?.dinov2_vectors ?? 0) < db.models.length && (
+                      <span className="ml-1.5 text-amber-700">
+                        · <strong className="tabular-nums">{ragInfo.chroma?.dinov2_vectors ?? 0}</strong> visual vectors
+                      </span>
+                    )}
                   </span>
                 )}
               </div>
@@ -704,8 +756,9 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                     <Square size={13} className="text-rose-600" /> Stop ({jobPct}%)
                   </button>
                 ) : (
-                  <button type="button" className={btnPrimary} disabled={!!busy} onClick={startBackgroundIndex}>
-                    <Database size={14} /> Update AI Index
+                  <button type="button" className={btnPrimary} disabled={!!busy || startingIndex} onClick={startBackgroundIndex}>
+                    {startingIndex ? <Loader2 size={14} className="animate-spin" /> : <Database size={14} />}
+                    {startingIndex ? 'Starting…' : 'Update AI Index'}
                   </button>
                 )}
               </>
@@ -730,12 +783,32 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
             <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] font-medium text-slate-800">
               <span className="flex items-center gap-2">
                 <Loader2 size={14} className="animate-spin text-sky-700" />
-                Updating index: model {indexJob.last_model_no || '…'} ({indexJob.processed} / {indexJob.total})
+                Updating index: {indexJob.total > 0 ? `model ${indexJob.last_model_no || '…'} (${indexJob.processed} / ${indexJob.total})` : 'checking missing models…'}
               </span>
               <span className="font-mono text-[11px] text-slate-600">{jobPct}%</span>
             </div>
             <div className="mt-2 h-2 overflow-hidden rounded-full bg-white">
               <div className="h-full rounded-full bg-sky-600 transition-all duration-300" style={{ width: `${Math.max(3, jobPct)}%` }} />
+            </div>
+          </div>
+        )}
+        {dinoSyncState.running && (
+          <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[12px] font-medium text-amber-950">
+            <span className="flex items-center gap-2">
+              <Loader2 size={14} className="animate-spin text-amber-700" />
+              Syncing visual DINOv2 vectors ({dinoSyncState.done} indexed, {dinoSyncState.remaining} remaining)…
+            </span>
+          </div>
+        )}
+        {!indexJob?.running && indexJob?.errors?.length > 0 && (
+          <div className="mt-3.5 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2.5 text-[11.5px] text-amber-950">
+            <TriangleAlert size={14} className="mt-0.5 shrink-0 text-amber-700" aria-hidden="true" />
+            <div className="min-w-0 flex-1">
+              <span className="font-semibold">Last index run had {indexJob.errors.length} issue(s): </span>
+              <span className="break-words">
+                {indexJob.errors[indexJob.errors.length - 1]?.model_no ? `[${indexJob.errors[indexJob.errors.length - 1].model_no}] ` : ''}
+                {indexJob.errors[indexJob.errors.length - 1]?.error}
+              </span>
             </div>
           </div>
         )}

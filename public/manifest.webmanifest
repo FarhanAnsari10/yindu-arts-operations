@@ -1,0 +1,70 @@
+{
+  "id": "/",
+  "name": "Yindu Arts Ygr — Operations",
+  "short_name": "Yindu Ops",
+  "description": "Centralized workspace for model catalogue, AI visual search, QR scanning, orders, and material dispatch.",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#f4f6f9",
+  "theme_color": "#0f172a",
+  "categories": ["business", "productivity"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Scan Rack QR",
+      "short_name": "Scan QR",
+      "description": "Open the camera QR scanner for workshop labels",
+      "url": "/?page=qr-scan",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Model Library",
+      "short_name": "Library",
+      "description": "Browse all models and photographs",
+      "url": "/?page=catalogue",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "AI Visual Search",
+      "short_name": "AI Search",
+      "description": "Find matching designs from a sample photo",
+      "url": "/?page=similarity",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Orders & Dispatch",
+      "short_name": "Orders",
+      "description": "Track production orders and dispatches",
+      "url": "/?page=orders",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

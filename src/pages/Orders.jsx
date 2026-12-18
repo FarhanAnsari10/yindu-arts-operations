@@ -2,19 +2,31 @@ import { useMemo, useState } from 'react'
 import { CalendarDays, Download, PackageCheck, Plus, RotateCcw, Search, Shirt, Trash2, Truck, X } from 'lucide-react'
 import { exportRowsToExcel } from '../lib/excel.js'
 import DispatchCalendar from './DispatchCalendar.jsx'
-import { dispatchedQty, fmtDate, orderStatus, todayISO, useStore } from '../lib/store.jsx'
+import { dispatchedQty, fmtDate, fmtINR, orderStatus, todayISO, useStore } from '../lib/store.jsx'
+import { ModelSelector } from '../components/ModelPicker.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls, statusTone } from '../components/ui.jsx'
 
 const ORDER_STATUSES = ['All', 'Pending', 'Partially dispatched', 'Completed']
 
 export default function Orders({ tab, setTab, go }) {
-  const { db, addOrder, deleteOrder, addDispatch, can, currentUser } = useStore()
+  const { db, addOrder, deleteOrder, addDispatch, can, currentUser, showToast } = useStore()
   const [showOrder, setShowOrder] = useState(false)
   const [dispatchFor, setDispatchFor] = useState(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState('')
   const [dForm, setDForm] = useState({ orderId: '', qty: '', date: todayISO(), note: '' })
   const [dError, setDError] = useState('')
-  const [oForm, setOForm] = useState({ modelNo: '', customer: '', location: '', requiredQty: '', orderDate: todayISO(), notes: '' })
+  const [oForm, setOForm] = useState({
+    modelNo: '',
+    item: '',
+    customer: '',
+    location: '',
+    requiredQty: '',
+    orderDate: todayISO(),
+    dispatchDate: '',
+    deliveryDate: '',
+    notes: '',
+  })
+  const [oModelPreview, setOModelPreview] = useState(null)
   const [filterOrder, setFilterOrder] = useState('All')
   const [orderSearch, setOrderSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState('All')
@@ -65,19 +77,34 @@ export default function Orders({ tab, setTab, go }) {
     setDispatchFor(o ? orderId : '')
   }
 
-  const submitDispatch = (e) => {
+  const submitDispatch = async (e) => {
     e.preventDefault()
-    const err = addDispatch(dForm.orderId, dForm.qty, dForm.date, dForm.note)
+    const err = await addDispatch(dForm.orderId, dForm.qty, dForm.date, dForm.note)
     if (err) setDError(err)
     else setDispatchFor(null)
   }
 
-  const submitOrder = (e) => {
+  const submitOrder = async (e) => {
     e.preventDefault()
     if (!oForm.modelNo.trim() || !(Number(oForm.requiredQty) > 0)) return
-    addOrder(oForm)
-    setShowOrder(false)
-    setOForm({ modelNo: '', customer: '', location: '', requiredQty: '', orderDate: todayISO(), notes: '' })
+    try {
+      await addOrder(oForm)
+      setShowOrder(false)
+      setOForm({
+        modelNo: '',
+        item: '',
+        customer: '',
+        location: '',
+        requiredQty: '',
+        orderDate: todayISO(),
+        dispatchDate: '',
+        deliveryDate: '',
+        notes: '',
+      })
+      setOModelPreview(null)
+    } catch (err) {
+      showToast(err?.message || 'Could not create order.')
+    }
   }
 
   const activeDispatchOrder = enriched.find((o) => o.id === dForm.orderId)
@@ -504,27 +531,49 @@ export default function Orders({ tab, setTab, go }) {
       {showOrder && (
         <Modal
           title="Create production order"
-          sub="Required quantity drives dispatched / pending / completed tracking."
+          sub="Select a model by number or AI Image Search to auto-populate details. Required quantity drives dispatch tracking."
           onClose={() => setShowOrder(false)}
         >
           <form onSubmit={submitOrder} className="grid gap-4 sm:grid-cols-2">
-            <Field label="Model number *">
-              <input
-                required
-                autoFocus
-                className={inputCls}
-                list="model-nos"
+            <Field label="Model selection (Auto-fill & AI Photo Search) *" className="sm:col-span-2">
+              <ModelSelector
                 value={oForm.modelNo}
-                onChange={(e) => setOForm({ ...oForm, modelNo: e.target.value })}
-                placeholder="Pick or type YN-…"
+                onChange={(val) => setOForm((p) => ({ ...p, modelNo: val }))}
+                onSelectContext={(ctx) => {
+                  const m = ctx?.model
+                  setOModelPreview(ctx || null)
+                  if (m) {
+                    setOForm((p) => ({
+                      ...p,
+                      modelNo: m.modelNo,
+                      item: m.name || p.item,
+                      customer: p.customer || ctx.orders?.[0]?.customer || '',
+                    }))
+                  }
+                }}
+                placeholder="Type model no, name, or click AI Photo…"
               />
-              <datalist id="model-nos">
-                {db.models.map((m) => (
-                  <option key={m.id} value={m.modelNo}>
-                    {m.name}
-                  </option>
-                ))}
-              </datalist>
+            </Field>
+            {oModelPreview?.model && (
+              <div className="sm:col-span-2 flex items-center gap-3 rounded-xl border border-orange-200 bg-orange-50/50 p-2.5 text-[12px]">
+                <img
+                  src={oModelPreview.model.thumbPhotos?.[0] || oModelPreview.model.photos?.[0]}
+                  alt=""
+                  className="h-12 w-12 rounded-lg bg-white object-contain p-0.5 ring-1 ring-slate-200"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="font-semibold text-slate-900">
+                    {oModelPreview.model.modelNo} · {oModelPreview.model.name}
+                  </div>
+                  <div className="text-[11px] text-slate-600">
+                    Cost: {fmtINR(oModelPreview.latest_costing?.cost_per_piece ?? oModelPreview.model.cost)} · BOM items:{' '}
+                    {oModelPreview.material_requirements?.length || 0}
+                  </div>
+                </div>
+              </div>
+            )}
+            <Field label="Item / Design Name">
+              <input className={inputCls} value={oForm.item} onChange={(e) => setOForm({ ...oForm, item: e.target.value })} placeholder="Auto-filled from model" />
             </Field>
             <Field label="Required quantity (pcs) *">
               <input
@@ -544,6 +593,12 @@ export default function Orders({ tab, setTab, go }) {
             </Field>
             <Field label="Order date">
               <input type="date" className={inputCls} value={oForm.orderDate} onChange={(e) => setOForm({ ...oForm, orderDate: e.target.value })} />
+            </Field>
+            <Field label="Material dispatch date">
+              <input type="date" className={inputCls} value={oForm.dispatchDate} onChange={(e) => setOForm({ ...oForm, dispatchDate: e.target.value })} />
+            </Field>
+            <Field label="Est. / Conf. delivery date">
+              <input type="date" className={inputCls} value={oForm.deliveryDate} onChange={(e) => setOForm({ ...oForm, deliveryDate: e.target.value })} />
             </Field>
             <Field label="Notes">
               <input className={inputCls} value={oForm.notes} onChange={(e) => setOForm({ ...oForm, notes: e.target.value })} />

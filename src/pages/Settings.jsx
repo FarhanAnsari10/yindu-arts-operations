@@ -1,11 +1,13 @@
 import { useMemo, useRef, useState } from 'react'
-import { Cpu, Database, Download, HardDrive, RotateCcw, Save, ShieldCheck, Smartphone, Sparkles, Trash2, Upload } from 'lucide-react'
+import { Cpu, Database, Download, HardDrive, MonitorSmartphone, RotateCcw, Save, ShieldCheck, Smartphone, Sparkles, Trash2, Upload } from 'lucide-react'
 import { CLIP_MODEL_ID, clearEmbeddingCache, embeddingExists } from '../lib/clip.js'
+import { usePwaInstall } from '../lib/pwa.js'
 import { useStore } from '../lib/store.jsx'
 import { Badge, ConfirmDialog, Field, PageHeader, StatCard, btnDanger, btnGhost, btnPrimary, inputCls } from '../components/ui.jsx'
 
 export default function Settings({ go }) {
   const { db, currentUser, updateSettings, exportBackup, importBackup, resetData, can, showToast } = useStore()
+  const { installed, canPrompt, ios, promptInstall } = usePwaInstall()
   const [form, setForm] = useState({ ...db.settings })
   const [tick, setTick] = useState(0)
   const [confirmReset, setConfirmReset] = useState(false)
@@ -105,6 +107,42 @@ export default function Settings({ go }) {
         </form>
 
         <div className="space-y-5">
+          <section className="panel p-5 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-[19px] text-slate-900">Desktop &amp; Mobile App</h2>
+              <Badge tone={installed ? 'sage' : 'blue'} dot>
+                {installed ? 'Installed App Mode' : 'Web Browser Mode'}
+              </Badge>
+            </div>
+            <p className="mt-1 text-[12px] leading-relaxed text-slate-500">
+              {installed
+                ? 'Running in standalone app mode with full-screen workspace, camera QR scanning, and quick app shortcuts.'
+                : 'Install Yindu Ops on your phone or desktop computer for a full-screen app experience with one-tap QR scanning.'}
+            </p>
+            {!installed && (
+              <div className="mt-4">
+                {canPrompt ? (
+                  <button
+                    type="button"
+                    className={btnPrimary}
+                    onClick={async () => {
+                      const res = await promptInstall()
+                      if (res.outcome === 'accepted') showToast('Yindu Ops installed on this device!')
+                    }}
+                  >
+                    <MonitorSmartphone size={14} /> Install Yindu Ops App
+                  </button>
+                ) : (
+                  <p className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-slate-600">
+                    {ios
+                      ? 'On iPhone/iPad Safari: tap the Share button at the bottom and choose “Add to Home Screen”.'
+                      : 'On Chrome/Edge: click the Install App icon in the address bar (desktop) or open the browser ⋮ menu → “Install app” (Android).'}
+                  </p>
+                )}
+              </div>
+            )}
+          </section>
+
           <section className="panel p-5 sm:p-6">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display text-[19px] text-slate-900">Account Security &amp; 2FA</h2>

@@ -246,6 +246,40 @@ function trimUniformBorderCanvas(canvas, threshold = 18, minShrink = 0.10) {
   }
 }
 
+function padBorderCanvas(canvas, padFrac = 0.18) {
+  if (!canvas || canvas.width < 32 || canvas.height < 32) return null
+  try {
+    const w = canvas.width
+    const h = canvas.height
+    const ctx = canvas.getContext('2d')
+    const { data } = ctx.getImageData(0, 0, w, h)
+    const sample = (x, y) => {
+      const i = (y * w + x) * 4
+      return [data[i], data[i + 1], data[i + 2]]
+    }
+    const edges = [
+      sample(0, 0), sample(w - 1, 0), sample(0, h - 1), sample(w - 1, h - 1),
+      sample(Math.floor(w / 2), 0), sample(Math.floor(w / 2), h - 1),
+      sample(0, Math.floor(h / 2)), sample(w - 1, Math.floor(h / 2)),
+    ]
+    const med = [0, 1, 2].map((c) => edges.map((p) => p[c]).sort((a, b) => a - b)[4])
+    const side = Math.min(320, Math.round(Math.max(w, h) * (1 + padFrac * 2)))
+    const scale = Math.min((side * (1 - padFrac * 2)) / w, (side * (1 - padFrac * 2)) / h)
+    const dw = Math.max(16, Math.round(w * scale))
+    const dh = Math.max(16, Math.round(h * scale))
+    const out = document.createElement('canvas')
+    out.width = side
+    out.height = side
+    const octx = out.getContext('2d')
+    octx.fillStyle = `rgb(${med[0]}, ${med[1]}, ${med[2]})`
+    octx.fillRect(0, 0, side, side)
+    octx.drawImage(canvas, 0, 0, w, h, Math.round((side - dw) / 2), Math.round((side - dh) / 2), dw, dh)
+    return out
+  } catch {
+    return null
+  }
+}
+
 const _dinov2QueryCache = new Map()
 const _dinov2InFlight = new Map()
 
@@ -301,10 +335,17 @@ export async function embedQueryDinov2Views(src, timeoutMs = 35000, multiView = 
             const center = await runCanvas(centerCanvas).catch(() => null)
             if (center) views.push(center)
           }
+          const paddedCanvas = padBorderCanvas(primaryCanvas, 0.18)
+          if (paddedCanvas) {
+            const paddedVec = await runCanvas(paddedCanvas).catch(() => null)
+            if (paddedVec) views.push(paddedVec)
+          }
         }
-        const flipCanvas = await imageToCanvas(src, true, 256, 1.0)
-        const flipped = await runCanvas(flipCanvas).catch(() => null)
-        if (flipped) views.push(flipped)
+        if (views.length < 4) {
+          const flipCanvas = await imageToCanvas(src, true, 256, 1.0)
+          const flipped = await runCanvas(flipCanvas).catch(() => null)
+          if (flipped) views.push(flipped)
+        }
       }
       if (_dinov2QueryCache.size >= 16) {
         const firstKey = _dinov2QueryCache.keys().next().value

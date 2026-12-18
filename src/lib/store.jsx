@@ -2,16 +2,30 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import {
   apiAddModelPhotos,
   apiChangePassword,
+  apiCreateAllocation,
+  apiCreateCosting,
+  apiCreateDispatch,
+  apiCreateMaterial,
   apiCreateModel,
+  apiCreateOrder,
   apiCreateUser,
+  apiDecideAllocation,
+  apiDeleteCosting,
   apiDeleteExcelBatch,
   apiDeleteModel,
+  apiDeleteModelPhoto,
+  apiDeleteOrder,
   apiDisable2fa,
   apiDownloadModelsExcel,
   apiEnable2fa,
-  apiFetchAllModels,
+  apiFetchAllocations,
+  apiFetchCostings,
   apiFetchExcelBatches,
   apiFetchExcelRecords,
+  apiFetchMaterialMovements,
+  apiFetchMaterials,
+  apiFetchModelsPage,
+  apiFetchOrders,
   apiFetchUsers,
   apiGetMe,
   apiHealth,
@@ -20,8 +34,13 @@ import {
   apiLogout,
   apiLogoutAll,
   apiRegenerateBackupCodes,
+  apiReorderModelPhotos,
+  apiReplaceModelPhoto,
   apiSetup2fa,
+  apiUpdateCosting,
+  apiUpdateMaterial,
   apiUpdateModel,
+  apiUpdateOrder,
   apiUpdateUser,
   apiVerifyLogin2fa,
   setAuthToken,
@@ -93,11 +112,76 @@ function loadDB() {
   return seedDB()
 }
 
+function normalizeApiOrder(o) {
+  return {
+    id: o.order_code || `OD-${o.id}`,
+    apiId: o.id,
+    orderCode: o.order_code || `OD-${o.id}`,
+    modelId: o.model_id || null,
+    modelNo: o.model_no || '',
+    item: o.item || o.model_no || '',
+    customer: o.customer || '',
+    location: o.location || '',
+    requiredQty: Number(o.required_qty || 0),
+    orderDate: o.order_date || '',
+    dispatchDate: o.dispatch_date || '',
+    deliveryDate: o.delivery_date || '',
+    notes: o.notes || '',
+    createdByName: o.created_by_name || '',
+    fromBackend: true,
+  }
+}
+
+function normalizeApiDispatch(d) {
+  return {
+    id: d.dispatch_code || `d-${d.id}`,
+    apiId: d.id,
+    orderId: d.order_code || `OD-${d.order_id}`,
+    orderCode: d.order_code || '',
+    qty: Number(d.qty || 0),
+    date: d.dispatch_date || '',
+    by: d.by || '',
+    note: d.note || '',
+    fromBackend: true,
+  }
+}
+
+function normalizeApiAllocation(a) {
+  return {
+    id: a.request_code || `AL-${a.id}`,
+    apiId: a.id,
+    requestCode: a.request_code || `AL-${a.id}`,
+    modelNo: a.model_no || '',
+    materialId: a.material_id || null,
+    material: a.material_name || '',
+    requiredQty: Number(a.required_qty || 0),
+    unit: a.unit || 'pcs',
+    qty: a.qty_label || `${a.required_qty || 0} ${a.unit || ''}`.trim(),
+    availableQty: a.available_qty,
+    shortageQty: a.shortage_qty,
+    availabilityStatus: a.availability_status || 'Unregistered',
+    note: a.note || '',
+    status: a.status || 'Pending',
+    requestedBy: a.requested_by_uid || '',
+    requestedByName: a.requested_by_name || '',
+    decidedBy: a.decided_by_uid || '',
+    decidedByName: a.decided_by_name || '',
+    decidedAt: a.decided_at || '',
+    createdAt: a.created_at || '',
+    history: Array.isArray(a.history) ? a.history : [],
+    fromBackend: true,
+  }
+}
+
 export function StoreProvider({ children }) {
   const [db, setDb] = useState(loadDB)
   const [currentUser, setCurrentUser] = useState(null)
   const [authReady, setAuthReady] = useState(false)
   const [backend, setBackend] = useState({ status: 'checking', ai: null, storage: null, database: '' })
+  const [catalogueMeta, setCatalogueMeta] = useState({ total: 0, totalPhotos: 0, categories: [], makers: [] })
+  const [materials, setMaterials] = useState([])
+  const [materialMovements, setMaterialMovements] = useState([])
+  const [costings, setCostings] = useState([])
   const [excelMeta, setExcelMeta] = useState({
     total: 0,
     unmatchedCount: 0,
@@ -113,6 +197,9 @@ export function StoreProvider({ children }) {
         ...db,
         users: [],
         models: db.models.filter((m) => !m.fromBackend),
+        orders: db.orders.filter((o) => !o.fromBackend),
+        dispatches: db.dispatches.filter((d) => !d.fromBackend),
+        allocations: db.allocations.filter((a) => !a.fromBackend),
         excelRecords: db.excelRecords.filter((r) => !r.fromBackend),
       }
       localStorage.setItem(KEY, JSON.stringify(toSave))
@@ -143,10 +230,16 @@ export function StoreProvider({ children }) {
   const clearAuthState = useCallback(() => {
     setAuthToken('')
     setCurrentUser(null)
+    setMaterials([])
+    setMaterialMovements([])
+    setCostings([])
     setDb((prev) => ({
       ...prev,
       users: [],
       models: prev.models.filter((m) => !m.fromBackend),
+      orders: prev.orders.filter((o) => !o.fromBackend),
+      dispatches: prev.dispatches.filter((d) => !d.fromBackend),
+      allocations: prev.allocations.filter((a) => !a.fromBackend),
       excelRecords: prev.excelRecords.filter((r) => !r.fromBackend),
     }))
   }, [])
@@ -181,10 +274,63 @@ export function StoreProvider({ children }) {
     } catch { /* ignore if not authenticated */ }
   }, [])
 
+  const refreshOrders = useCallback(async () => {
+    try {
+      const res = await apiFetchOrders()
+      const orders = (res.orders || []).map(normalizeApiOrder)
+      const dispatches = (res.dispatches || []).map(normalizeApiDispatch)
+      setDb((prev) => ({ ...prev, orders, dispatches }))
+    } catch { /* keep existing state */ }
+  }, [])
+
+  const refreshMaterials = useCallback(async () => {
+    try {
+      const [matRes, allocRes, movRes] = await Promise.all([
+        apiFetchMaterials(),
+        apiFetchAllocations(),
+        apiFetchMaterialMovements({ limit: 150 }),
+      ])
+      setMaterials(matRes.items || [])
+      setMaterialMovements(movRes.items || [])
+      setDb((prev) => ({ ...prev, allocations: (allocRes.items || []).map(normalizeApiAllocation) }))
+    } catch { /* keep existing state */ }
+  }, [])
+
+  const refreshCostings = useCallback(async () => {
+    try {
+      const res = await apiFetchCostings({ limit: 250 })
+      setCostings(res.items || [])
+    } catch { /* keep existing state */ }
+  }, [])
+
   const loadAuthenticatedWorkspace = useCallback(async () => {
     try {
-      const [models, usersRes] = await Promise.all([apiFetchAllModels(), apiFetchUsers()])
-      setDb((prev) => ({ ...prev, models, users: usersRes.items || [] }))
+      const [modelsPage, usersRes, ordersRes, matRes, allocRes, movRes, costRes] = await Promise.all([
+        apiFetchModelsPage({ limit: 200, offset: 0, includeFacets: true }),
+        apiFetchUsers(),
+        apiFetchOrders().catch(() => null),
+        apiFetchMaterials().catch(() => null),
+        apiFetchAllocations().catch(() => null),
+        apiFetchMaterialMovements({ limit: 150 }).catch(() => null),
+        apiFetchCostings({ limit: 250 }).catch(() => null),
+      ])
+      setCatalogueMeta({
+        total: modelsPage.total || modelsPage.items.length,
+        totalPhotos: modelsPage.facets?.total_photos || 0,
+        categories: modelsPage.facets?.categories || [],
+        makers: modelsPage.facets?.makers || [],
+      })
+      if (matRes) setMaterials(matRes.items || [])
+      if (movRes) setMaterialMovements(movRes.items || [])
+      if (costRes) setCostings(costRes.items || [])
+      setDb((prev) => ({
+        ...prev,
+        models: modelsPage.items,
+        users: usersRes.items || [],
+        orders: ordersRes ? (ordersRes.orders || []).map(normalizeApiOrder) : prev.orders,
+        dispatches: ordersRes ? (ordersRes.dispatches || []).map(normalizeApiDispatch) : prev.dispatches,
+        allocations: allocRes ? (allocRes.items || []).map(normalizeApiAllocation) : prev.allocations,
+      }))
     } catch { /* keep existing state on transient error */ }
     await refreshExcel()
   }, [refreshExcel])
@@ -226,7 +372,9 @@ export function StoreProvider({ children }) {
   const excelCount = backend.status === 'online' ? excelMeta.total : db.excelRecords.length
 
   const api = useMemo(() => ({
-    db, backend, authReady, refreshBackend, refreshExcel, refreshUsers, excelMeta, excelCount, currentUser, toast, showToast, setToast,
+    db, backend, authReady, refreshBackend, refreshExcel, refreshUsers, refreshOrders, refreshMaterials, refreshCostings,
+    catalogueMeta, materials, materialMovements, costings,
+    excelMeta, excelCount, currentUser, toast, showToast, setToast,
     can: (perm) => can(currentUser, perm),
     isOwner: currentUser?.role === 'owner',
 
@@ -344,7 +492,7 @@ export function StoreProvider({ children }) {
         material: fields.material, cost: Number(fields.cost || 0), description: fields.description || '',
         photos: photoSrcs?.length ? photoSrcs : ['/yindu-arts-logo.png'],
         photoCount: photoSrcs?.length || 0,
-        qrId, createdAt: todayISO(), createdAtFull: nowISO(),
+        qrId, modelDate: fields.modelDate || todayISO(), createdAt: todayISO(), createdAtFull: nowISO(), updatedAt: todayISO(),
       }
       patch((d) => {
         d.models.unshift(model)
@@ -352,28 +500,148 @@ export function StoreProvider({ children }) {
       })
       return model
     },
-    async updateModel(id, fields) {
-      const target = db.models.find((x) => x.id === id)
+    async updateModel(id, fields, fallbackModel = null) {
+      const target = db.models.find((x) => x.id === id) || fallbackModel
+      const payload = { ...fields }
+      if (payload.modelNo !== undefined) {
+        payload.model_no = payload.modelNo
+        delete payload.modelNo
+      }
+      if (payload.modelDate !== undefined) {
+        payload.model_date = payload.modelDate
+        delete payload.modelDate
+      }
       if (backend.status === 'online' && target?.fromBackend) {
-        const updated = await apiUpdateModel(target.modelNo, fields)
+        const updated = await apiUpdateModel(target.modelNo, payload)
         patch((d) => {
-          const idx = d.models.findIndex((x) => x.id === id)
+          const idx = d.models.findIndex((x) => x.id === id || x.modelNo === target.modelNo)
           if (idx >= 0) d.models[idx] = updated
-          log(d, currentUser, 'Model updated', `${updated.modelNo}`)
-        }, 'Model saved')
-        return
+          else d.models.unshift(updated)
+          if (target.modelNo !== updated.modelNo) {
+            for (const o of d.orders || []) if (o.modelNo === target.modelNo) o.modelNo = updated.modelNo
+            for (const a of d.allocations || []) if (a.modelNo === target.modelNo) a.modelNo = updated.modelNo
+            for (const r of d.excelRecords || []) if (r.modelNo === target.modelNo) r.modelNo = updated.modelNo
+          }
+          log(d, currentUser, 'Model updated', `${updated.modelNo} · ${updated.name}`)
+        }, 'Model updated')
+        if (target.modelNo !== updated.modelNo) {
+          setCostings((prev) => prev.map((c) => (c.model_no === target.modelNo ? { ...c, model_no: updated.modelNo } : c)))
+        }
+        return updated
+      }
+      let nextModel = null
+      patch((d) => {
+        const m = d.models.find((x) => x.id === id)
+        if (m) {
+          const prevNo = m.modelNo
+          Object.assign(m, fields, { updatedAt: todayISO() })
+          if (fields.modelNo && fields.modelNo !== prevNo) {
+            for (const o of d.orders || []) if (o.modelNo === prevNo) o.modelNo = fields.modelNo
+            for (const a of d.allocations || []) if (a.modelNo === prevNo) a.modelNo = fields.modelNo
+          }
+          nextModel = { ...m }
+        }
+        log(d, currentUser, 'Model updated', `${m?.modelNo || id}`)
+      }, 'Model updated')
+      return nextModel
+    },
+    async deleteModelPhoto(id, photoIndex, fallbackModel = null) {
+      const target = db.models.find((x) => x.id === id) || fallbackModel
+      if (!target) return null
+      const meta = target.photoMeta?.[photoIndex]
+      if (backend.status === 'online' && target?.fromBackend && meta?.id) {
+        const updated = await apiDeleteModelPhoto(target.modelNo, meta.id)
+        patch((d) => {
+          const idx = d.models.findIndex((x) => x.id === id || x.modelNo === target.modelNo)
+          if (idx >= 0) d.models[idx] = updated
+          log(d, currentUser, 'Photo removed', `${updated.modelNo}`)
+        }, 'Photo removed')
+        return updated
       }
       patch((d) => {
         const m = d.models.find((x) => x.id === id)
-        if (m) Object.assign(m, fields)
-        log(d, currentUser, 'Model updated', `${m?.modelNo || id}`)
-      }, 'Model saved')
+        if (m) {
+          m.photos = (m.photos || []).filter((_, i) => i !== photoIndex)
+          if (m.fullPhotos) m.fullPhotos = m.fullPhotos.filter((_, i) => i !== photoIndex)
+          if (m.thumbPhotos) m.thumbPhotos = m.thumbPhotos.filter((_, i) => i !== photoIndex)
+          if (m.photoMeta) m.photoMeta = m.photoMeta.filter((_, i) => i !== photoIndex)
+          m.photoCount = m.photos.length
+        }
+        log(d, currentUser, 'Photo removed', `${m?.modelNo || id}`)
+      }, 'Photo removed')
+      return null
     },
-    async addModelPhotos(id, srcs, rawFiles = []) {
-      const target = db.models.find((x) => x.id === id)
+    async replaceModelPhoto(id, photoIndex, file, fallbackModel = null) {
+      const target = db.models.find((x) => x.id === id) || fallbackModel
+      if (!target || !file) return null
+      const meta = target.photoMeta?.[photoIndex]
+      if (backend.status === 'online' && target?.fromBackend && meta?.id) {
+        let clientVec = null
+        if (backend?.ai?.server_vision_available === false) {
+          try {
+            const [src] = await filesToDataURLs([file])
+            const vs = await embedQueryDinov2Views(src, 12000, false)
+            clientVec = vs?.[0] || null
+          } catch {
+            clientVec = null
+          }
+        }
+        const updated = await apiReplaceModelPhoto(target.modelNo, meta.id, file, clientVec)
+        patch((d) => {
+          const idx = d.models.findIndex((x) => x.id === id || x.modelNo === target.modelNo)
+          if (idx >= 0) d.models[idx] = updated
+          log(d, currentUser, 'Photo replaced', `${updated.modelNo} · slot ${photoIndex + 1}`)
+        }, 'Photograph replaced')
+        return updated
+      }
+      const [src] = await filesToDataURLs([file])
+      let nextModel = null
+      patch((d) => {
+        const m = d.models.find((x) => x.id === id)
+        if (m) {
+          m.photos = (m.photos || []).map((p, i) => (i === photoIndex ? src : p))
+          if (m.fullPhotos) m.fullPhotos = m.fullPhotos.map((p, i) => (i === photoIndex ? src : p))
+          if (m.thumbPhotos) m.thumbPhotos = m.thumbPhotos.map((p, i) => (i === photoIndex ? src : p))
+          nextModel = { ...m }
+        }
+        log(d, currentUser, 'Photo replaced', `${m?.modelNo || id}`)
+      }, 'Photograph replaced')
+      return nextModel
+    },
+    async reorderModelPhotos(id, newOrderIndicesOrIds, fallbackModel = null) {
+      const target = db.models.find((x) => x.id === id) || fallbackModel
+      if (!target) return null
+      if (backend.status === 'online' && target?.fromBackend && target.photoMeta?.length) {
+        const photoIds = newOrderIndicesOrIds
+          .map((item) => (typeof item === 'number' && target.photoMeta[item] ? target.photoMeta[item].id : item))
+          .filter(Boolean)
+        const updated = await apiReorderModelPhotos(target.modelNo, photoIds)
+        patch((d) => {
+          const idx = d.models.findIndex((x) => x.id === id || x.modelNo === target.modelNo)
+          if (idx >= 0) d.models[idx] = updated
+          log(d, currentUser, 'Photos reordered', `${updated.modelNo}`)
+        }, 'Photo order saved')
+        return updated
+      }
+      let nextModel = null
+      patch((d) => {
+        const m = d.models.find((x) => x.id === id)
+        if (m && Array.isArray(newOrderIndicesOrIds)) {
+          const pick = (arr) => (arr ? newOrderIndicesOrIds.map((idx) => arr[idx]).filter(Boolean) : undefined)
+          m.photos = pick(m.photos) || m.photos
+          if (m.fullPhotos) m.fullPhotos = pick(m.fullPhotos)
+          if (m.thumbPhotos) m.thumbPhotos = pick(m.thumbPhotos)
+          nextModel = { ...m }
+        }
+        log(d, currentUser, 'Photos reordered', `${m?.modelNo || id}`)
+      }, 'Photo order saved')
+      return nextModel
+    },
+    async addModelPhotos(id, srcs, rawFiles = [], { backgroundEmbed = false, fallbackModel = null } = {}) {
+      const target = db.models.find((x) => x.id === id) || fallbackModel
       if (backend.status === 'online' && target?.fromBackend && rawFiles?.length) {
         let clientVecs = []
-        if (backend?.ai?.server_vision_available === false) {
+        if (!backgroundEmbed && backend?.ai?.server_vision_available === false) {
           try {
             const list = srcs?.length === rawFiles.length ? srcs : await filesToDataURLs(rawFiles)
             clientVecs = await Promise.all(
@@ -386,19 +654,23 @@ export function StoreProvider({ children }) {
             clientVecs = []
           }
         }
-        const updated = await apiAddModelPhotos(target.modelNo, rawFiles, clientVecs)
+        const updated = await apiAddModelPhotos(target.modelNo, rawFiles, clientVecs, { backgroundEmbed })
         patch((d) => {
-          const idx = d.models.findIndex((x) => x.id === id)
+          const idx = d.models.findIndex((x) => x.id === id || x.modelNo === target.modelNo)
           if (idx >= 0) d.models[idx] = updated
           log(d, currentUser, 'Photos added', `${updated.modelNo} · +${rawFiles.length} photograph(s)`)
         }, `${rawFiles.length} photograph(s) added`)
-        return
+        return updated
       }
       patch((d) => {
         const m = d.models.find((x) => x.id === id)
-        if (m) m.photos = [...m.photos, ...srcs]
+        if (m) {
+          m.photos = [...m.photos, ...srcs]
+          m.photoCount = m.photos.length
+        }
         log(d, currentUser, 'Photos added', `${m?.modelNo} · +${srcs.length} photograph(s)`)
       }, `${srcs.length} photograph(s) added`)
+      return null
     },
     async deleteModel(id, modelHint = null) {
       const target =
@@ -433,20 +705,60 @@ export function StoreProvider({ children }) {
       }, 'Model deleted')
     },
 
-    addOrder(fields) {
+    async addOrder(fields) {
+      if (backend.status === 'online') {
+        const res = await apiCreateOrder({
+          model_no: fields.modelNo,
+          item: fields.item || '',
+          customer: fields.customer || '',
+          location: fields.location || '',
+          required_qty: Number(fields.requiredQty || 0),
+          order_date: fields.orderDate || todayISO(),
+          dispatch_date: fields.dispatchDate || '',
+          delivery_date: fields.deliveryDate || '',
+          notes: fields.notes || '',
+        })
+        const created = normalizeApiOrder(res.order)
+        patch((d) => {
+          d.orders.unshift(created)
+          log(d, currentUser, 'Order created', `${created.id} · ${created.modelNo} · ${created.requiredQty} pcs`)
+        }, 'Order created')
+        return created
+      }
+      let order = null
       patch((d) => {
         const model = d.models.find((m) => m.modelNo === fields.modelNo)
         const seq = 2092 + d.orders.length
-        const order = {
+        order = {
           id: `OD-${seq}`, modelNo: fields.modelNo, item: model?.name || fields.item || fields.modelNo,
           customer: fields.customer, location: fields.location || '', requiredQty: Number(fields.requiredQty || 0),
-          orderDate: fields.orderDate || todayISO(), notes: fields.notes || '',
+          orderDate: fields.orderDate || todayISO(), dispatchDate: fields.dispatchDate || '', deliveryDate: fields.deliveryDate || '', notes: fields.notes || '',
         }
         d.orders.unshift(order)
         log(d, currentUser, 'Order created', `${order.id} · ${order.modelNo} · ${order.requiredQty} pcs`)
       }, 'Order created')
+      return order
     },
-    deleteOrder(id) {
+    async updateOrder(id, fields) {
+      if (backend.status === 'online') {
+        const res = await apiUpdateOrder(id, fields)
+        const updated = normalizeApiOrder(res.order)
+        patch((d) => {
+          d.orders = d.orders.map((o) => (o.id === id || o.apiId === updated.apiId ? updated : o))
+          log(d, currentUser, 'Order updated', `${updated.id}`)
+        }, 'Order updated')
+        return updated
+      }
+      patch((d) => {
+        const o = d.orders.find((x) => x.id === id)
+        if (o) Object.assign(o, fields)
+      }, 'Order updated')
+      return null
+    },
+    async deleteOrder(id) {
+      if (backend.status === 'online') {
+        await apiDeleteOrder(id)
+      }
       patch((d) => {
         const o = d.orders.find((x) => x.id === id)
         d.orders = d.orders.filter((x) => x.id !== id)
@@ -454,12 +766,30 @@ export function StoreProvider({ children }) {
         log(d, currentUser, 'Order deleted', `${id} · ${o?.modelNo || ''}`)
       }, 'Order deleted')
     },
-    addDispatch(orderId, qty, date, note) {
+    async addDispatch(orderId, qty, date, note) {
       const order = db.orders.find((o) => o.id === orderId)
       const already = dispatchedQty(orderId, db.dispatches)
       const remaining = Number(order?.requiredQty || 0) - already
       if (!order || Number(qty) <= 0) return 'Enter a quantity greater than zero.'
       if (Number(qty) > remaining) return `Only ${remaining} pcs pending on ${orderId} — dispatch cannot exceed required quantity.`
+      if (backend.status === 'online' && order.fromBackend) {
+        try {
+          const res = await apiCreateDispatch({
+            order_code: order.orderCode || order.id,
+            qty: Number(qty),
+            dispatch_date: date || todayISO(),
+            note: note || '',
+          })
+          const created = normalizeApiDispatch(res.dispatch)
+          patch((d) => {
+            d.dispatches.unshift(created)
+            log(d, currentUser, 'Dispatch recorded', `${orderId} · ${order.modelNo} · ${qty} pcs`)
+          }, `Dispatch recorded for ${orderId}`)
+          return ''
+        } catch (err) {
+          return err?.message || 'Could not record dispatch.'
+        }
+      }
       patch((d) => {
         d.dispatches.unshift({ id: uid('d'), orderId, qty: Number(qty), date: date || todayISO(), by: currentUser?.name || '', note: note || '' })
         log(d, currentUser, 'Dispatch recorded', `${orderId} · ${order.modelNo} · ${qty} pcs`)
@@ -467,7 +797,25 @@ export function StoreProvider({ children }) {
       return ''
     },
 
-    submitAllocation(fields) {
+    async submitAllocation(fields) {
+      if (backend.status === 'online') {
+        const res = await apiCreateAllocation({
+          material_id: fields.materialId || undefined,
+          material_name: fields.material || fields.materialName || '',
+          required_qty: fields.requiredQty ?? fields.qty,
+          unit: fields.unit || '',
+          qty_label: fields.qty || '',
+          model_no: fields.modelNo || '',
+          note: fields.note || '',
+        })
+        const created = normalizeApiAllocation(res.allocation)
+        patch((d) => {
+          d.allocations.unshift(created)
+          log(d, currentUser, 'Allocation requested', `${created.id} · ${created.material} · ${created.qty}`)
+        }, 'Allocation request submitted')
+        await refreshMaterials()
+        return created
+      }
       patch((d) => {
         const seq = 1043 + d.allocations.length
         const a = {
@@ -479,12 +827,34 @@ export function StoreProvider({ children }) {
         d.allocations.unshift(a)
         log(d, currentUser, 'Allocation requested', `${a.id} · ${a.material} · ${a.qty}`)
       }, 'Allocation request submitted')
+      return null
     },
-    decideAllocation(id, decision, note = '') {
-      if (currentUser?.role !== 'owner') return showToast('Only the owner can approve or reject allocations.')
-      const a = db.allocations.find((x) => x.id === id)
-      if (!a) return
-      if (a.requestedBy === currentUser.id) return showToast('You cannot approve/reject your own request.')
+    async decideAllocation(id, decision, note = '', force = false) {
+      if (currentUser?.role !== 'owner') {
+        showToast('Only the owner can approve or reject allocations.')
+        return false
+      }
+      const a = db.allocations.find((x) => x.id === id || x.apiId === id)
+      if (!a) return false
+      if (a.requestedBy === currentUser.id || a.requestedBy === currentUser.uid) {
+        showToast('You cannot approve/reject your own request.')
+        return false
+      }
+      if (backend.status === 'online' && a.fromBackend && a.apiId) {
+        try {
+          const res = await apiDecideAllocation(a.apiId, { decision, note, force })
+          const updated = normalizeApiAllocation(res.allocation)
+          patch((d) => {
+            d.allocations = d.allocations.map((x) => (x.apiId === a.apiId ? updated : x))
+            log(d, currentUser, `Allocation ${updated.status.toLowerCase()}`, `${updated.id} · ${updated.material}`)
+          }, `${updated.id} ${decision === 'approve' ? 'approved' : 'rejected'}`)
+          await refreshMaterials()
+          return true
+        } catch (err) {
+          showToast(err?.message || 'Could not decide allocation.')
+          return false
+        }
+      }
       patch((d) => {
         const req = d.allocations.find((x) => x.id === id)
         req.status = decision === 'approve' ? 'Approved' : 'Rejected'
@@ -493,6 +863,37 @@ export function StoreProvider({ children }) {
         req.history.push({ event: req.status, at: nowISO(), byName: currentUser.name, note })
         log(d, currentUser, `Allocation ${req.status.toLowerCase()}`, `${id} · ${req.material}`)
       }, `${id} ${decision === 'approve' ? 'approved' : 'rejected'}`)
+      return true
+    },
+
+    async addMaterial(fields) {
+      const res = await apiCreateMaterial(fields)
+      await refreshMaterials()
+      showToast(`Material added: ${res.material.name}`)
+      return res.material
+    },
+    async updateMaterial(materialId, fields) {
+      const res = await apiUpdateMaterial(materialId, fields)
+      await refreshMaterials()
+      showToast(`Stock updated: ${res.material.name}`)
+      return res.material
+    },
+    async saveCosting(payload, existingId = null) {
+      const res = existingId ? await apiUpdateCosting(existingId, payload) : await apiCreateCosting(payload)
+      await refreshCostings()
+      if (payload.sync_to_model && payload.model_no) {
+        setDb((prev) => ({
+          ...prev,
+          models: prev.models.map((m) => (m.modelNo === payload.model_no ? { ...m, cost: res.costing.cost_per_piece } : m)),
+        }))
+      }
+      showToast(existingId ? `Costing ${res.costing.costing_code} updated` : `Costing ${res.costing.costing_code} saved`)
+      return res.costing
+    },
+    async deleteCosting(id) {
+      await apiDeleteCosting(id)
+      await refreshCostings()
+      showToast('Costing record deleted')
     },
 
     async addUser(fields) {
@@ -643,7 +1044,7 @@ export function StoreProvider({ children }) {
       }))
       showToast('Workspace data reset')
     },
-  }), [db, backend, authReady, refreshBackend, refreshExcel, refreshUsers, loadAuthenticatedWorkspace, clearAuthState, excelMeta, excelCount, currentUser, toast, showToast, patch, log])
+  }), [db, backend, authReady, refreshBackend, refreshExcel, refreshUsers, refreshOrders, refreshMaterials, refreshCostings, catalogueMeta, materials, materialMovements, costings, loadAuthenticatedWorkspace, clearAuthState, excelMeta, excelCount, currentUser, toast, showToast, patch, log])
 
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>
 }

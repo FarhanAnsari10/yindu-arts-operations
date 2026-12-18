@@ -58,20 +58,23 @@ class Model(Base):
     id = Column(Integer, primary_key=True)
     model_no = Column(Text, unique=True, nullable=False, index=True)
     name = Column(Text, nullable=False)
-    category = Column(Text, default="")
+    category = Column(Text, default="", index=True)
     maker = Column(Text, default="")
     material = Column(Text, default="")
     cost = Column(Float, default=0)
     description = Column(Text, default="")
     ai_metadata_json = Column(Text, default="")
     qr_id = Column(Text, unique=True, nullable=False, index=True)
-    created_at = Column(DateTime(timezone=True), default=_utcnow)
+    model_date = Column(Text, default="", index=True)  # ISO YYYY-MM-DD (editable creation/design date)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, index=True)
 
 
 class Photo(Base):
     __tablename__ = "photos"
     id = Column(Integer, primary_key=True)
     model_id = Column(Integer, ForeignKey("models.id", ondelete="CASCADE"), index=True, nullable=False)
+    sort_order = Column(Integer, default=0, nullable=False, index=True)
     storage_path = Column(Text, nullable=False)
     thumb_path = Column(Text, default="")
     cloudinary_public_id = Column(Text, default="")
@@ -184,6 +187,179 @@ class RagVector(Base):
     created_at = Column(DateTime(timezone=True), default=_utcnow)
 
 
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True)
+    order_code = Column(Text, unique=True, nullable=False, index=True)
+    model_id = Column(Integer, ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True)
+    model_no = Column(Text, default="", index=True)
+    item = Column(Text, default="")
+    customer = Column(Text, default="", index=True)
+    location = Column(Text, default="")
+    required_qty = Column(Float, default=0.0, nullable=False)
+    order_date = Column(Text, default="", index=True)
+    dispatch_date = Column(Text, default="", index=True)
+    delivery_date = Column(Text, default="", index=True)
+    notes = Column(Text, default="")
+    created_by_uid = Column(Text, default="")
+    created_by_name = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class Dispatch(Base):
+    __tablename__ = "dispatches"
+    id = Column(Integer, primary_key=True)
+    dispatch_code = Column(Text, unique=True, nullable=False, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
+    order_code = Column(Text, default="", index=True)
+    qty = Column(Float, default=0.0, nullable=False)
+    dispatch_date = Column(Text, default="", index=True)
+    by_name = Column(Text, default="")
+    note = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+
+
+class CostingRecord(Base):
+    __tablename__ = "costings"
+    id = Column(Integer, primary_key=True)
+    costing_code = Column(Text, unique=True, nullable=False, index=True)
+    model_id = Column(Integer, ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True)
+    model_no = Column(Text, default="", index=True)
+    order_id = Column(Integer, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    order_code = Column(Text, default="", index=True)
+    title = Column(Text, default="")
+    status = Column(Text, default="Estimated", nullable=False, index=True)  # Estimated | Confirmed
+    method = Column(Text, default="per_piece", nullable=False)  # per_piece | per_hour | hourly_labour | quantity_based | hybrid
+    quantity = Column(Float, default=1.0, nullable=False)
+    rate_per_piece = Column(Float, default=0.0, nullable=False)
+    hours = Column(Float, default=0.0, nullable=False)
+    hourly_rate = Column(Float, default=0.0, nullable=False)
+    labour_hours = Column(Float, default=0.0, nullable=False)
+    labour_hourly_rate = Column(Float, default=0.0, nullable=False)
+    material_cost = Column(Float, default=0.0, nullable=False)
+    additional_labour_cost = Column(Float, default=0.0, nullable=False)
+    operational_cost = Column(Float, default=0.0, nullable=False)
+    custom_charges_json = Column(Text, default="[]", nullable=False)
+    adjustment_amount = Column(Float, default=0.0, nullable=False)
+    total_cost = Column(Float, default=0.0, nullable=False)
+    cost_per_piece = Column(Float, default=0.0, nullable=False)
+    notes = Column(Text, default="")
+    costing_by = Column(Text, default="")
+    created_by_uid = Column(Text, default="")
+    created_by_name = Column(Text, default="")
+    updated_by_name = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, index=True)
+
+
+class MaterialItem(Base):
+    __tablename__ = "materials"
+    id = Column(Integer, primary_key=True)
+    code = Column(Text, unique=True, nullable=False, index=True)
+    name = Column(Text, unique=True, nullable=False, index=True)
+    category = Column(Text, default="")
+    unit = Column(Text, default="pcs", nullable=False)
+    stock_qty = Column(Float, default=0.0, nullable=False)
+    reorder_level = Column(Float, default=0.0, nullable=False)
+    unit_cost = Column(Float, default=0.0, nullable=False)
+    notes = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class ModelMaterialRequirement(Base):
+    __tablename__ = "model_material_requirements"
+    id = Column(Integer, primary_key=True)
+    model_id = Column(Integer, ForeignKey("models.id", ondelete="CASCADE"), nullable=False, index=True)
+    model_no = Column(Text, default="", index=True)
+    material_id = Column(Integer, ForeignKey("materials.id", ondelete="SET NULL"), nullable=True, index=True)
+    material_name = Column(Text, nullable=False)
+    required_qty = Column(Float, default=1.0, nullable=False)
+    unit = Column(Text, default="pcs", nullable=False)
+    notes = Column(Text, default="")
+
+
+class MaterialAllocation(Base):
+    __tablename__ = "material_allocations"
+    id = Column(Integer, primary_key=True)
+    request_code = Column(Text, unique=True, nullable=False, index=True)
+    model_id = Column(Integer, ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True)
+    model_no = Column(Text, default="", index=True)
+    material_id = Column(Integer, ForeignKey("materials.id", ondelete="SET NULL"), nullable=True, index=True)
+    material_name = Column(Text, nullable=False, index=True)
+    required_qty = Column(Float, default=0.0, nullable=False)
+    unit = Column(Text, default="pcs", nullable=False)
+    qty_label = Column(Text, default="")
+    note = Column(Text, default="")
+    status = Column(Text, default="Pending", nullable=False, index=True)  # Pending | Approved | Rejected
+    requested_by_uid = Column(Text, default="", index=True)
+    requested_by_name = Column(Text, default="")
+    decided_by_uid = Column(Text, default="")
+    decided_by_name = Column(Text, default="")
+    decided_at = Column(DateTime(timezone=True), nullable=True)
+    history_json = Column(Text, default="[]", nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class MaterialMovement(Base):
+    __tablename__ = "material_movements"
+    id = Column(Integer, primary_key=True)
+    material_id = Column(Integer, ForeignKey("materials.id", ondelete="SET NULL"), nullable=True, index=True)
+    material_name = Column(Text, nullable=False, index=True)
+    allocation_id = Column(Integer, ForeignKey("material_allocations.id", ondelete="SET NULL"), nullable=True, index=True)
+    request_code = Column(Text, default="", index=True)
+    model_no = Column(Text, default="", index=True)
+    change_qty = Column(Float, nullable=False)
+    balance_after = Column(Float, nullable=False)
+    movement_type = Column(Text, nullable=False, index=True)  # stock_in | stock_adjust | allocation_approved
+    actor_uid = Column(Text, default="")
+    actor_name = Column(Text, default="")
+    note = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+
+
+class MonthlyOrderSheet(Base):
+    __tablename__ = "monthly_order_sheets"
+    id = Column(Integer, primary_key=True)
+    year = Column(Integer, nullable=False, index=True)
+    month = Column(Integer, nullable=False, index=True)
+    title = Column(Text, nullable=False)
+    custom_columns_json = Column(Text, default="[]", nullable=False)
+    notes = Column(Text, default="")
+    created_by_uid = Column(Text, default="")
+    created_by_name = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class MonthlyOrderRow(Base):
+    __tablename__ = "monthly_order_rows"
+    id = Column(Integer, primary_key=True)
+    sheet_id = Column(Integer, ForeignKey("monthly_order_sheets.id", ondelete="CASCADE"), nullable=False, index=True)
+    row_order = Column(Integer, default=0, nullable=False, index=True)
+    model_id = Column(Integer, ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True)
+    model_no = Column(Text, default="", index=True)
+    image_url = Column(Text, default="")
+    quantity = Column(Text, default="")
+    order_date = Column(Text, default="", index=True)
+    material_dispatch_date = Column(Text, default="", index=True)
+    received_designs = Column(Text, default="")
+    sent_pieces = Column(Text, default="")
+    sent_pieces_date = Column(Text, default="", index=True)
+    delivery_date = Column(Text, default="", index=True)
+    delivery_status = Column(Text, default="Estimated")
+    factory_pax = Column(Text, default="")
+    costing_by = Column(Text, default="")
+    costing_id = Column(Integer, ForeignKey("costings.id", ondelete="SET NULL"), nullable=True)
+    remarks = Column(Text, default="")
+    extra_cols_json = Column(Text, default="{}", nullable=False)
+    updated_by_name = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
 def init_db():
     if IS_POSTGRES:
         try:
@@ -207,8 +383,16 @@ def init_db():
     with engine.begin() as conn:
         if IS_POSTGRES:
             conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS ai_metadata_json TEXT DEFAULT ''"))
+            conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS model_date TEXT DEFAULT ''"))
+            conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()"))
+            conn.execute(text("ALTER TABLE photos ADD COLUMN IF NOT EXISTS sort_order INTEGER DEFAULT 0"))
             conn.execute(text("ALTER TABLE photos ADD COLUMN IF NOT EXISTS cloudinary_public_id TEXT DEFAULT ''"))
             conn.execute(text("ALTER TABLE photos ADD COLUMN IF NOT EXISTS image_sha256 TEXT DEFAULT ''"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_category ON models (category)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_model_date ON models (model_date)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_created_at ON models (created_at)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_updated_at ON models (updated_at)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_photos_sort_order ON photos (sort_order)"))
             for col_name in excel_extra_cols:
                 default_val = "'{}'" if col_name == "dates_json" else "''"
                 conn.execute(text(f"ALTER TABLE excel_records ADD COLUMN IF NOT EXISTS {col_name} TEXT DEFAULT {default_val}"))
@@ -227,11 +411,22 @@ def init_db():
             model_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(models)")).fetchall()}
             if "ai_metadata_json" not in model_cols:
                 conn.execute(text("ALTER TABLE models ADD COLUMN ai_metadata_json TEXT DEFAULT ''"))
+            if "model_date" not in model_cols:
+                conn.execute(text("ALTER TABLE models ADD COLUMN model_date TEXT DEFAULT ''"))
+            if "updated_at" not in model_cols:
+                conn.execute(text("ALTER TABLE models ADD COLUMN updated_at DATETIME"))
             cols = {row[1] for row in conn.execute(text("PRAGMA table_info(photos)")).fetchall()}
+            if "sort_order" not in cols:
+                conn.execute(text("ALTER TABLE photos ADD COLUMN sort_order INTEGER DEFAULT 0 NOT NULL"))
             if "cloudinary_public_id" not in cols:
                 conn.execute(text("ALTER TABLE photos ADD COLUMN cloudinary_public_id TEXT DEFAULT ''"))
             if "image_sha256" not in cols:
                 conn.execute(text("ALTER TABLE photos ADD COLUMN image_sha256 TEXT DEFAULT ''"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_category ON models (category)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_model_date ON models (model_date)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_created_at ON models (created_at)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_updated_at ON models (updated_at)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_photos_sort_order ON photos (sort_order)"))
             excel_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(excel_records)")).fetchall()}
             for col_name in excel_extra_cols:
                 if col_name not in excel_cols:
@@ -242,6 +437,38 @@ def init_db():
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_status ON excel_records (status)"))
 
     seed_default_users()
+    seed_default_materials()
+
+
+def seed_default_materials():
+    db = SessionLocal()
+    try:
+        if db.query(MaterialItem.id).first() is not None:
+            return
+        starter = [
+            ("MAT-101", "Antique gold zari thread", "Thread", "reels", 45.0, 15.0, 180.0, "High-sheen kasab zari"),
+            ("MAT-102", "Silk resham thread (ivory)", "Thread", "spools", 18.0, 20.0, 110.0, "Below reorder level"),
+            ("MAT-103", "Glass mirror discs 12mm", "Mirror & Glass", "pcs", 1200.0, 300.0, 1.5, "Round bevel-cut mirrors"),
+            ("MAT-104", "Copper matte sequins 4mm", "Sequins", "packs", 12.0, 10.0, 95.0, "Cup sequins"),
+            ("MAT-105", "Crimson silk velvet", "Fabric", "m", 28.0, 10.0, 620.0, "44-inch heavy velvet"),
+            ("MAT-106", "Freshwater seed pearls", "Beads", "strands", 0.0, 12.0, 140.0, "Out of stock — reorder required"),
+        ]
+        for code, name, cat, unit, stock_qty, reorder_level, unit_cost, notes in starter:
+            db.add(
+                MaterialItem(
+                    code=code,
+                    name=name,
+                    category=cat,
+                    unit=unit,
+                    stock_qty=stock_qty,
+                    reorder_level=reorder_level,
+                    unit_cost=unit_cost,
+                    notes=notes,
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
 
 
 def seed_default_users():

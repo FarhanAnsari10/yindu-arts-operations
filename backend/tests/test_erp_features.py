@@ -1,0 +1,428 @@
+"""End-to-end tests for ERP features: multi-photo management & rename cascade, query exclusion, costing, material inventory/approvals, monthly Excel sheets, date filtering & pagination."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from openpyxl import Workbook, load_workbook
+from PIL import Image
+
+_TMP_DIR = tempfile.TemporaryDirectory()
+os.environ["DATABASE_URL"] = f"sqlite:///{Path(_TMP_DIR.name) / 'test_erp.db'}"
+os.environ["STORAGE_DIR"] = str(Path(_TMP_DIR.name) / "storage")
+os.environ["VECTOR_STORE"] = "pgvector"
+os.environ["WARMUP_AI_ON_BOOT"] = "false"
+os.environ["EMBED_ON_UPLOAD"] = "true"
+os.environ["CLOUDINARY_URL"] = ""
+os.environ["CLOUDINARY_CLOUD_NAME"] = ""
+os.environ["CLOUDINARY_API_KEY"] = ""
+os.environ["CLOUDINARY_API_SECRET"] = ""
+os.environ["AI_WORKER_URL"] = ""
+os.environ["BOOTSTRAP_DEFAULT_PASSWORD"] = "TestOwner@2026"
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import ai, rag  # noqa: E402
+from app.main import app  # noqa: E402
+
+
+def _png_bytes(color: tuple[int, int, int]) -> bytes:
+    im = Image.new("RGB", (96, 96), color=color)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _unit_vec(dim: int, hot_idx: int) -> list[float]:
+    v = [0.0] * dim
+    v[hot_idx % dim] = 1.0
+    return v
+
+
+class ErpFeaturesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._ctx = TestClient(app)
+        cls.client = cls._ctx.__enter__()
+        cls.owner_headers = cls._login("afzal")
+        cls.admin_headers = cls._login("karan")
+        cls.emp_headers = cls._login("anita")
+
+    @classmethod
+    def _login(cls, username: str) -> dict[str, str]:
+        c = TestClient(app)
+        r = c.post("/api/auth/login", json={"username": username, "password": "TestOwner@2026"})
+        assert r.status_code == 200, r.text
+        tok = r.json()["access_token"]
+        return {"Authorization": f"Bearer {tok}", "X-Requested-With": "fetch"}
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._ctx.__exit__(None, None, None)
+        _TMP_DIR.cleanup()
+
+    def test_01_multi_photo_replace_reorder_and_model_no_cascade(self) -> None:
+        img1 = _png_bytes((220, 40, 40))
+        img2 = _png_bytes((40, 220, 40))
+        img3 = _png_bytes((40, 40, 220))
+        img_repl = _png_bytes((240, 200, 40))
+
+        # Create model with 2 photos and explicit model_date
+        r = self.client.post(
+            "/api/models",
+            headers=self.owner_headers,
+            data={
+                "model_no": "M-MULTI-1",
+                "name": "Multi Photo Motif",
+                "category": "Neckline",
+                "maker": "Kareem",
+                "cost": "450",
+                "model_date": "2026-11-15",
+            },
+            files=[
+                ("photos", ("p1.png", img1, "image/png")),
+                ("photos", ("p2.png", img2, "image/png")),
+            ],
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        m = r.json()["model"]
+        self.assertEqual(m["model_date"], "2026-11-15")
+        self.assertEqual(len(m["photos"]), 2)
+        p1_id, p2_id = m["photos"][0]["id"], m["photos"][1]["id"]
+
+        # Add a 3rd photo
+        r_add = self.client.post(
+            "/api/models/M-MULTI-1/photos",
+            headers=self.owner_headers,
+            files=[("photos", ("p3.png", img3, "image/png"))],
+        )
+        self.assertEqual(r_add.status_code, 201, r_add.text)
+        p3_id = r_add.json()["photos"][0]["id"]
+
+        # Replace photo 2
+        r_rep = self.client.put(
+            f"/api/models/M-MULTI-1/photos/{p2_id}",
+            headers=self.owner_headers,
+            files={"photo": ("p2_new.png", img_repl, "image/png")},
+        )
+        self.assertEqual(r_rep.status_code, 200, r_rep.text)
+        new_p2_id = r_rep.json()["replaced_photo"]["id"]
+        self.assertEqual(r_rep.json()["replaced_photo"]["sort_order"], 1)
+
+        # Reorder photos [p3, p1, new_p2_id]
+        r_ord = self.client.patch(
+            "/api/models/M-MULTI-1/photos/reorder",
+            headers=self.owner_headers,
+            json={"photo_ids": [p3_id, p1_id, new_p2_id]},
+        )
+        self.assertEqual(r_ord.status_code, 200, r_ord.text)
+        self.assertEqual([ph["id"] for ph in r_ord.json()["model"]["photos"]], [p3_id, p1_id, new_p2_id])
+
+        # Create related Order, Costing, Allocation, and Monthly Row referencing M-MULTI-1
+        r_o = self.client.post(
+            "/api/orders",
+            headers=self.owner_headers,
+            json={"model_no": "M-MULTI-1", "required_qty": 25, "order_date": "2026-12-01", "dispatch_date": "2026-12-05", "delivery_date": "2026-12-20", "customer": "Zara"},
+        )
+        self.assertEqual(r_o.status_code, 201, r_o.text)
+        r_c = self.client.post(
+            "/api/costings",
+            headers=self.owner_headers,
+            json={"model_no": "M-MULTI-1", "method": "per_piece", "quantity": 10, "rate_per_piece": 120, "material_cost": 300, "status": "Confirmed"},
+        )
+        self.assertEqual(r_c.status_code, 201, r_c.text)
+        r_a = self.client.post(
+            "/api/allocations",
+            headers=self.emp_headers,
+            json={"model_no": "M-MULTI-1", "material_name": "Raw Silk Thread", "required_qty": 5, "unit": "spools"},
+        )
+        self.assertEqual(r_a.status_code, 201, r_a.text)
+        r_s = self.client.post("/api/monthly-sheets", headers=self.owner_headers, json={"year": 2026, "month": 12})
+        self.assertEqual(r_s.status_code, 201, r_s.text)
+        sheet_id = r_s.json()["sheet"]["id"]
+        r_row = self.client.post(
+            f"/api/monthly-sheets/{sheet_id}/rows",
+            headers=self.owner_headers,
+            json={"model_no": "M-MULTI-1", "quantity": "25", "order_date": "2026-12-01"},
+        )
+        self.assertEqual(r_row.status_code, 201, r_row.text)
+
+        # Rename M-MULTI-1 -> M-RENAMED-99 & edit model_date
+        r_ren = self.client.patch(
+            "/api/models/M-MULTI-1",
+            headers=self.owner_headers,
+            json={"model_no": "M-RENAMED-99", "model_date": "2026-11-20", "cost": 600},
+        )
+        self.assertEqual(r_ren.status_code, 200, r_ren.text)
+        self.assertEqual(r_ren.json()["model"]["model_no"], "M-RENAMED-99")
+        self.assertEqual(r_ren.json()["model"]["model_date"], "2026-11-20")
+
+        # Verify cascading update via /api/models/M-RENAMED-99/context
+        r_ctx = self.client.get("/api/models/M-RENAMED-99/context", headers=self.emp_headers)
+        self.assertEqual(r_ctx.status_code, 200, r_ctx.text)
+        ctx = r_ctx.json()
+        self.assertEqual(ctx["model"]["model_no"], "M-RENAMED-99")
+        self.assertEqual(len(ctx["orders"]), 1)
+        self.assertEqual(ctx["orders"][0]["model_no"], "M-RENAMED-99")
+        self.assertEqual(len(ctx["costings"]), 1)
+        self.assertEqual(ctx["costings"][0]["model_no"], "M-RENAMED-99")
+        self.assertEqual(len(ctx["monthly_records"]), 1)
+        self.assertEqual(ctx["monthly_records"][0]["model_no"], "M-RENAMED-99")
+
+        # Old model_no should 404
+        r_old = self.client.get("/api/models/M-MULTI-1", headers=self.emp_headers)
+        self.assertEqual(r_old.status_code, 404)
+
+    def test_02_ai_image_search_excludes_query_image(self) -> None:
+        img_same = _png_bytes((10, 120, 240))
+        img_other = _png_bytes((240, 120, 10))
+        with (
+            patch.object(ai, "has_local_vision", return_value=False),
+            patch.object(rag, "_openclip_available", return_value=False),
+        ):
+            self.client.post(
+                "/api/models",
+                headers=self.owner_headers,
+                data={
+                    "model_no": "Q-EX-SRC",
+                    "name": "Query Source Model",
+                    "dinov2_vecs_json": json.dumps([_unit_vec(384, 1)]),
+                },
+                files=[("photos", ("same.png", img_same, "image/png"))],
+            )
+            self.client.post(
+                "/api/models",
+                headers=self.owner_headers,
+                data={
+                    "model_no": "Q-EX-SIM",
+                    "name": "Similar Target Model",
+                    "dinov2_vecs_json": json.dumps([_unit_vec(384, 1)]),
+                },
+                files=[("photos", ("other.png", img_other, "image/png"))],
+            )
+            res = self.client.post(
+                "/api/rag/search",
+                headers=self.emp_headers,
+                data={
+                    "vector_store": "pgvector",
+                    "mode": "dinov2",
+                    "exclude_query_image": "true",
+                    "top_k": "10",
+                    "dinov2_vecs_json": json.dumps([_unit_vec(384, 1)]),
+                },
+                files={"file": ("same.png", img_same, "image/png")},
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            hit_nos = [h["model"]["model_no"] for h in res.json()["results"]]
+            self.assertNotIn("Q-EX-SRC", hit_nos)
+            self.assertIn("Q-EX-SIM", hit_nos)
+
+    def test_03_costing_methods_and_persistence(self) -> None:
+        # Create per-hour + additional labour + operational + custom charges + adjustment costing
+        r = self.client.post(
+            "/api/costings",
+            headers=self.emp_headers,
+            json={
+                "model_no": "M-RENAMED-99",
+                "title": "Sample Batch Costing",
+                "method": "hybrid",
+                "quantity": 10,
+                "rate_per_piece": 50,
+                "hours": 4,
+                "hourly_rate": 100,
+                "labour_hours": 5,
+                "labour_hourly_rate": 80,
+                "material_cost": 700,
+                "additional_labour_cost": 150,
+                "operational_cost": 100,
+                "custom_charges": [{"label": "Dyeing", "amount": 250}, {"label": "QC", "amount": 50}],
+                "adjustment_amount": -50,
+                "status": "Estimated",
+                "costing_by": "Anita",
+            },
+        )
+        self.assertEqual(r.status_code, 201, r.text)
+        c = r.json()["costing"]
+        # 10*50=500 + 4*100=400 + 5*80=400 + 700 + 150 + 100 + 300 - 50 = 2500
+        self.assertEqual(c["total_cost"], 2500.0)
+        self.assertEqual(c["cost_per_piece"], 250.0)
+
+        # Edit and mark Confirmed
+        r_u = self.client.patch(
+            f"/api/costings/{c['id']}",
+            headers=self.owner_headers,
+            json={"status": "Confirmed", "quantity": 20, "sync_to_model": True},
+        )
+        self.assertEqual(r_u.status_code, 200, r_u.text)
+        cu = r_u.json()["costing"]
+        # 20*50=1000 + 400 + 400 + 700 + 150 + 100 + 300 - 50 = 3000 -> 150/pc
+        self.assertEqual(cu["total_cost"], 3000.0)
+        self.assertEqual(cu["cost_per_piece"], 150.0)
+        self.assertEqual(cu["status"], "Confirmed")
+
+        # Model cost synced
+        rm = self.client.get("/api/models/M-RENAMED-99", headers=self.emp_headers)
+        self.assertEqual(rm.json()["model"]["cost"], 150.0)
+
+    def test_04_materials_shortages_and_owner_approval_workflow(self) -> None:
+        # List seeded materials & add a new one with 12 spools stock
+        r_m = self.client.post(
+            "/api/materials",
+            headers=self.owner_headers,
+            json={"name": "Gold Zari Cone", "category": "Thread", "unit": "cones", "stock_qty": 12, "reorder_level": 5, "unit_cost": 180},
+        )
+        self.assertEqual(r_m.status_code, 201, r_m.text)
+        mat_id = r_m.json()["material"]["id"]
+
+        # Save model BOM requiring 20 cones (so shortage = 8!)
+        r_bom = self.client.put(
+            "/api/models/M-RENAMED-99/materials",
+            headers=self.emp_headers,
+            json={"items": [{"material_id": mat_id, "required_qty": 20}]},
+        )
+        self.assertEqual(r_bom.status_code, 200, r_bom.text)
+        bom_item = r_bom.json()["items"][0]
+        self.assertEqual(bom_item["shortage_qty"], 8.0)
+        self.assertEqual(bom_item["status"], "Insufficient")
+
+        # Employee requests 15 cones (> 12 stock) -> Pending, stock unchanged (12)
+        r_req1 = self.client.post(
+            "/api/allocations",
+            headers=self.emp_headers,
+            json={"model_no": "M-RENAMED-99", "material_id": mat_id, "required_qty": 15, "note": "Need for batch"},
+        )
+        self.assertEqual(r_req1.status_code, 201, r_req1.text)
+        a1 = r_req1.json()["allocation"]
+        self.assertEqual(a1["status"], "Pending")
+        self.assertEqual(a1["shortage_qty"], 3.0)
+        self.assertEqual(a1["availability_status"], "Insufficient")
+
+        # Employee & Admin CANNOT approve (403)
+        self.assertEqual(
+            self.client.post(f"/api/allocations/{a1['id']}/decide", headers=self.emp_headers, json={"decision": "approve"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/allocations/{a1['id']}/decide", headers=self.admin_headers, json={"decision": "approve"}).status_code,
+            403,
+        )
+
+        # Owner trying to approve while stock insufficient -> 409 (stock remains 12)
+        r_insuf = self.client.post(
+            f"/api/allocations/{a1['id']}/decide",
+            headers=self.owner_headers,
+            json={"decision": "approve"},
+        )
+        self.assertEqual(r_insuf.status_code, 409, r_insuf.text)
+
+        # Owner restocks +10 cones -> 22 cones
+        r_restock = self.client.patch(
+            f"/api/materials/{mat_id}",
+            headers=self.owner_headers,
+            json={"delta_qty": 10, "adjust_note": "Supplier delivery"},
+        )
+        self.assertEqual(r_restock.status_code, 200, r_restock.text)
+        self.assertEqual(r_restock.json()["material"]["stock_qty"], 22.0)
+
+        # Owner approves -> stock drops to 7.0 & movement logged
+        r_app = self.client.post(
+            f"/api/allocations/{a1['id']}/decide",
+            headers=self.owner_headers,
+            json={"decision": "approve", "note": "Approved for floor"},
+        )
+        self.assertEqual(r_app.status_code, 200, r_app.text)
+        self.assertEqual(r_app.json()["allocation"]["status"], "Approved")
+        self.assertEqual(r_app.json()["material"]["stock_qty"], 7.0)
+
+        # Owner cannot self-approve own request
+        r_own = self.client.post(
+            "/api/allocations",
+            headers=self.owner_headers,
+            json={"material_id": mat_id, "required_qty": 2},
+        )
+        self.assertEqual(r_own.status_code, 201)
+        self_id = r_own.json()["allocation"]["id"]
+        self.assertEqual(
+            self.client.post(f"/api/allocations/{self_id}/decide", headers=self.owner_headers, json={"decision": "approve"}).status_code,
+            403,
+        )
+
+        # Movements recorded
+        r_mv = self.client.get(f"/api/material-movements?material_id={mat_id}", headers=self.emp_headers)
+        self.assertEqual(r_mv.status_code, 200)
+        types = [mv["movement_type"] for mv in r_mv.json()["items"]]
+        self.assertIn("allocation_approved", types)
+        self.assertIn("stock_in", types)
+
+    def test_05_monthly_order_status_sheets_dates_and_excel_io(self) -> None:
+        # Create Nov 2026 & Dec 2026 separately without overwriting
+        r_nov = self.client.post("/api/monthly-sheets", headers=self.owner_headers, json={"year": 2026, "month": 11, "title": "November 2026 Status"})
+        r_dec = self.client.post(
+            "/api/monthly-sheets",
+            headers=self.owner_headers,
+            json={"year": 2026, "month": 12, "title": "December 2026 Order Status", "custom_columns": [{"key": "buyer_po", "label": "Buyer PO", "type": "text"}]},
+        )
+        self.assertEqual(r_nov.status_code, 201)
+        self.assertEqual(r_dec.status_code, 201)
+        nov_id = r_nov.json()["sheet"]["id"]
+        dec_id = r_dec.json()["sheet"]["id"]
+
+        # Import an Excel file into Dec 2026 sheet
+        wb = Workbook()
+        ws = wb.active
+        ws.append(["Model Number", "Quantity / Requirement", "Order Date", "Material Dispatch Date", "Received Designs", "Sent Pieces / Quantity and Date", "Estimated / Confirmed Delivery Date", "Factory / Name / Pax", "Costing By", "Remarks", "Buyer PO"])
+        ws.append(["M-RENAMED-99", "50 pcs", "2026-12-03", "2026-12-06", "20", "15 pcs on 2026-12-12", "2026-12-28", "Unit A / Kareem / 6", "Anita", "Urgent sample", "PO-8821"])
+        buf = io.BytesIO()
+        wb.save(buf)
+
+        r_imp = self.client.post(
+            f"/api/monthly-sheets/{dec_id}/import",
+            headers=self.owner_headers,
+            files={"file": ("dec-2026.xlsx", buf.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        self.assertEqual(r_imp.status_code, 200, r_imp.text)
+        self.assertEqual(r_imp.json()["inserted"], 1)
+
+        # Verify November stays isolated (0 rows) and Dec has auto-populated image + custom column
+        r_nov_rows = self.client.get(f"/api/monthly-sheets/{nov_id}/rows", headers=self.emp_headers)
+        self.assertEqual(r_nov_rows.json()["total"], 0)
+
+        r_dec_rows = self.client.get(f"/api/monthly-sheets/{dec_id}/rows?date_field=material_dispatch_date&from=2026-12-05&to=2026-12-08", headers=self.emp_headers)
+        self.assertEqual(r_dec_rows.status_code, 200)
+        rows = r_dec_rows.json()["items"]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["model_no"], "M-RENAMED-99")
+        self.assertTrue(row["image_url"])
+        self.assertEqual(row["sent_pieces_date"], "2026-12-12")
+        self.assertEqual(row["extra_cols"].get("buyer_po"), "PO-8821")
+
+        # Export Excel & inspect exported workbook headers/values
+        r_exp = self.client.get(f"/api/monthly-sheets/{dec_id}/export", headers=self.owner_headers)
+        self.assertEqual(r_exp.status_code, 200, r_exp.text)
+        out_wb = load_workbook(io.BytesIO(r_exp.content))
+        out_ws = out_wb.active
+        exported_headers = [c.value for c in out_ws[1]]
+        self.assertIn("Model Number", exported_headers)
+        self.assertIn("Buyer PO", exported_headers)
+        self.assertEqual(out_ws.cell(row=2, column=1).value, "M-RENAMED-99")
+
+    def test_06_model_date_filters_and_pagination(self) -> None:
+        r = self.client.get("/api/models?date_field=model_date&from=2026-11-18&to=2026-11-22&limit=1", headers=self.emp_headers)
+        self.assertEqual(r.status_code, 200, r.text)
+        data = r.json()
+        self.assertGreaterEqual(data["total"], 1)
+        self.assertEqual(data["items"][0]["model_no"], "M-RENAMED-99")
+        self.assertIn("has_more", data)
+
+
+if __name__ == "__main__":
+    unittest.main()

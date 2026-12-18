@@ -1,8 +1,9 @@
 import { useMemo, useRef, useState } from 'react'
-import { CalendarRange, Copy, Database, Download, FileSpreadsheet, FileUp, ImagePlus, Loader2, Search, Trash2, TriangleAlert, Upload, X } from 'lucide-react'
+import { CalendarDays, CalendarRange, Copy, Database, Download, FileSpreadsheet, FileUp, ImagePlus, Loader2, Search, Trash2, TriangleAlert, Upload, X } from 'lucide-react'
 import { apiDownloadExcelExport, apiImportCatalogueExcel } from '../lib/api.js'
 import { TARGET_FIELDS, autoMapHeaders, buildRecords, downloadTemplate, exportRecordsToExcel, findDuplicates, parseWorkbook, recognizedDateFields } from '../lib/excel.js'
 import { fmtDateTime, useStore } from '../lib/store.jsx'
+import MonthlyOrderManager from '../components/MonthlyOrderManager.jsx'
 import { Badge, ConfirmDialog, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall } from '../components/ui.jsx'
 
 export default function ExcelImport({ go }) {
@@ -40,6 +41,7 @@ export default function ExcelImport({ go }) {
   const [dragOver, setDragOver] = useState(false)
   const [lastImport, setLastImport] = useState('')
   const [confirmBatch, setConfirmBatch] = useState(null)
+  const [modeTab, setModeTab] = useState('monthly') // monthly | bulk
 
   const headers = useMemo(() => (parsed ? [...new Set(parsed.sheets.flatMap((s) => s.headers))] : []), [parsed])
   const built = useMemo(() => {
@@ -301,7 +303,7 @@ export default function ExcelImport({ go }) {
             <button type="button" className={btnGhost} onClick={() => go('date-search')}>
               <Search size={14} /> Search &amp; Export
             </button>
-            {can('excel:import') && (
+            {can('excel:import') && modeTab === 'bulk' && (
               <button type="button" className={btnPrimary} onClick={() => fileRef.current?.click()}>
                 <FileUp size={15} /> {busy ? 'Reading…' : 'Choose Workbooks'}
               </button>
@@ -320,6 +322,36 @@ export default function ExcelImport({ go }) {
           </>
         }
       />
+
+      <div className="mb-5 inline-flex flex-wrap gap-1 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm" role="tablist" aria-label="Excel Manager sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={modeTab === 'monthly'}
+          onClick={() => setModeTab('monthly')}
+          className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[12.5px] font-semibold transition ${
+            modeTab === 'monthly' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <CalendarDays size={14} /> Monthly Order Status Sheets
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={modeTab === 'bulk'}
+          onClick={() => setModeTab('bulk')}
+          className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[12.5px] font-semibold transition ${
+            modeTab === 'bulk' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <FileSpreadsheet size={14} /> Bulk Workbook &amp; Catalogue Import
+        </button>
+      </div>
+
+      {modeTab === 'monthly' ? (
+        <MonthlyOrderManager go={go} />
+      ) : (
+        <>
 
       <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
         <StatCard
@@ -771,6 +803,8 @@ export default function ExcelImport({ go }) {
           onConfirm={() => deleteExcelBatch(confirmBatch.batch_id, confirmBatch.source_file)}
           onClose={() => setConfirmBatch(null)}
         />
+      )}
+        </>
       )}
     </>
   )

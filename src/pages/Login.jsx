@@ -87,7 +87,7 @@ export default function Login() {
   }
 
   return (
-    <div className="grid min-h-dvh bg-[var(--bg-canvas)] lg:grid-cols-[1.15fr_1fr]">
+    <div className="grid min-h-dvh overflow-x-clip bg-[var(--bg-canvas)] lg:grid-cols-[1.15fr_1fr]">
       <aside className="dark-card relative hidden flex-col justify-between overflow-hidden p-10 text-white lg:flex xl:p-14">
         <div
           className="pointer-events-none absolute inset-0 opacity-20"

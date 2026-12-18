@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -8,7 +9,7 @@ import secrets
 import threading
 import uuid
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,24 @@ except Exception:  # QR dependency is optional for API-only deployments.
 
 from . import ai, rag
 from .auth import configure_auth, get_current_user, require_perm, router as auth_router, write_audit_log
-from .db import IS_POSTGRES, VECTOR_DIM, ExcelRecord, Model, Photo, User, Vector, get_db, init_db
+from .db import (
+    IS_POSTGRES,
+    VECTOR_DIM,
+    CostingRecord,
+    ExcelRecord,
+    MaterialAllocation,
+    MaterialMovement,
+    Model,
+    ModelMaterialRequirement,
+    MonthlyOrderRow,
+    Order,
+    Photo,
+    User,
+    Vector,
+    get_db,
+    init_db,
+)
+from .erp_routes import configure_erp_routes, router as erp_router
 from .excel_catalogue import parse_catalogue_xlsx
 from .security import sanitize_excel_cell
 from .storage import (
@@ -53,6 +71,7 @@ QR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
 (STORAGE_ROOT / "photos").mkdir(parents=True, exist_ok=True)
 configure_auth(STORAGE_ROOT)
+configure_erp_routes(STORAGE_ROOT)
 
 _raw_origins = os.getenv("CORS_ORIGINS", "")
 CORS_ORIGINS = [
@@ -96,7 +115,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-CSRF-Token", "X-Requested-With"],
 )
 
@@ -115,6 +134,7 @@ async def security_headers_middleware(request: Request, call_next):
 
 
 app.include_router(auth_router)
+app.include_router(erp_router)
 
 
 @app.get("/storage/{file_path:path}")
@@ -147,6 +167,7 @@ def photo_dict(photo: Photo, model: Model | None = None) -> dict[str, Any]:
     result = {
         "id": photo.id,
         "model_id": photo.model_id,
+        "sort_order": int(getattr(photo, "sort_order", 0) or 0),
         "storage_path": photo.storage_path,
         "url": storage_url(photo.storage_path),
         "thumb_path": photo.thumb_path or "",
@@ -173,6 +194,12 @@ def model_dict(model: Model, photos: list[Photo] | None = None) -> dict[str, Any
             ai_meta = json.loads(model.ai_metadata_json or "{}")
         except Exception:
             ai_meta = {}
+    created_iso = model.created_at.isoformat() if model.created_at else None
+    updated_dt = getattr(model, "updated_at", None) or model.created_at
+    updated_iso = updated_dt.isoformat() if updated_dt else created_iso
+    m_date = (getattr(model, "model_date", "") or "").strip()
+    if not m_date and model.created_at:
+        m_date = model.created_at.date().isoformat()
     return {
         "id": model.id,
         "model_no": model.model_no,
@@ -185,7 +212,9 @@ def model_dict(model: Model, photos: list[Photo] | None = None) -> dict[str, Any
         "ai_metadata": ai_meta,
         "qr_id": model.qr_id,
         "qr_payload": qr_payload(model),
-        "created_at": model.created_at.isoformat() if model.created_at else None,
+        "model_date": m_date,
+        "created_at": created_iso,
+        "updated_at": updated_iso,
         "photos": [photo_dict(photo, model) for photo in (photos or [])],
     }
 
@@ -207,7 +236,7 @@ def photos_for_models(db: Session, models: list[Model]) -> dict[int, list[Photo]
     rows = (
         db.query(Photo)
         .filter(Photo.model_id.in_([model.id for model in models]))
-        .order_by(Photo.id.asc())
+        .order_by(Photo.sort_order.asc(), Photo.id.asc())
         .all()
     )
     for row in rows:
@@ -249,6 +278,8 @@ def save_photo_bytes(
     data: bytes,
     filename_hint: str = "photo",
     precomputed_vector: list[float] | None = None,
+    sort_order: int = 0,
+    embed_now: bool | None = None,
 ) -> Photo:
     try:
         ext, thumb_bytes, digest = prepare_image_bytes(data)
@@ -260,15 +291,17 @@ def save_photo_bytes(
     )
     photo = Photo(
         model_id=model.id,
+        sort_order=int(sort_order),
         storage_path=storage_path,
         thumb_path=thumb_path,
         cloudinary_public_id=public_id,
         image_sha256=digest,
     )
+    should_embed = EMBED_ON_UPLOAD if embed_now is None else bool(embed_now)
     try:
         db.add(photo)
         db.flush()
-        if EMBED_ON_UPLOAD:
+        if should_embed:
             with Image.open(io.BytesIO(data)) as image:
                 image.load()
                 _apply_embedding(photo, image, precomputed_vector=precomputed_vector)
@@ -283,11 +316,21 @@ async def save_photo(
     model: Model,
     upload: UploadFile,
     precomputed_vector: list[float] | None = None,
+    sort_order: int = 0,
+    embed_now: bool | None = None,
 ) -> Photo:
     data = _read_limited_bytes(await upload.read(), MAX_IMAGE_BYTES, upload.filename or "Photo")
     if not data:
         raise HTTPException(status_code=400, detail=f"Empty upload: {upload.filename or 'photo'}")
-    return save_photo_bytes(db, model, data, upload.filename or "photo", precomputed_vector=precomputed_vector)
+    return save_photo_bytes(
+        db,
+        model,
+        data,
+        upload.filename or "photo",
+        precomputed_vector=precomputed_vector,
+        sort_order=sort_order,
+        embed_now=embed_now,
+    )
 
 
 def generate_qr_id(db: Session, supplied: str | None) -> str:
@@ -370,9 +413,11 @@ async def create_model(
     material: str = Form(""),
     cost: float = Form(0),
     description: str = Form(""),
+    model_date: str = Form(""),
     ai_metadata_json: str = Form(""),
     qr_id: str | None = Form(None),
     dinov2_vecs_json: str = Form(""),
+    background_embed: bool = Form(False),
     photos: list[UploadFile] = File(default=[]),
     actor: User = Depends(require_perm("catalogue:write")),
     db: Session = Depends(get_db),
@@ -385,6 +430,7 @@ async def create_model(
 
     client_vecs = _parse_client_dinov2_list(dinov2_vecs_json) if not ai.server_vision_available() else []
     qr_value = generate_qr_id(db, qr_id)
+    cleaned_date = normalize_date(model_date) or model_date.strip() or date.today().isoformat()
     model = Model(
         model_no=model_no,
         name=name.strip(),
@@ -395,6 +441,7 @@ async def create_model(
         description=description.strip(),
         ai_metadata_json=ai_metadata_json.strip(),
         qr_id=qr_value,
+        model_date=cleaned_date,
     )
     saved: list[Photo] = []
     client_items: list[tuple[Model, Photo, list[float]]] = []
@@ -406,7 +453,9 @@ async def create_model(
             if not (upload.filename or "").strip():
                 continue
             cvec = client_vecs[photo_idx] if photo_idx < len(client_vecs) and client_vecs[photo_idx] else None
-            ph = await save_photo(db, model, upload, precomputed_vector=cvec)
+            # When background_embed=True and no client vectors, defer embedding to background job for fast bulk response.
+            embed_now = False if (background_embed and cvec is None) else None
+            ph = await save_photo(db, model, upload, precomputed_vector=cvec, sort_order=photo_idx, embed_now=embed_now)
             saved.append(ph)
             if cvec:
                 client_items.append((model, ph, cvec))
@@ -431,15 +480,18 @@ async def create_model(
             delete_photo_files(photo)
         raise HTTPException(status_code=500, detail=f"Could not create model: {exc}") from exc
 
-    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
+    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
     if EMBED_ON_UPLOAD:
         try:
-            rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db)
             if client_items:
                 rag.upsert_dinov2_vectors(client_items, STORAGE_ROOT, db_session=db)
+            if background_embed and rows:
+                rag.enqueue_model_index([model.id], STORAGE_ROOT)
+            else:
+                rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db)
         except Exception:
             pass
-    return {"model": model_dict(model, rows), "qr_payload": qr_payload(model)}
+    return {"model": model_dict(model, rows), "qr_payload": qr_payload(model), "background_embedding": bool(background_embed and EMBED_ON_UPLOAD)}
 
 
 def _filter_models_query(
@@ -447,6 +499,11 @@ def _filter_models_query(
     q: str | None,
     category: str | None,
     maker: str | None,
+    date_field: str = "model_date",
+    from_date: str | None = None,
+    to_date: str | None = None,
+    month: int | None = None,
+    year: int | None = None,
 ):
     query = db.query(Model)
     if q:
@@ -466,6 +523,89 @@ def _filter_models_query(
         query = query.filter(Model.category.ilike(f"%{category.strip()}%"))
     if maker:
         query = query.filter(Model.maker.ilike(f"%{maker.strip()}%"))
+
+    eff_from = (from_date or "").strip() or None
+    eff_to = (to_date or "").strip() or None
+    if year and month and 1 <= month <= 12 and not (eff_from or eff_to):
+        import calendar
+
+        last_day = calendar.monthrange(year, month)[1]
+        eff_from = f"{year:04d}-{month:02d}-01"
+        eff_to = f"{year:04d}-{month:02d}-{last_day:02d}"
+    elif year and not month and not (eff_from or eff_to):
+        eff_from = f"{year:04d}-01-01"
+        eff_to = f"{year:04d}-12-31"
+
+    if eff_from or eff_to:
+        df = (date_field or "model_date").strip()
+        if df == "created_at":
+            if eff_from:
+                try:
+                    query = query.filter(Model.created_at >= datetime.fromisoformat(eff_from))
+                except ValueError:
+                    pass
+            if eff_to:
+                try:
+                    query = query.filter(Model.created_at <= datetime.fromisoformat(eff_to + "T23:59:59"))
+                except ValueError:
+                    pass
+        elif df == "updated_at":
+            if eff_from:
+                try:
+                    query = query.filter(Model.updated_at >= datetime.fromisoformat(eff_from))
+                except ValueError:
+                    pass
+            if eff_to:
+                try:
+                    query = query.filter(Model.updated_at <= datetime.fromisoformat(eff_to + "T23:59:59"))
+                except ValueError:
+                    pass
+        elif df in {"order_date", "dispatch_date", "delivery_date"}:
+            # Find matching model numbers across Orders, MonthlyOrderRows, and ExcelRecords
+            matching_nos: set[str] = set()
+            ord_col = getattr(Order, df)
+            oq = db.query(Order.model_no).filter(Order.model_no != "")
+            if eff_from:
+                oq = oq.filter(ord_col >= eff_from)
+            if eff_to:
+                oq = oq.filter(ord_col <= eff_to)
+            matching_nos.update(r[0].lower() for r in oq.all() if r[0])
+
+            m_col = MonthlyOrderRow.material_dispatch_date if df == "dispatch_date" else getattr(MonthlyOrderRow, df)
+            mq = db.query(MonthlyOrderRow.model_no).filter(MonthlyOrderRow.model_no != "")
+            if eff_from:
+                mq = mq.filter(m_col >= eff_from)
+            if eff_to:
+                mq = mq.filter(m_col <= eff_to)
+            matching_nos.update(r[0].lower() for r in mq.all() if r[0])
+
+            if df in {"order_date", "dispatch_date"}:
+                ex_col = ExcelRecord.order_date if df == "order_date" else ExcelRecord.dispatch_date
+                eq = db.query(ExcelRecord.model_no).filter(ExcelRecord.model_no != "")
+                if eff_from:
+                    eq = eq.filter(ex_col >= eff_from)
+                if eff_to:
+                    eq = eq.filter(ex_col <= eff_to)
+                matching_nos.update(r[0].lower() for r in eq.all() if r[0])
+
+            if matching_nos:
+                query = query.filter(func.lower(Model.model_no).in_(list(matching_nos)))
+            else:
+                query = query.filter(Model.id == -1)
+        else:
+            if eff_from:
+                try:
+                    dt_f = datetime.fromisoformat(eff_from)
+                    query = query.filter(or_(Model.model_date >= eff_from, (Model.model_date == "") & (Model.created_at >= dt_f)))
+                except ValueError:
+                    query = query.filter(Model.model_date >= eff_from)
+            if eff_to:
+                try:
+                    dt_t = datetime.fromisoformat(eff_to + "T23:59:59")
+                    query = query.filter(or_((Model.model_date != "") & (Model.model_date <= eff_to), (Model.model_date == "") & (Model.created_at <= dt_t)))
+                except ValueError:
+                    query = query.filter(Model.model_date <= eff_to)
+
     return query
 
 
@@ -474,20 +614,58 @@ def list_models(
     q: str | None = Query(None),
     category: str | None = Query(None),
     maker: str | None = Query(None),
+    date_field: str = Query("model_date"),
+    from_date: str | None = Query(None, alias="from"),
+    to_date: str | None = Query(None, alias="to"),
+    month: int | None = Query(None),
+    year: int | None = Query(None),
+    sort: str = Query("model_no"),
+    include_facets: bool = Query(False),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    query = _filter_models_query(db, q, category, maker)
+    query = _filter_models_query(
+        db,
+        q,
+        category,
+        maker,
+        date_field=date_field,
+        from_date=from_date,
+        to_date=to_date,
+        month=month,
+        year=year,
+    )
     total = query.count()
-    models = query.order_by(Model.model_no.asc()).offset(offset).limit(limit).all()
+    sort_key = (sort or "model_no").strip().lower()
+    if sort_key == "newest":
+        query = query.order_by(Model.created_at.desc(), Model.id.desc())
+    elif sort_key == "oldest":
+        query = query.order_by(Model.created_at.asc(), Model.id.asc())
+    elif sort_key == "updated":
+        query = query.order_by(Model.updated_at.desc(), Model.id.desc())
+    elif sort_key == "cost_desc":
+        query = query.order_by(Model.cost.desc(), Model.model_no.asc())
+    elif sort_key == "cost_asc":
+        query = query.order_by(Model.cost.asc(), Model.model_no.asc())
+    else:
+        query = query.order_by(Model.model_no.asc())
+
+    models = query.offset(offset).limit(limit).all()
     grouped = photos_for_models(db, models)
-    return {
+    resp: dict[str, Any] = {
         "items": [model_dict(model, grouped.get(model.id, [])) for model in models],
         "total": total,
         "limit": limit,
         "offset": offset,
+        "has_more": (offset + len(models)) < total,
     }
+    if include_facets:
+        cats = sorted({r[0] for r in db.query(func.distinct(Model.category)).all() if r[0]})
+        makers = sorted({r[0] for r in db.query(func.distinct(Model.maker)).all() if r[0]})
+        total_photos = int(db.query(func.count(Photo.id)).scalar() or 0)
+        resp["facets"] = {"categories": cats, "makers": makers, "total_photos": total_photos}
+    return resp
 
 
 @app.get("/api/models/export", dependencies=[Depends(require_perm("reports:export"))])
@@ -592,7 +770,7 @@ def export_models_excel(
 @app.get("/api/models/{model_no}", dependencies=api_security)
 def get_model(model_no: str, db: Session = Depends(get_db)) -> dict[str, Any]:
     model = get_model_or_404(db, model_no)
-    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
+    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
     if EMBED_ON_UPLOAD:
         try:
             rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db, skip_existing=True)
@@ -601,30 +779,91 @@ def get_model(model_no: str, db: Session = Depends(get_db)) -> dict[str, Any]:
     return {"model": model_dict(model, rows), "qr_payload": qr_payload(model)}
 
 
-@app.patch("/api/models/{model_no}", dependencies=[Depends(require_perm("catalogue:write"))])
+@app.patch("/api/models/{model_no}")
 def update_model(
     model_no: str,
+    request: Request,
     payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("catalogue:write")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     model = get_model_or_404(db, model_no)
+    old_no = model.model_no
+    new_no = str((payload.get("model_no") if "model_no" in payload else payload.get("new_model_no")) or "").strip()
+    if new_no and new_no != old_no:
+        if not MODEL_NO_RE.match(new_no):
+            raise HTTPException(status_code=422, detail="Invalid model_no")
+        dup = db.query(Model.id).filter(Model.model_no == new_no, Model.id != model.id).first()
+        if dup:
+            raise HTTPException(status_code=409, detail=f"Model number '{new_no}' already exists")
+        model.model_no = new_no
+        # Cascade model_no update across related database tables without breaking historical links
+        db.query(ExcelRecord).filter(func.lower(ExcelRecord.model_no) == old_no.lower()).update(
+            {ExcelRecord.model_no: new_no}, synchronize_session=False
+        )
+        db.query(Order).filter(or_(Order.model_id == model.id, func.lower(Order.model_no) == old_no.lower())).update(
+            {Order.model_id: model.id, Order.model_no: new_no}, synchronize_session=False
+        )
+        db.query(CostingRecord).filter(or_(CostingRecord.model_id == model.id, func.lower(CostingRecord.model_no) == old_no.lower())).update(
+            {CostingRecord.model_id: model.id, CostingRecord.model_no: new_no}, synchronize_session=False
+        )
+        db.query(ModelMaterialRequirement).filter(ModelMaterialRequirement.model_id == model.id).update(
+            {ModelMaterialRequirement.model_no: new_no}, synchronize_session=False
+        )
+        db.query(MaterialAllocation).filter(or_(MaterialAllocation.model_id == model.id, func.lower(MaterialAllocation.model_no) == old_no.lower())).update(
+            {MaterialAllocation.model_id: model.id, MaterialAllocation.model_no: new_no}, synchronize_session=False
+        )
+        db.query(MaterialMovement).filter(func.lower(MaterialMovement.model_no) == old_no.lower()).update(
+            {MaterialMovement.model_no: new_no}, synchronize_session=False
+        )
+        db.query(MonthlyOrderRow).filter(or_(MonthlyOrderRow.model_id == model.id, func.lower(MonthlyOrderRow.model_no) == old_no.lower())).update(
+            {MonthlyOrderRow.model_id: model.id, MonthlyOrderRow.model_no: new_no}, synchronize_session=False
+        )
+
     for field in ("name", "category", "maker", "material", "description"):
         if field in payload and payload[field] is not None:
             setattr(model, field, str(payload[field]).strip())
+    if "model_date" in payload and payload["model_date"] is not None:
+        raw_md = str(payload["model_date"]).strip()
+        model.model_date = normalize_date(raw_md) or raw_md
     if "cost" in payload and payload["cost"] is not None:
         try:
             model.cost = float(payload["cost"])
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail="Invalid cost") from exc
-    db.commit()
-    db.refresh(model)
-    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
-    if EMBED_ON_UPLOAD:
+    model.updated_at = datetime.now(timezone.utc)
+
+    if getattr(model, "ai_metadata_json", ""):
         try:
-            rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db)
+            ai_meta = json.loads(model.ai_metadata_json or "{}")
+            if isinstance(ai_meta, dict) and ai_meta:
+                if "name" in payload and payload["name"] is not None:
+                    ai_meta["name"] = model.name
+                if "category" in payload and payload["category"] is not None:
+                    ai_meta["category"] = model.category
+                model.ai_metadata_json = json.dumps(ai_meta, ensure_ascii=False)
         except Exception:
             pass
-    return {"model": model_dict(model, rows)}
+
+    write_audit_log(
+        db,
+        actor,
+        "Model updated",
+        f"{old_no} -> {model.model_no} · {model.name}" if model.model_no != old_no else f"{model.model_no} · {model.name}",
+        request.client.host if request.client else "",
+    )
+    db.commit()
+    db.refresh(model)
+    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
+    if EMBED_ON_UPLOAD:
+        try:
+            if model.model_no != old_no:
+                rag.delete_model_vectors(old_no, STORAGE_ROOT)
+            rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db)
+            rag.list_missing_dinov2(db, STORAGE_ROOT, storage_url)
+        except Exception:
+            pass
+    return {"model": model_dict(model, rows), "qr_payload": qr_payload(model)}
 
 
 @app.delete("/api/models/{model_no}")
@@ -650,26 +889,126 @@ def delete_model(
     return {"deleted": canonical_no}
 
 
+@app.delete("/api/models/{model_no}/photos/{photo_id}", dependencies=[Depends(require_perm("catalogue:write"))])
+def delete_model_photo(
+    model_no: str,
+    photo_id: int,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    model = get_model_or_404(db, model_no)
+    photo = db.query(Photo).filter(Photo.id == photo_id, Photo.model_id == model.id).one_or_none()
+    if photo is None:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    delete_photo_files(photo)
+    db.delete(photo)
+    model.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
+    if EMBED_ON_UPLOAD:
+        try:
+            rag.delete_model_vectors(model.model_no, STORAGE_ROOT)
+            if rows:
+                rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db)
+                rag.list_missing_dinov2(db, STORAGE_ROOT, storage_url)
+        except Exception:
+            pass
+    return {"model": model_dict(model, rows), "qr_payload": qr_payload(model)}
+
+
+@app.put("/api/models/{model_no}/photos/{photo_id}", dependencies=[Depends(require_perm("catalogue:write"))])
+async def replace_model_photo(
+    model_no: str,
+    photo_id: int,
+    photo: UploadFile = File(...),
+    dinov2_vec_json: str = Form(""),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    model = get_model_or_404(db, model_no)
+    old_photo = db.query(Photo).filter(Photo.id == photo_id, Photo.model_id == model.id).one_or_none()
+    if old_photo is None:
+        raise HTTPException(status_code=404, detail="Photo not found")
+
+    cvec = None
+    if dinov2_vec_json.strip() and not ai.server_vision_available():
+        vecs = _parse_client_dinov2_list(f"[{dinov2_vec_json}]" if not dinov2_vec_json.strip().startswith("[[") else dinov2_vec_json)
+        if vecs and vecs[0]:
+            cvec = vecs[0]
+
+    old_sort = int(getattr(old_photo, "sort_order", 0) or 0)
+    new_photo = await save_photo(db, model, photo, precomputed_vector=cvec, sort_order=old_sort)
+    delete_photo_files(old_photo)
+    db.delete(old_photo)
+    model.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
+    if EMBED_ON_UPLOAD:
+        try:
+            rag.delete_model_vectors(model.model_no, STORAGE_ROOT)
+            rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db)
+            if cvec:
+                rag.upsert_dinov2_vectors([(model, new_photo, cvec)], STORAGE_ROOT, db_session=db)
+        except Exception:
+            pass
+    return {"model": model_dict(model, rows), "replaced_photo": photo_dict(new_photo, model), "qr_payload": qr_payload(model)}
+
+
+@app.patch("/api/models/{model_no}/photos/reorder", dependencies=[Depends(require_perm("catalogue:write"))])
+def reorder_model_photos(
+    model_no: str,
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    model = get_model_or_404(db, model_no)
+    photo_ids = payload.get("photo_ids")
+    if not isinstance(photo_ids, list):
+        raise HTTPException(status_code=422, detail="photo_ids must be a list of integers")
+    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
+    by_id = {p.id: p for p in rows}
+    ordered: list[Photo] = []
+    seen: set[int] = set()
+    for raw_id in photo_ids:
+        try:
+            pid = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if pid in by_id and pid not in seen:
+            ordered.append(by_id[pid])
+            seen.add(pid)
+    for p in rows:
+        if p.id not in seen:
+            ordered.append(p)
+    for idx, p in enumerate(ordered):
+        p.sort_order = idx
+    model.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"model": model_dict(model, ordered), "qr_payload": qr_payload(model)}
+
+
 @app.post("/api/models/{model_no}/photos", status_code=201, dependencies=[Depends(require_perm("catalogue:write"))])
 async def add_model_photos(
     model_no: str,
     photos: list[UploadFile] = File(...),
     dinov2_vecs_json: str = Form(""),
+    background_embed: bool = Form(False),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     model = get_model_or_404(db, model_no)
     if not photos:
         raise HTTPException(status_code=422, detail="At least one photo is required")
     client_vecs = _parse_client_dinov2_list(dinov2_vecs_json) if not ai.server_vision_available() else []
+    max_sort = db.query(func.coalesce(func.max(Photo.sort_order), -1)).filter(Photo.model_id == model.id).scalar()
+    next_sort = int(max_sort if max_sort is not None else -1) + 1
     saved: list[Photo] = []
     client_items: list[tuple[Model, Photo, list[float]]] = []
     try:
         for idx, upload in enumerate(photos):
             cvec = client_vecs[idx] if idx < len(client_vecs) and client_vecs[idx] else None
-            ph = await save_photo(db, model, upload, precomputed_vector=cvec)
+            embed_now = False if (background_embed and cvec is None) else None
+            ph = await save_photo(db, model, upload, precomputed_vector=cvec, sort_order=next_sort + idx, embed_now=embed_now)
             saved.append(ph)
             if cvec:
                 client_items.append((model, ph, cvec))
+        model.updated_at = datetime.now(timezone.utc)
         db.commit()
     except HTTPException:
         db.rollback()
@@ -681,15 +1020,18 @@ async def add_model_photos(
         for photo in saved:
             delete_photo_files(photo)
         raise HTTPException(status_code=500, detail=f"Could not add photos: {exc}") from exc
+    all_rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
     if EMBED_ON_UPLOAD:
         try:
-            all_rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
-            rag.index_models_rag([(model, all_rows)], STORAGE_ROOT, db_session=db)
             if client_items:
                 rag.upsert_dinov2_vectors(client_items, STORAGE_ROOT, db_session=db)
+            if background_embed:
+                rag.enqueue_model_index([model.id], STORAGE_ROOT)
+            else:
+                rag.index_models_rag([(model, all_rows)], STORAGE_ROOT, db_session=db)
         except Exception:
             pass
-    return {"photos": [photo_dict(photo, model) for photo in saved]}
+    return {"photos": [photo_dict(photo, model) for photo in saved], "model": model_dict(model, all_rows), "background_embedding": bool(background_embed and EMBED_ON_UPLOAD)}
 
 
 @app.get("/api/photos", dependencies=api_security)
@@ -708,7 +1050,7 @@ def list_photos(
     elif embedded is False:
         query = query.filter(or_(Photo.embedding_json.is_(None), Photo.embedding_json == ""))
     total = query.count()
-    rows = query.order_by(Photo.id.asc()).offset(offset).limit(limit).all()
+    rows = query.order_by(Photo.sort_order.asc(), Photo.id.asc()).offset(offset).limit(limit).all()
     model_ids = {row.model_id for row in rows}
     models = {model.id: model for model in db.query(Model).filter(Model.id.in_(model_ids)).all()} if model_ids else {}
     return {
@@ -759,6 +1101,8 @@ async def search_image(
     file: UploadFile = File(...),
     top_k: int = Form(12),
     exclude_model_no: str | None = Form(None),
+    exclude_photo_id: int | None = Form(None),
+    exclude_query_image: bool = Form(True),
     same_threshold: float = Form(0.90),
     group_by_model: bool = Form(True),
     db: Session = Depends(get_db),
@@ -768,6 +1112,15 @@ async def search_image(
     data = _read_limited_bytes(await file.read(), MAX_IMAGE_BYTES, "Search image")
     if not data:
         raise HTTPException(status_code=400, detail="Empty search image")
+    query_sha256 = hashlib.sha256(data).hexdigest()
+    excluded_model_ids: set[int] = set()
+    excluded_photo_ids: set[int] = set()
+    if exclude_photo_id is not None:
+        excluded_photo_ids.add(int(exclude_photo_id))
+    if exclude_query_image:
+        for pid, mid in db.query(Photo.id, Photo.model_id).filter(Photo.image_sha256 == query_sha256).all():
+            excluded_photo_ids.add(int(pid))
+            excluded_model_ids.add(int(mid))
     try:
         with Image.open(io.BytesIO(data)) as image:
             image.load()
@@ -810,6 +1163,8 @@ async def search_image(
                     .all()
                 )
                 for photo, dist in rows:
+                    if photo.id in excluded_photo_ids or photo.model_id in excluded_model_ids:
+                        continue
                     sc = max(0.0, min(1.0, (1.0 - float(dist)) * vw))
                     cur = best_by_id.get(photo.id)
                     if cur is None or sc > cur[0]:
@@ -825,6 +1180,8 @@ async def search_image(
         view_weights = [1.0, 0.985, 0.97] if len(query_views) >= 3 else [1.0, 0.97]
         rows = db.query(Photo).filter(Photo.embedding_json != "").all()
         for photo in rows:
+            if photo.id in excluded_photo_ids or photo.model_id in excluded_model_ids:
+                continue
             try:
                 vector = json.loads(photo.embedding_json or "[]")
             except Exception:
@@ -841,8 +1198,10 @@ async def search_image(
     results: list[dict[str, Any]] = []
     seen_models: set[int] = set()
     for score, photo in candidates:
+        if photo.id in excluded_photo_ids or photo.model_id in excluded_model_ids:
+            continue
         model = models.get(photo.model_id)
-        if exclude_model_no and model is not None and model.model_no == exclude_model_no.strip():
+        if exclude_model_no and model is not None and model.model_no.lower() == exclude_model_no.strip().lower():
             continue
         if group_by_model and model is not None:
             if model.id in seen_models:
@@ -1014,6 +1373,8 @@ async def search_rag(
     source_model_no: str = Form(""),
     top_k: int = Form(12),
     exclude_model_no: str = Form(""),
+    exclude_photo_id: int | None = Form(None),
+    exclude_query_image: bool = Form(False),
     dinov2_vecs_json: str = Form(""),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1082,8 +1443,11 @@ async def search_rag(
             smart_query=smart_query,
             rerank=rerank,
             source_model_no=source_model_no.strip(),
-            top_k=top_k + (2 if exclude_model_no else 0),
+            top_k=top_k + (4 if (exclude_model_no or exclude_query_image) else 0),
             query_dinov2_vecs=query_dinov2_vecs,
+            exclude_model_no=exclude_model_no.strip(),
+            exclude_photo_id=exclude_photo_id,
+            exclude_query_image=exclude_query_image,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1166,7 +1530,7 @@ def get_by_qr(qr_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
         model = db.query(Model).filter(or_(func.lower(Model.qr_id) == low, func.lower(Model.model_no) == low)).first()
     if model is None:
         raise HTTPException(status_code=404, detail="QR code not found")
-    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.id.asc()).all()
+    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
     if EMBED_ON_UPLOAD:
         try:
             rag.index_models_rag([(model, rows)], STORAGE_ROOT, db_session=db, skip_existing=True)
@@ -1345,6 +1709,7 @@ def ingest_catalogue_xlsx(
     source_name: str = "workbook.xlsx",
     default_category: str = "",
     require_photos: bool = True,
+    background_embed: bool = False,
 ) -> dict[str, Any]:
     parsed = parse_catalogue_xlsx(xlsx_bytes, source_name=source_name, require_photos=require_photos)
     created_models = 0
@@ -1352,6 +1717,7 @@ def ingest_catalogue_xlsx(
     added_photos = 0
     skipped_duplicate_photos = 0
     errors: list[dict[str, str]] = []
+    touched_model_ids: list[int] = []
 
     for item in parsed["models"]:
         model_no = item.model_no.strip()
@@ -1371,6 +1737,7 @@ def ingest_catalogue_xlsx(
                 cost=item.cost,
                 description=item.description,
                 qr_id=generate_qr_id(db, None),
+                model_date=date.today().isoformat(),
             )
             db.add(model)
             db.flush()
@@ -1387,6 +1754,7 @@ def ingest_catalogue_xlsx(
                 model.cost = item.cost
                 changed = True
             if changed:
+                model.updated_at = datetime.now(timezone.utc)
                 updated_models += 1
 
         existing_hashes = {
@@ -1395,16 +1763,23 @@ def ingest_catalogue_xlsx(
             .filter(Photo.model_id == model.id, Photo.image_sha256 != "")
             .all()
         }
+        max_sort = db.query(func.coalesce(func.max(Photo.sort_order), -1)).filter(Photo.model_id == model.id).scalar()
+        next_sort = int(max_sort if max_sort is not None else -1) + 1
         new_for_model = 0
         for raw_bytes in item.photos:
-            import hashlib
-
             digest = hashlib.sha256(raw_bytes).hexdigest()
             if digest in existing_hashes:
                 skipped_duplicate_photos += 1
                 continue
             try:
-                save_photo_bytes(db, model, raw_bytes, f"{model_no}.jpg")
+                save_photo_bytes(
+                    db,
+                    model,
+                    raw_bytes,
+                    f"{model_no}.jpg",
+                    sort_order=next_sort + new_for_model,
+                    embed_now=False if background_embed else None,
+                )
                 existing_hashes.add(digest)
                 added_photos += 1
                 new_for_model += 1
@@ -1413,10 +1788,17 @@ def ingest_catalogue_xlsx(
 
         if is_new:
             created_models += 1
+            touched_model_ids.append(model.id)
         elif new_for_model > 0:
             updated_models += 1
+            touched_model_ids.append(model.id)
 
     db.commit()
+    if EMBED_ON_UPLOAD and touched_model_ids and background_embed:
+        try:
+            rag.enqueue_model_index(touched_model_ids, STORAGE_ROOT)
+        except Exception:
+            pass
     return {
         "source_file": source_name,
         "parsed_models": parsed["unique_models"],
@@ -1425,6 +1807,7 @@ def ingest_catalogue_xlsx(
         "added_photos": added_photos,
         "skipped_duplicate_photos": skipped_duplicate_photos,
         "skipped_no_photo": parsed["skipped_no_photo"],
+        "background_embedding": bool(EMBED_ON_UPLOAD and background_embed and touched_model_ids),
         "storage": storage_info(STORAGE_ROOT),
         "errors": errors,
     }
@@ -1435,6 +1818,7 @@ async def import_catalogue_excel(
     file: UploadFile = File(...),
     category: str = Form(""),
     require_photos: bool = Form(True),
+    background_embed: bool = Form(True),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     data = _read_limited_bytes(await file.read(), MAX_EXCEL_BYTES, "Excel file")
@@ -1447,6 +1831,7 @@ async def import_catalogue_excel(
             source_name=file.filename or "workbook.xlsx",
             default_category=category.strip(),
             require_photos=require_photos,
+            background_embed=background_embed,
         )
     except Exception as exc:
         db.rollback()
@@ -1850,73 +2235,76 @@ def list_excel_records(
         "offset": offset,
     }
     if include_facets:
-        all_rows = db.query(ExcelRecord).all()
-        catalogue_nos = {row[0].lower() for row in db.query(Model.model_no).all()}
-        source_files: set[str] = set()
-        sheets: set[str] = set()
-        customers: set[str] = set()
-        statuses: set[str] = set()
-        categories: set[str] = set()
-        date_counts: dict[str, int] = {}
+        total_all = int(db.query(func.count(ExcelRecord.id)).scalar() or 0)
+        catalogue_nos = {row[0].lower() for row in db.query(Model.model_no).all() if row[0]}
+        source_files = sorted({r[0] for r in db.query(func.distinct(ExcelRecord.source_file)).all() if r[0]})
+        sheets = sorted({r[0] for r in db.query(func.distinct(ExcelRecord.sheet)).all() if r[0]})
+        customers = sorted({r[0] for r in db.query(func.distinct(ExcelRecord.customer)).all() if r[0]})
+        statuses = sorted({r[0] for r in db.query(func.distinct(ExcelRecord.status)).all() if r[0]})
+        categories = sorted({r[0] for r in db.query(func.distinct(ExcelRecord.category)).all() if r[0]})
+        date_fields: set[str] = set()
+        if db.query(ExcelRecord.id).filter(ExcelRecord.order_date != "").first():
+            date_fields.add("Order Date")
+        if db.query(ExcelRecord.id).filter(ExcelRecord.dispatch_date != "").first():
+            date_fields.add("Material Dispatch Date")
+        # Scan only lightweight model_no + dates_json columns instead of full payload_json blobs
+        light_rows = db.query(ExcelRecord.model_no, ExcelRecord.dates_json).all()
         unmatched_all = 0
-        for r in all_rows:
-            if r.source_file:
-                source_files.add(r.source_file)
-            if r.sheet:
-                sheets.add(r.sheet)
-            if getattr(r, "customer", ""):
-                customers.add(r.customer)
-            if getattr(r, "status", ""):
-                statuses.add(r.status)
-            if getattr(r, "category", ""):
-                categories.add(r.category)
-            if r.model_no and r.model_no.lower() not in catalogue_nos:
+        for mno, djson in light_rows:
+            if mno and mno.lower() not in catalogue_nos:
                 unmatched_all += 1
-            for df in _safe_json_obj(getattr(r, "dates_json", "{}")).keys():
-                date_counts[df] = date_counts.get(df, 0) + 1
-            if r.order_date:
-                date_counts["Order Date"] = date_counts.get("Order Date", 0) + 1
-            if r.dispatch_date:
-                date_counts["Material Dispatch Date"] = date_counts.get("Material Dispatch Date", 0) + 1
-        resp["total_all"] = len(all_rows)
+            if djson and djson != "{}":
+                for df in _safe_json_obj(djson).keys():
+                    date_fields.add(df)
+        resp["total_all"] = total_all
         resp["unmatched_count"] = unmatched_all
         resp["facets"] = {
-            "source_files": sorted(source_files),
-            "sheets": sorted(sheets),
-            "customers": sorted(customers),
-            "statuses": sorted(statuses),
-            "categories": sorted(categories),
-            "date_fields": sorted(date_counts.keys()),
+            "source_files": source_files,
+            "sheets": sheets,
+            "customers": customers,
+            "statuses": statuses,
+            "categories": categories,
+            "date_fields": sorted(date_fields),
         }
     return resp
 
 
 @app.get("/api/excel/batches", dependencies=api_security)
 def list_excel_batches(db: Session = Depends(get_db)) -> dict[str, Any]:
-    rows = db.query(ExcelRecord).order_by(ExcelRecord.id.desc()).all()
+    rows = (
+        db.query(
+            ExcelRecord.batch_id,
+            ExcelRecord.source_file,
+            ExcelRecord.sheet,
+            ExcelRecord.order_date,
+            ExcelRecord.created_at,
+        )
+        .order_by(ExcelRecord.id.desc())
+        .all()
+    )
     grouped: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        key = getattr(r, "batch_id", "") or f"file:{r.source_file}"
+    for batch_id_val, source_file_val, sheet_val, order_date_val, created_at_val in rows:
+        key = batch_id_val or f"file:{source_file_val}"
         entry = grouped.get(key)
         if entry is None:
             entry = {
                 "batch_id": key,
-                "source_file": r.source_file,
+                "source_file": source_file_val,
                 "row_count": 0,
                 "sheets": set(),
                 "min_order_date": "",
                 "max_order_date": "",
-                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "created_at": created_at_val.isoformat() if created_at_val else None,
             }
             grouped[key] = entry
         entry["row_count"] += 1
-        if r.sheet:
-            entry["sheets"].add(r.sheet)
-        if r.order_date:
-            if not entry["min_order_date"] or r.order_date < entry["min_order_date"]:
-                entry["min_order_date"] = r.order_date
-            if not entry["max_order_date"] or r.order_date > entry["max_order_date"]:
-                entry["max_order_date"] = r.order_date
+        if sheet_val:
+            entry["sheets"].add(sheet_val)
+        if order_date_val:
+            if not entry["min_order_date"] or order_date_val < entry["min_order_date"]:
+                entry["min_order_date"] = order_date_val
+            if not entry["max_order_date"] or order_date_val > entry["max_order_date"]:
+                entry["max_order_date"] = order_date_val
 
     items = [
         {

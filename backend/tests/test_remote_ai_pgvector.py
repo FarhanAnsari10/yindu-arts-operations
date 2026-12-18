@@ -241,7 +241,23 @@ class RemoteAiAndPgvectorTests(unittest.TestCase):
             self.assertEqual(dino_search2.status_code, 200, dino_search2.text)
             self.assertEqual(dino_search2.json()["results"][0]["model"]["model_no"], "RF-203")
 
-            self.client.delete("/api/models/RF-203", headers=self.auth_headers)
+            # Verify PATCH /api/models/{model_no} edits fields & model_no, and DELETE photo works
+            patch_res = self.client.patch(
+                "/api/models/RF-203",
+                headers=self.auth_headers,
+                json={"model_no": "RF-203B", "name": "Renamed Zardozi", "cost": 2450, "maker": "Karan"},
+            )
+            self.assertEqual(patch_res.status_code, 200, patch_res.text)
+            patched_model = patch_res.json()["model"]
+            self.assertEqual(patched_model["model_no"], "RF-203B")
+            self.assertEqual(patched_model["name"], "Renamed Zardozi")
+            self.assertEqual(patched_model["cost"], 2450)
+            photo_id = patched_model["photos"][0]["id"]
+            del_ph = self.client.delete(f"/api/models/RF-203B/photos/{photo_id}", headers=self.auth_headers)
+            self.assertEqual(del_ph.status_code, 200, del_ph.text)
+            self.assertEqual(len(del_ph.json()["model"]["photos"]), 0)
+
+            self.client.delete("/api/models/RF-203B", headers=self.auth_headers)
             del_res = self.client.delete("/api/models/RF-202", headers=self.auth_headers)
             self.assertEqual(del_res.status_code, 200, del_res.text)
 
@@ -276,3 +292,164 @@ class RemoteAiAndPgvectorTests(unittest.TestCase):
 
             unauth = wclient.post("/embed/openclip", data={"texts_json": '["silk"]'})
             self.assertEqual(unauth.status_code, 401)
+
+    def test_incremental_index_job_skips_indexed_and_indexes_missing(self) -> None:
+        import time
+
+        img_bytes = _make_png_bytes((210, 120, 60))
+        # Model 1 already has AI metadata
+        m1 = self.client.post(
+            "/api/models",
+            headers=self.auth_headers,
+            data={
+                "model_no": "IDX-101",
+                "name": "Pre-indexed Peacock",
+                "ai_metadata_json": json.dumps({"name": "Pre-indexed Peacock", "category": "Zardozi"}),
+            },
+            files=[("photos", ("p1.png", img_bytes, "image/png"))],
+        )
+        self.assertEqual(m1.status_code, 201, m1.text)
+        # Model 2 has NO AI metadata yet
+        m2 = self.client.post(
+            "/api/models",
+            headers=self.auth_headers,
+            data={"model_no": "IDX-102", "name": "Missing Meta Horse"},
+            files=[("photos", ("p2.png", img_bytes, "image/png"))],
+        )
+        self.assertEqual(m2.status_code, 201, m2.text)
+
+        extracted_calls: list[bytes] = []
+
+        def fake_extract(raw_bytes: bytes, provider: str | None = None):
+            extracted_calls.append(raw_bytes)
+            return {"name": "Extracted Horse", "category": "Zardozi", "motifs": ["horse"]}
+
+        class _FakeEmb:
+            def embed_documents(self, texts):
+                return [_unit_vec(768, 3) for _ in texts]
+
+            def embed_query(self, text):
+                return _unit_vec(768, 3)
+
+        try:
+            with (
+                patch.dict(os.environ, {"AI_WORKER_URL": "", "GEMINI_API_KEY": "fake-key"}),
+                patch.object(ai, "has_local_vision", return_value=False),
+                patch.object(rag, "_openclip_available", return_value=False),
+                patch.object(rag, "extract_image_metadata", side_effect=fake_extract),
+                patch.object(rag, "_build_gemini_embeddings", return_value=_FakeEmb()),
+            ):
+                start_res = self.client.post(
+                    "/api/rag/index-job",
+                    headers=self.auth_headers,
+                    json={"vector_store": "chroma", "extract_metadata": True, "only_missing_metadata": True, "reindex_dinov2": True},
+                )
+                self.assertEqual(start_res.status_code, 200, start_res.text)
+
+                job = start_res.json()["job"]
+                deadline = time.time() + 10
+                while job.get("running") and time.time() < deadline:
+                    time.sleep(0.05)
+                    job = self.client.get("/api/rag/index-job", headers=self.auth_headers).json()["job"]
+
+                self.assertFalse(job["running"])
+                self.assertEqual(job["phase"], "done")
+                self.assertEqual(job["errors"], [])
+                self.assertEqual(job["extracted"], 1)
+                self.assertEqual(len(extracted_calls), 1)
+        finally:
+            self.client.delete("/api/models/IDX-101", headers=self.auth_headers)
+            self.client.delete("/api/models/IDX-102", headers=self.auth_headers)
+
+    def test_unindexed_dinov2_model_rescued_by_expanded_rerank_pool(self) -> None:
+        img_bytes = _make_png_bytes((40, 140, 210))
+        other_bytes = _make_png_bytes((150, 90, 90))
+        created_nos: list[str] = []
+        try:
+            class _FakeEmb:
+                def embed_documents(self, texts):
+                    return [_unit_vec(768, 2 if "bird" in t.lower() else 9) for t in texts]
+
+                def embed_query(self, text):
+                    return _unit_vec(768, 2)
+
+            def fake_rerank(storage_root, candidates, **kwargs):
+                out = {}
+                for c in candidates:
+                    mno = c["model_no"]
+                    if mno == "EXACT-BIRD":
+                        out[mno] = {"llm_score": 0.97, "reason": "Exact blue bird with pink flowers"}
+                    else:
+                        out[mno] = {"llm_score": 0.45, "reason": "Different motif"}
+                return out, None
+
+            with (
+                patch.dict(os.environ, {"AI_WORKER_URL": "", "GEMINI_API_KEY": "fake-key"}),
+                patch.object(ai, "has_local_vision", return_value=False),
+                patch.object(rag, "_openclip_available", return_value=False),
+                patch.object(rag, "_build_gemini_embeddings", return_value=_FakeEmb()),
+                patch.object(rag, "extract_image_metadata", return_value={"subject": "blue bird", "motifs": ["blue bird", "pink flowers"], "colors": ["blue", "pink"]}),
+                patch.object(rag, "_rerank_hits_with_llm", side_effect=fake_rerank),
+            ):
+                # Create 20 distractor models that DO have DINOv2 vectors (so min_meta_coverage=20 is satisfied)
+                for idx in range(20):
+                    mno = f"DIST-{idx:02d}"
+                    created_nos.append(mno)
+                    r = self.client.post(
+                        "/api/models",
+                        headers=self.auth_headers,
+                        data={
+                            "model_no": mno,
+                            "name": f"Distractor {idx}",
+                            "ai_metadata_json": json.dumps({"name": f"Distractor {idx}", "motifs": ["plain"]}),
+                            "dinov2_vecs_json": json.dumps([_unit_vec(384, 3)]),
+                        },
+                        files=[("photos", (f"d{idx}.png", other_bytes, "image/png"))],
+                    )
+                    self.assertEqual(r.status_code, 201, r.text)
+
+                # Create 1 exact target model WITHOUT any DINOv2 vector (only metadata)
+                target_no = "EXACT-BIRD"
+                created_nos.append(target_no)
+                rt = self.client.post(
+                    "/api/models",
+                    headers=self.auth_headers,
+                    data={
+                        "model_no": target_no,
+                        "name": "Blue Bird Pink Flowers Patch",
+                        "ai_metadata_json": json.dumps(
+                            {
+                                "name": "Blue Bird Pink Flowers Patch",
+                                "subject": "blue bird",
+                                "motifs": ["blue bird", "pink flowers", "green leaves"],
+                                "colors": ["blue", "pink", "green"],
+                            }
+                        ),
+                    },
+                    files=[("photos", ("bird.png", img_bytes, "image/png"))],
+                )
+                self.assertEqual(rt.status_code, 201, rt.text)
+
+                res = self.client.post(
+                    "/api/rag/search",
+                    headers=self.auth_headers,
+                    data={
+                        "vector_store": "pgvector",
+                        "mode": "hybrid",
+                        "preset": "balanced",
+                        "rerank": "true",
+                        "top_k": "12",
+                        "dinov2_vecs_json": json.dumps([_unit_vec(384, 3)]),
+                    },
+                    files={"file": ("crop.png", img_bytes, "image/png")},
+                )
+                self.assertEqual(res.status_code, 200, res.text)
+                hits = res.json()["results"]
+                self.assertTrue(hits)
+                self.assertEqual(hits[0]["model"]["model_no"], target_no)
+                self.assertGreaterEqual(hits[0]["match_pct"], 95.0)
+        finally:
+            for mno in created_nos:
+                self.client.delete(f"/api/models/{mno}", headers=self.auth_headers)
+
+

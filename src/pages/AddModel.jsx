@@ -1,15 +1,16 @@
 import { useMemo, useRef, useState } from 'react'
-import { ArrowLeft, ImagePlus, Loader2, QrCode, Save, Sparkles, X } from 'lucide-react'
+import { ArrowLeft, Camera, ImagePlus, Loader2, QrCode, Save, Sparkles, X } from 'lucide-react'
 import { CATEGORIES, makeQrId, nextModelNo } from '../lib/seed.js'
 import { filesToDataURLs } from '../lib/clip.js'
 import { apiExtractImageMetadata } from '../lib/api.js'
-import { useStore } from '../lib/store.jsx'
+import { todayISO, useStore } from '../lib/store.jsx'
 import { Badge, Field, PageHeader, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 import { QrImage } from './Catalogue.jsx'
 
 export default function AddModel({ go }) {
   const { db, backend, addModel, showToast } = useStore()
-  const [form, setForm] = useState({ modelNo: '', name: '', category: CATEGORIES[0], maker: '', material: '', cost: '', description: '' })
+  const [form, setForm] = useState({ modelNo: '', name: '', category: CATEGORIES[0], maker: '', material: '', cost: '', modelDate: todayISO(), description: '' })
+  const [backgroundEmbed, setBackgroundEmbed] = useState(false)
   const [photos, setPhotos] = useState([])
   const [rawFiles, setRawFiles] = useState([])
   const [llmProvider, setLlmProvider] = useState('gemini')
@@ -19,6 +20,7 @@ export default function AddModel({ go }) {
   const [error, setError] = useState('')
   const [dragOver, setDragOver] = useState(false)
   const fileRef = useRef(null)
+  const cameraRef = useRef(null)
 
   const suggestion = useMemo(() => nextModelNo(db.models), [db.models])
   const effectiveNo = form.modelNo.trim() || suggestion
@@ -79,7 +81,7 @@ export default function AddModel({ go }) {
     setError('')
     try {
       const created = await addModel(
-        { ...form, aiMetadataJson: aiMeta ? JSON.stringify(aiMeta) : '' },
+        { ...form, backgroundEmbed, aiMetadataJson: aiMeta ? JSON.stringify(aiMeta) : '' },
         photos,
         rawFiles,
       )
@@ -175,14 +177,30 @@ export default function AddModel({ go }) {
                 <ImagePlus size={24} />
               </div>
               <div className="mt-3 text-[13.5px] font-semibold text-slate-900">Drag &amp; drop photographs here, or browse</div>
-              <button type="button" className={`${btnGhost} mt-3`} onClick={() => fileRef.current?.click()}>
-                <ImagePlus size={14} /> Select Photos
-              </button>
+              <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                <button type="button" className={btnGhost} onClick={() => fileRef.current?.click()}>
+                  <ImagePlus size={14} /> Select Photos
+                </button>
+                <button type="button" className={`${btnGhost} lg:hidden`} onClick={() => cameraRef.current?.click()}>
+                  <Camera size={14} /> Take Photo
+                </button>
+              </div>
               <input
                 ref={fileRef}
                 type="file"
                 accept="image/*"
                 multiple
+                className="hidden"
+                onChange={(e) => {
+                  pick([...e.target.files])
+                  e.target.value = ''
+                }}
+              />
+              <input
+                ref={cameraRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
                 className="hidden"
                 onChange={(e) => {
                   pick([...e.target.files])
@@ -205,9 +223,9 @@ export default function AddModel({ go }) {
                       type="button"
                       aria-label={`Remove photo ${i + 1}`}
                       onClick={() => removePhoto(i)}
-                      className="absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-slate-900/80 text-white transition hover:bg-rose-600"
+                      className="absolute right-1.5 top-1.5 flex h-8 w-8 items-center justify-center rounded-full bg-slate-900/80 text-white transition hover:bg-rose-600"
                     >
-                      <X size={12} />
+                      <X size={13} />
                     </button>
                     <span className="absolute bottom-1.5 left-1.5 rounded-md bg-slate-900/75 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
                       #{i + 1}
@@ -262,7 +280,6 @@ export default function AddModel({ go }) {
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}
                   placeholder="e.g. Zardozi Border"
-                  autoFocus
                 />
               </Field>
               <Field label="Category">
@@ -281,6 +298,13 @@ export default function AddModel({ go }) {
               <Field label="Cost (₹)">
                 <input className={inputCls} type="number" min="0" value={form.cost} onChange={(e) => setForm({ ...form, cost: e.target.value })} placeholder="0" />
               </Field>
+              <Field label="Model creation date">
+                <input className={inputCls} type="date" value={form.modelDate} onChange={(e) => setForm({ ...form, modelDate: e.target.value })} />
+              </Field>
+              <label className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[12px] font-medium text-slate-700 sm:mt-5">
+                <input type="checkbox" className="h-4 w-4 rounded border-slate-300 text-orange-600" checked={backgroundEmbed} onChange={(e) => setBackgroundEmbed(e.target.checked)} />
+                Process AI photo indexing in background (faster for bulk uploads)
+              </label>
               <Field label="Description & workshop notes" className="sm:col-span-2">
                 <textarea
                   className={inputCls}

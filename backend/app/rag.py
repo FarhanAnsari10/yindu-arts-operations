@@ -350,7 +350,15 @@ def extract_image_metadata(raw_bytes: bytes, provider: str | None = None) -> dic
             raise ValueError("GEMINI_API_KEY is not set in backend/.env")
         configured_model = _env("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite")
         candidates = [configured_model] + [
-            m for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash") if m != configured_model
+            m
+            for m in (
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                "gemini-3.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-flash",
+            )
+            if m != configured_model
         ]
         from google.genai import types
 
@@ -737,20 +745,23 @@ def _load_parent_store():
     return store
 
 
-def _save_parent_store(store) -> None:
+def _save_parent_store(store, doc_ids: Sequence[str] | None = None) -> None:
     global _pg_docstore_version
     if _active_store_type() == "pgvector":
         from .db import RagParentDoc, SessionLocal
 
         db = SessionLocal()
         try:
-            keys = list(store.store.keys())
+            keys = list(dict.fromkeys(doc_ids)) if doc_ids is not None else list(store.store.keys())
             existing = (
                 {r.doc_id: r for r in db.query(RagParentDoc).filter(RagParentDoc.doc_id.in_(keys)).all()}
                 if keys
                 else {}
             )
-            for doc_id, doc in store.store.items():
+            for doc_id in keys:
+                doc = store.store.get(doc_id)
+                if doc is None:
+                    continue
                 content = getattr(doc, "page_content", "") or ""
                 meta_json = json.dumps(getattr(doc, "metadata", {}) or {}, ensure_ascii=False)
                 row = existing.get(doc_id)
@@ -1055,6 +1066,8 @@ def _search_hot_matrix(
     has_facet_filter: bool,
     k: int,
     store_type: str | None = None,
+    exclude_photo_ids: set[int] | None = None,
+    exclude_doc_ids: set[str] | None = None,
 ) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
     """Sub-millisecond exact cosine search over cached Chroma or pgvector vectors (supports multi-view query vectors)."""
     entry = _get_hot_matrix(kind, embedding_fn, store_type=store_type)
@@ -1083,12 +1096,21 @@ def _search_hot_matrix(
     best: dict[str, float] = {}
     best_photo: dict[str, dict[str, Any]] = {}
     metas = entry["metadatas"]
+    ex_pids = exclude_photo_ids or set()
+    ex_dids = exclude_doc_ids or set()
     # Aggregate across ALL indexed vectors so no candidate gets zeroed out before multi-signal fusion.
     for i, raw_sim in enumerate(sims.tolist()):
         meta = metas[i] or {}
         doc_id = meta.get("doc_id")
-        if not doc_id:
+        if not doc_id or doc_id in ex_dids:
             continue
+        pid = meta.get("photo_id")
+        if pid is not None:
+            try:
+                if int(pid) in ex_pids:
+                    continue
+            except Exception:
+                pass
         if has_facet_filter and (not eligible_ids or doc_id not in eligible_ids):
             continue
         sim = max(0.0, min(1.0, float(raw_sim)))
@@ -1551,7 +1573,7 @@ def _rerank_hits_with_llm(
 
     parts.append("CANDIDATES:")
     included_nos: list[str] = []
-    with ThreadPoolExecutor(max_workers=min(6, max(1, len(subset)))) as thumb_pool:
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(subset)))) as thumb_pool:
         thumb_list = list(
             thumb_pool.map(lambda it: _fast_candidate_thumb_bytes(it["model_no"], it, storage_root), subset)
         )
@@ -1731,7 +1753,7 @@ def index_models_rag(
 
     if parent_pairs:
         parent_store.mset(parent_pairs)
-        _save_parent_store(parent_store)
+        _save_parent_store(parent_store, doc_ids=[doc_id for doc_id, _ in parent_pairs])
 
     if db_session is not None:
         db_session.commit()
@@ -1943,17 +1965,18 @@ def list_missing_dinov2(db_session, storage_root: Path, url_fn) -> dict[str, Any
     rows = (
         db_session.query(Model, Photo)
         .join(Photo, Photo.model_id == Model.id)
-        .order_by(Model.id.desc(), Photo.id.asc())
+        .order_by(Model.id.desc(), Photo.sort_order.asc(), Photo.id.asc())
         .all()
     )
     to_sync: list[tuple[Any, Any, list[float]]] = []
     missing: list[dict[str, Any]] = []
     for model, photo in rows:
-        if photo.id in indexed_photo_ids or (model.model_no in indexed_doc_ids and not indexed_photo_ids):
+        eng = (photo.embedding_engine or "").lower()
+        is_fallback = eng == "pillow-fallback"
+        if not is_fallback and (photo.id in indexed_photo_ids or (model.model_no in indexed_doc_ids and not indexed_photo_ids)):
             continue
         # Check if Photo already holds a valid DINOv2 vector from upload/migration
-        eng = (photo.embedding_engine or "").lower()
-        if photo.embedding_json and ("dinov2" in eng or (eng == "" and ai.AI_ENGINE == "dinov2")):
+        if not is_fallback and photo.embedding_json and ("dinov2" in eng or (eng == "" and ai.AI_ENGINE == "dinov2")):
             try:
                 vec = json.loads(photo.embedding_json)
                 if isinstance(vec, list) and len(vec) == VECTOR_DIM:
@@ -2021,11 +2044,47 @@ def start_background_index_job(
 
     def _worker():
         from concurrent.futures import ThreadPoolExecutor
-        from .db import IS_POSTGRES, VECTOR_DIM, Model, Photo, SessionLocal, Vector
+        from .db import IS_POSTGRES, VECTOR_DIM, Model, Photo, RagParentDoc, RagVector, SessionLocal, Vector
 
         db = SessionLocal()
         try:
-            models = db.query(Model).order_by(Model.model_no.asc()).all()
+            all_models = db.query(Model).order_by(Model.model_no.asc()).all()
+            store_type = _active_store_type(vector_store)
+            has_gemini_key = bool(_env("GEMINI_API_KEY"))
+            server_dino = ai.server_vision_available()
+            openclip_ready = _openclip_available()
+
+            if only_missing_metadata:
+                parent_doc_ids: set[str] = set()
+                meta_vec_ids: set[str] = set()
+                dino_vec_ids: set[str] = set()
+                visual_vec_ids: set[str] = set()
+                if store_type == "pgvector":
+                    parent_doc_ids = {r[0] for r in db.query(RagParentDoc.doc_id).all()}
+                    if has_gemini_key:
+                        meta_vec_ids = {r[0] for r in db.query(RagVector.doc_id).filter(RagVector.kind == "metadata").all()}
+                    if server_dino:
+                        dino_vec_ids = {r[0] for r in db.query(RagVector.doc_id).filter(RagVector.kind == "dinov2").all()}
+                    if openclip_ready:
+                        visual_vec_ids = {r[0] for r in db.query(RagVector.doc_id).filter(RagVector.kind == "visual").all()}
+                else:
+                    parent_doc_ids = set(_load_parent_store().store.keys())
+
+                photo_model_ids = {r[0] for r in db.query(Photo.model_id).distinct().all()}
+                models = []
+                for m in all_models:
+                    has_photos = m.id in photo_model_ids
+                    has_meta = bool((m.ai_metadata_json or "").strip())
+                    needs_meta = extract_metadata and has_photos and not has_meta
+                    needs_parent = m.model_no not in parent_doc_ids
+                    needs_meta_vec = store_type == "pgvector" and has_gemini_key and m.model_no not in meta_vec_ids
+                    needs_dino_vec = store_type == "pgvector" and server_dino and has_photos and m.model_no not in dino_vec_ids
+                    needs_vis_vec = store_type == "pgvector" and openclip_ready and has_photos and m.model_no not in visual_vec_ids
+                    if needs_meta or needs_parent or needs_meta_vec or needs_dino_vec or needs_vis_vec:
+                        models.append(m)
+            else:
+                models = all_models
+
             with _job_lock:
                 _index_job["total"] = len(models)
                 _index_job["phase"] = "indexing"
@@ -2039,12 +2098,17 @@ def start_background_index_job(
 
                 chunk = models[start : start + batch_size]
                 model_ids = [m.id for m in chunk]
-                photos_rows = db.query(Photo).filter(Photo.model_id.in_(model_ids)).order_by(Photo.id.asc()).all()
+                photos_rows = (
+                    db.query(Photo)
+                    .filter(Photo.model_id.in_(model_ids))
+                    .order_by(Photo.sort_order.asc(), Photo.id.asc())
+                    .all()
+                )
                 by_mid: dict[int, list[Photo]] = {m.id: [] for m in chunk}
                 for p in photos_rows:
                     by_mid.setdefault(p.model_id, []).append(p)
 
-                # Extract LLM metadata concurrently in bursts (preferring pre-generated *_thumb.jpg bytes)
+                # Extract LLM metadata concurrently in bursts (preferring pre-generated thumbnails)
                 if extract_metadata:
                     to_extract: list[tuple[Model, bytes]] = []
                     for m in chunk:
@@ -2060,7 +2124,7 @@ def start_background_index_job(
                             if local_thumb and local_thumb.is_file():
                                 to_extract.append((m, local_thumb.read_bytes()))
                             else:
-                                img = _open_fast_stored_image(ps[0].storage_path, storage_root)
+                                img = _open_fast_stored_image(t_path or ps[0].storage_path, storage_root)
                                 buf = io.BytesIO()
                                 img.save(buf, format="JPEG", quality=82)
                                 to_extract.append((m, buf.getvalue()))
@@ -2073,7 +2137,7 @@ def start_background_index_job(
                             m_obj, raw_b = pair
                             return m_obj, extract_image_metadata(raw_b, provider=llm_provider)
 
-                        with ThreadPoolExecutor(max_workers=8) as pool:
+                        with ThreadPoolExecutor(max_workers=6) as pool:
                             futures = [pool.submit(_extract_one, item) for item in to_extract]
                             for fut, (m_obj, _) in zip(futures, to_extract):
                                 try:
@@ -2085,14 +2149,15 @@ def start_background_index_job(
                                     with _job_lock:
                                         _index_job["errors"].append({"model_no": m_obj.model_no, "stage": "llm_metadata", "error": str(exc)})
 
-                # Refresh SQLite DINOv2 photo vectors in batches of 32
-                if reindex_dinov2:
+                # Refresh DINOv2 photo vectors only when server/remote vision is available
+                if reindex_dinov2 and server_dino:
                     pending_photos: list[tuple[Model, Photo, Image.Image]] = []
                     for m in chunk:
                         for p in by_mid.get(m.id, []):
                             if not p.embedding_json or p.embedding_engine == "pillow-fallback":
                                 try:
-                                    pending_photos.append((m, p, _open_fast_stored_image(p.storage_path, storage_root)))
+                                    t_path = getattr(p, "thumb_path", "") or ""
+                                    pending_photos.append((m, p, _open_fast_stored_image(t_path or p.storage_path, storage_root)))
                                 except Exception as exc:
                                     with _job_lock:
                                         _index_job["errors"].append({"model_no": m.model_no, "stage": "photo_dinov2", "error": str(exc)})
@@ -2116,8 +2181,8 @@ def start_background_index_job(
                     vector_store=vector_store,
                     extract_metadata=False,
                     db_session=db,
-                    index_dinov2=True,
-                    reset_faiss=(start == 0),
+                    index_dinov2=server_dino,
+                    reset_faiss=(start == 0 and not only_missing_metadata),
                 )
                 with _job_lock:
                     _index_job["processed"] += len(chunk)
@@ -2194,6 +2259,65 @@ def _get_query_image_vectors(
     return openclip_vecs, dinov2_vecs
 
 
+def enqueue_model_index(model_ids: list[int], storage_root: Path) -> None:
+    """Compute embeddings and index newly uploaded models/photos in a background worker thread."""
+    clean_ids = [int(mid) for mid in dict.fromkeys(model_ids) if mid]
+    if not clean_ids:
+        return
+
+    def _bg():
+        from .db import IS_POSTGRES, VECTOR_DIM, Model, Photo, SessionLocal, Vector
+
+        db = SessionLocal()
+        try:
+            models = db.query(Model).filter(Model.id.in_(clean_ids)).all()
+            if not models:
+                return
+            photos_rows = (
+                db.query(Photo)
+                .filter(Photo.model_id.in_(clean_ids))
+                .order_by(Photo.sort_order.asc(), Photo.id.asc())
+                .all()
+            )
+            by_mid: dict[int, list[Photo]] = {m.id: [] for m in models}
+            pending_photos: list[Photo] = []
+            for p in photos_rows:
+                by_mid.setdefault(p.model_id, []).append(p)
+                if not p.embedding_json or p.embedding_engine == "pillow-fallback":
+                    pending_photos.append(p)
+
+            if pending_photos and ai.server_vision_available():
+                for i in range(0, len(pending_photos), 16):
+                    sub = pending_photos[i : i + 16]
+                    imgs = []
+                    valid_sub = []
+                    for p in sub:
+                        try:
+                            imgs.append(_open_fast_stored_image(p.thumb_path or p.storage_path, storage_root))
+                            valid_sub.append(p)
+                        except Exception:
+                            pass
+                    if imgs:
+                        try:
+                            vecs = ai.embed_dinov2_batch(imgs)
+                            for p_obj, vec in zip(valid_sub, vecs):
+                                p_obj.embedding_json = json.dumps(vec)
+                                p_obj.embedding_engine = f"dinov2:{ai.DINOV2_MODEL}"
+                                if IS_POSTGRES and Vector is not None and hasattr(p_obj, "embedding") and len(vec) == VECTOR_DIM:
+                                    p_obj.embedding = vec
+                            db.commit()
+                        except Exception:
+                            pass
+            pairs = [(m, by_mid.get(m.id, [])) for m in models]
+            index_models_rag(pairs, storage_root, db_session=db)
+        except Exception:
+            pass
+        finally:
+            db.close()
+
+    threading.Thread(target=_bg, daemon=True).start()
+
+
 def search_multivector(
     storage_root: Path,
     *,
@@ -2214,6 +2338,9 @@ def search_multivector(
     source_model_no: str = "",
     top_k: int = 12,
     query_dinov2_vecs: list[list[float]] | None = None,
+    exclude_model_no: str = "",
+    exclude_photo_id: int | None = None,
+    exclude_query_image: bool = False,
 ) -> dict[str, Any]:
     """Run high-speed multi-signal hybrid search (DINOv2 + OpenCLIP + Gemini Metadata + Lexical + RRF + LLM Re-rank)."""
     t_start = time.perf_counter()
@@ -2271,6 +2398,39 @@ def search_multivector(
     )
     has_facet_filter = bool(eff_category or maker.strip() or eff_min_cost is not None or eff_max_cost is not None)
 
+    excluded_photo_ids: set[int] = set()
+    excluded_doc_ids: set[str] = set()
+    if exclude_photo_id is not None:
+        excluded_photo_ids.add(int(exclude_photo_id))
+    if exclude_model_no and exclude_model_no.strip():
+        excluded_doc_ids.add(exclude_model_no.strip())
+
+    exact_hash_ids: set[str] = set()
+    if image_bytes and not crop_box:
+        try:
+            from .db import Model as _Model, Photo as _Photo, SessionLocal as _SessionLocal
+
+            img_digest = hashlib.sha256(image_bytes).hexdigest()
+            _hdb = _SessionLocal()
+            try:
+                h_rows = (
+                    _hdb.query(_Model.model_no, _Photo.id)
+                    .join(_Photo, _Photo.model_id == _Model.id)
+                    .filter(_Photo.image_sha256 == img_digest)
+                    .all()
+                )
+                for m_no, ph_id in h_rows:
+                    if m_no:
+                        exact_hash_ids.add(str(m_no))
+                        if exclude_query_image:
+                            excluded_doc_ids.add(str(m_no))
+                    if ph_id is not None and exclude_query_image:
+                        excluded_photo_ids.add(int(ph_id))
+            finally:
+                _hdb.close()
+        except Exception:
+            exact_hash_ids = set()
+
     def _run_faiss_or_chroma(kind: str, embedding_fn, q_vec: list[float] | None, q_str: str) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
         if store_type in {"chroma", "pgvector"} and q_vec is not None:
             return _search_hot_matrix(
@@ -2281,6 +2441,8 @@ def search_multivector(
                 has_facet_filter=has_facet_filter,
                 k=top_k,
                 store_type=store_type,
+                exclude_photo_ids=excluded_photo_ids,
+                exclude_doc_ids=excluded_doc_ids,
             )
         vs = _open_vectorstore(store_type, kind, embedding_fn)
         if vs is None:
@@ -2292,7 +2454,10 @@ def search_multivector(
         best_photo: dict[str, dict[str, Any]] = {}
         for doc, raw_score in hits:
             doc_id = doc.metadata.get("doc_id")
-            if not doc_id:
+            if not doc_id or doc_id in excluded_doc_ids:
+                continue
+            pid = doc.metadata.get("photo_id")
+            if pid is not None and int(pid) in excluded_photo_ids:
                 continue
             if has_facet_filter and (not eligible_ids or doc_id not in eligible_ids):
                 continue
@@ -2472,25 +2637,8 @@ def search_multivector(
             except Exception as exc:
                 warnings.append(f"gemini-embedding-001 search skipped: {exc}")
 
-    exact_hash_ids: set[str] = set()
-    if image_bytes and not crop_box:
-        try:
-            from .db import Model as _Model, Photo as _Photo, SessionLocal as _SessionLocal
-
-            img_digest = hashlib.sha256(image_bytes).hexdigest()
-            _hdb = _SessionLocal()
-            try:
-                h_rows = (
-                    _hdb.query(_Model.model_no)
-                    .join(_Photo, _Photo.model_id == _Model.id)
-                    .filter(_Photo.image_sha256 == img_digest)
-                    .all()
-                )
-                exact_hash_ids = {str(r[0]) for r in h_rows if r and r[0]}
-            finally:
-                _hdb.close()
-        except Exception:
-            exact_hash_ids = set()
+    if exclude_query_image:
+        exact_hash_ids = set()
 
     # 5. Multi-signal RRF + Calibrated Weighted Fusion
     has_visual_query = bool(pil_query_img is not None or query_dinov2_vecs)
@@ -2503,10 +2651,19 @@ def search_multivector(
         base_weights = {"dinov2": 0.0, "openclip": 0.0, "metadata": 0.80, "lexical": 0.20}
 
     for eid in exact_hash_ids:
+        if eid in excluded_doc_ids:
+            continue
         if dinov2_scores or not openclip_scores:
             dinov2_scores[eid] = 1.0
         if openclip_scores:
             openclip_scores[eid] = 1.0
+
+    for ex_id in excluded_doc_ids:
+        dinov2_scores.pop(ex_id, None)
+        openclip_scores.pop(ex_id, None)
+        semantic_scores.pop(ex_id, None)
+        lexical_scores.pop(ex_id, None)
+        eligible_ids.discard(ex_id)
 
     signals = {
         "dinov2": dinov2_scores,
@@ -2539,13 +2696,12 @@ def search_multivector(
 
     rrf_ranks: dict[str, dict[str, int]] = {}
     for s_name, s_map in active_signals.items():
-        ordered = sorted(s_map.items(), key=lambda x: x[1], reverse=True)
+        ordered = sorted(s_map.items(), key=lambda x: (-x[1], x[0]))
         rrf_ranks[s_name] = {doc_id: idx + 1 for idx, (doc_id, _) in enumerate(ordered)}
 
-    all_ids = set().union(*[set(v.keys()) for v in active_signals.values()]) if active_signals else set()
-    all_ids |= exact_hash_ids
+    all_ids = sorted(set().union(*[set(v.keys()) for v in active_signals.values()]) | exact_hash_ids) if (active_signals or exact_hash_ids) else []
     if has_facet_filter and not all_ids and eligible_ids and not query_text.strip() and not image_bytes:
-        all_ids = set(eligible_ids)
+        all_ids = sorted(eligible_ids)
 
     fused: list[tuple[str, float, float, float, float, float]] = []
     if is_image_only and chosen_mode == "hybrid":
@@ -2589,6 +2745,13 @@ def search_multivector(
                 l_bonus = lex_cap * min(1.0, l_sc) if l_sc > 0 else 0.0
 
                 combined = min(1.0, vis_combined + m_bonus + l_bonus)
+                if d_sc == 0.0 and o_sc == 0.0 and (m_sc > meta_mu or l_sc > 0.0):
+                    unindexed_floor = min(
+                        0.65,
+                        (0.45 * max(0.0, (m_sc - meta_mu) / (2.0 * meta_sd)) if m_sc > meta_mu else 0.0)
+                        + (0.25 * min(1.0, l_sc) if l_sc > 0.0 else 0.0),
+                    )
+                    combined = max(combined, unindexed_floor)
                 if doc_id in exact_hash_ids:
                     combined = 1.0
                 if combined < float(min_score or 0.0):
@@ -2651,36 +2814,36 @@ def search_multivector(
                 continue
             fused.append((doc_id, combined, o_sc, m_sc, d_sc, l_sc))
 
-    fused.sort(key=lambda item: item[1], reverse=True)
-    pool_limit = max(top_k, 12 if rerank else top_k)
+    fused.sort(key=lambda item: (item[1], 1 if item[0] in exact_hash_ids else 0, item[3], item[5], item[4], item[2]), reverse=True)
+    pool_limit = max(top_k, 24 if rerank else top_k)
     if rerank and len(fused) > 8:
-        # Build a diverse rerank pool: top visual/hybrid hits + top semantic & lexical matches so rotated/semantic hits get inspected.
+        # Build a diverse rerank pool: top visual/hybrid hits + top semantic & lexical matches so cropped/semantic hits get inspected.
         by_id = {item[0]: item for item in fused}
         chosen_ids: list[str] = []
         seen_pool: set[str] = set()
-        vis_take = max(8, pool_limit - 4)
+        vis_take = max(14, pool_limit - 10)
         for item in fused[:vis_take]:
             chosen_ids.append(item[0])
             seen_pool.add(item[0])
         if semantic_scores:
-            meta_top = sorted(semantic_scores.items(), key=lambda x: x[1], reverse=True)[:4]
+            meta_top = sorted(semantic_scores.items(), key=lambda x: x[1], reverse=True)[:10]
             added_meta = 0
             for doc_id, _ in meta_top:
                 if doc_id in by_id and doc_id not in seen_pool:
                     chosen_ids.append(doc_id)
                     seen_pool.add(doc_id)
                     added_meta += 1
-                    if added_meta >= 2 or len(chosen_ids) >= pool_limit:
+                    if added_meta >= 6 or len(chosen_ids) >= pool_limit:
                         break
         if lexical_scores and len(chosen_ids) < pool_limit:
-            lex_top = sorted(lexical_scores.items(), key=lambda x: x[1], reverse=True)[:4]
+            lex_top = sorted(lexical_scores.items(), key=lambda x: x[1], reverse=True)[:8]
             added_lex = 0
             for doc_id, _ in lex_top:
                 if doc_id in by_id and doc_id not in seen_pool:
                     chosen_ids.append(doc_id)
                     seen_pool.add(doc_id)
                     added_lex += 1
-                    if added_lex >= 2 or len(chosen_ids) >= pool_limit:
+                    if added_lex >= 4 or len(chosen_ids) >= pool_limit:
                         break
         for item in fused:
             if len(chosen_ids) >= pool_limit:
@@ -2724,7 +2887,7 @@ def search_multivector(
     reranked = False
     t_rerank_start = time.perf_counter()
     if rerank and hits:
-        rerank_n = min(12, max(top_k, 12), len(hits))
+        rerank_n = min(24, max(top_k, 24), len(hits))
         rerank_map, rr_warn = _rerank_hits_with_llm(
             storage_root,
             hits,
@@ -2745,7 +2908,9 @@ def search_multivector(
                 if rr:
                     llm_s = rr["llm_score"]
                     blended = 0.55 * llm_s + 0.45 * h["score"]
-                    if llm_s >= 0.75:
+                    if llm_s >= 0.88:
+                        blended = max(blended, llm_s)
+                    elif llm_s >= 0.75:
                         blended = max(blended, 0.75)
                     # Never let LLM thumbnail reranking downgrade an exact or near-exact visual match.
                     if exact_vis >= 0.88:
@@ -2756,7 +2921,16 @@ def search_multivector(
                     h["match_reason"] = rr["reason"]
                     h["score"] = round(blended, 6)
                     h["match_pct"] = round(blended * 100, 1)
-            head.sort(key=lambda item: item["score"], reverse=True)
+            head.sort(
+                key=lambda item: (
+                    item["score"],
+                    1 if item["model_no"] in exact_hash_ids else 0,
+                    item["llm_score"] if item.get("llm_score") is not None else -1.0,
+                    item["metadata_score"],
+                    item["lexical_score"],
+                ),
+                reverse=True,
+            )
             if tail and head:
                 min_head = head[-1]["score"]
                 for th in tail:
