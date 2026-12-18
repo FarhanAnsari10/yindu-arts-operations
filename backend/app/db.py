@@ -40,8 +40,15 @@ if IS_POSTGRES:
     except Exception:  # pgvector package missing -> JSON path still works
         Vector = None
 
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+connect_args = (
+    {"check_same_thread": False}
+    if DATABASE_URL.startswith("sqlite")
+    else {"connect_timeout": 10}
+)
+engine_kwargs: dict = {"connect_args": connect_args, "pool_pre_ping": True}
+if IS_POSTGRES:
+    engine_kwargs["pool_recycle"] = 240
+engine = create_engine(DATABASE_URL, **engine_kwargs)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 

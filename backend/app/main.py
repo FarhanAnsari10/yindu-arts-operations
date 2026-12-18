@@ -359,7 +359,7 @@ def root() -> dict[str, Any]:
     }
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health_liveness() -> dict[str, Any]:
     """Fast liveness probe for Render / container health checks (<5ms, zero DB blocking)."""
     return {
@@ -370,7 +370,7 @@ def health_liveness() -> dict[str, Any]:
     }
 
 
-@app.get("/api/health")
+@app.api_route("/api/health", methods=["GET", "HEAD"])
 def health() -> dict[str, Any]:
     try:
         rag_info = rag.rag_status(STORAGE_ROOT)
