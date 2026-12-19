@@ -453,11 +453,72 @@ class MonthlyOrderRow(Base):
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
+def _pg_existing_columns(conn) -> dict[str, set[str]]:
+    rows = conn.execute(
+        text(
+            "SELECT table_name, column_name "
+            "FROM information_schema.columns "
+            "WHERE table_schema = current_schema()"
+        )
+    ).fetchall()
+    cols: dict[str, set[str]] = {}
+    for tbl, col in rows:
+        cols.setdefault(tbl, set()).add(col)
+    return cols
+
+
+def _pg_existing_indexes(conn) -> set[str]:
+    rows = conn.execute(
+        text(
+            "SELECT indexname "
+            "FROM pg_indexes "
+            "WHERE schemaname = current_schema()"
+        )
+    ).fetchall()
+    return {row[0] for row in rows}
+
+
+def _pg_has_extension(conn, ext_name: str) -> bool:
+    row = conn.execute(
+        text("SELECT 1 FROM pg_extension WHERE extname = :name"),
+        {"name": ext_name},
+    ).first()
+    return row is not None
+
+
+def _run_pg_ddl_isolated(sql: str, retries: int = 4) -> None:
+    """Run a single PostgreSQL DDL statement in its own short transaction.
+
+    Prevents holding AccessExclusiveLock across multiple tables at once
+    (which deadlocks with live queries during zero-downtime Render deploys).
+    """
+    import time
+    from sqlalchemy.exc import OperationalError
+
+    for attempt in range(retries):
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+                conn.execute(text(sql))
+            return
+        except OperationalError as exc:
+            orig = getattr(exc, "orig", None)
+            pgcode = getattr(orig, "pgcode", None)
+            msg = str(exc).lower()
+            is_lock_race = pgcode in {"40P01", "55P03"} or "deadlock detected" in msg or "lock timeout" in msg
+            if is_lock_race and attempt < retries - 1:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            raise
+
+
 def init_db():
     if IS_POSTGRES:
         try:
-            with engine.begin() as conn:
-                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            with engine.connect() as conn:
+                has_vector = _pg_has_extension(conn, "vector")
+            if not has_vector:
+                _run_pg_ddl_isolated("CREATE EXTENSION IF NOT EXISTS vector")
         except Exception:
             pass
     Base.metadata.create_all(bind=engine)
@@ -473,55 +534,80 @@ def init_db():
         "status",
         "dates_json",
     )
-    with engine.begin() as conn:
-        if IS_POSTGRES:
-            conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS ai_metadata_json TEXT DEFAULT ''"))
-            conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS model_date TEXT DEFAULT ''"))
-            conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1"))
-            conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()"))
-            conn.execute(text("ALTER TABLE photos ADD COLUMN IF NOT EXISTS sort_order INTEGER DEFAULT 0"))
-            conn.execute(text("ALTER TABLE photos ADD COLUMN IF NOT EXISTS cloudinary_public_id TEXT DEFAULT ''"))
-            conn.execute(text("ALTER TABLE photos ADD COLUMN IF NOT EXISTS image_sha256 TEXT DEFAULT ''"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_category ON models (category)"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_model_date ON models (model_date)"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_created_at ON models (created_at)"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_updated_at ON models (updated_at)"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_photos_sort_order ON photos (sort_order)"))
-            # Costing forward-compatible migrations
-            for cdef in (
-                ("minutes", "DOUBLE PRECISION DEFAULT 0"),
-                ("per_minute_rate", "DOUBLE PRECISION DEFAULT 0"),
-                ("labour_minutes", "DOUBLE PRECISION DEFAULT 0"),
-                ("labour_cost", "DOUBLE PRECISION DEFAULT 0"),
-                ("additional_charges", "DOUBLE PRECISION DEFAULT 0"),
-                ("subtotal_cost", "DOUBLE PRECISION DEFAULT 0"),
-                ("work_items_json", "TEXT DEFAULT '[]'"),
-                ("version", "INTEGER DEFAULT 1"),
-            ):
-                conn.execute(text(f"ALTER TABLE costings ADD COLUMN IF NOT EXISTS {cdef[0]} {cdef[1]}"))
-            # Monthly / Daily sheets forward-compatible migrations
-            for sdef in (
-                ("parent_sheet_id", "INTEGER"),
-                ("record_type", "TEXT DEFAULT 'monthly'"),
-                ("day", "INTEGER"),
-                ("record_date", "TEXT DEFAULT ''"),
-                ("version", "INTEGER DEFAULT 1"),
-                ("is_archived", "BOOLEAN DEFAULT FALSE"),
-            ):
-                conn.execute(text(f"ALTER TABLE monthly_order_sheets ADD COLUMN IF NOT EXISTS {sdef[0]} {sdef[1]}"))
-            conn.execute(text("ALTER TABLE monthly_order_rows ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_parent ON monthly_order_sheets (parent_sheet_id)"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_type ON monthly_order_sheets (record_type)"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_date ON monthly_order_sheets (record_date)"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_day ON monthly_order_sheets (day)"))
-            for col_name in excel_extra_cols:
-                default_val = "'{}'" if col_name == "dates_json" else "''"
-                conn.execute(text(f"ALTER TABLE excel_records ADD COLUMN IF NOT EXISTS {col_name} TEXT DEFAULT {default_val}"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_batch_id ON excel_records (batch_id)"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_customer ON excel_records (customer)"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_status ON excel_records (status)"))
-            conn.execute(text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS unit TEXT DEFAULT 'pcs'"))
-        else:
+    if IS_POSTGRES:
+        # Inspect existing columns & indexes first so steady-state boots execute ZERO DDL
+        # and never acquire AccessExclusiveLock against live traffic during rolling deploys.
+        with engine.connect() as conn:
+            pg_cols = _pg_existing_columns(conn)
+            pg_indexes = _pg_existing_indexes(conn)
+
+        pg_col_migrations: list[tuple[str, str, str]] = [
+            ("models", "ai_metadata_json", "TEXT DEFAULT ''"),
+            ("models", "model_date", "TEXT DEFAULT ''"),
+            ("models", "version", "INTEGER DEFAULT 1"),
+            ("models", "updated_at", "TIMESTAMPTZ DEFAULT NOW()"),
+            ("photos", "sort_order", "INTEGER DEFAULT 0"),
+            ("photos", "cloudinary_public_id", "TEXT DEFAULT ''"),
+            ("photos", "image_sha256", "TEXT DEFAULT ''"),
+            ("costings", "minutes", "DOUBLE PRECISION DEFAULT 0"),
+            ("costings", "per_minute_rate", "DOUBLE PRECISION DEFAULT 0"),
+            ("costings", "labour_minutes", "DOUBLE PRECISION DEFAULT 0"),
+            ("costings", "labour_cost", "DOUBLE PRECISION DEFAULT 0"),
+            ("costings", "additional_charges", "DOUBLE PRECISION DEFAULT 0"),
+            ("costings", "subtotal_cost", "DOUBLE PRECISION DEFAULT 0"),
+            ("costings", "work_items_json", "TEXT DEFAULT '[]'"),
+            ("costings", "version", "INTEGER DEFAULT 1"),
+            ("monthly_order_sheets", "parent_sheet_id", "INTEGER"),
+            ("monthly_order_sheets", "record_type", "TEXT DEFAULT 'monthly'"),
+            ("monthly_order_sheets", "day", "INTEGER"),
+            ("monthly_order_sheets", "record_date", "TEXT DEFAULT ''"),
+            ("monthly_order_sheets", "version", "INTEGER DEFAULT 1"),
+            ("monthly_order_sheets", "is_archived", "BOOLEAN DEFAULT FALSE"),
+            ("monthly_order_rows", "version", "INTEGER DEFAULT 1"),
+            ("orders", "unit", "TEXT DEFAULT 'pcs'"),
+        ]
+        for col_name in excel_extra_cols:
+            default_val = "'{}'" if col_name == "dates_json" else "''"
+            pg_col_migrations.append(("excel_records", col_name, f"TEXT DEFAULT {default_val}"))
+
+        for tbl, col, col_def in pg_col_migrations:
+            if col not in pg_cols.get(tbl, set()):
+                _run_pg_ddl_isolated(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {col_def}")
+
+        pg_index_migrations: list[tuple[str, str]] = [
+            ("ix_models_category", "CREATE INDEX IF NOT EXISTS ix_models_category ON models (category)"),
+            ("ix_models_model_date", "CREATE INDEX IF NOT EXISTS ix_models_model_date ON models (model_date)"),
+            ("ix_models_created_at", "CREATE INDEX IF NOT EXISTS ix_models_created_at ON models (created_at)"),
+            ("ix_models_updated_at", "CREATE INDEX IF NOT EXISTS ix_models_updated_at ON models (updated_at)"),
+            ("ix_photos_sort_order", "CREATE INDEX IF NOT EXISTS ix_photos_sort_order ON photos (sort_order)"),
+            ("ix_monthly_sheets_parent", "CREATE INDEX IF NOT EXISTS ix_monthly_sheets_parent ON monthly_order_sheets (parent_sheet_id)"),
+            ("ix_monthly_sheets_record_type", "CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_type ON monthly_order_sheets (record_type)"),
+            ("ix_monthly_sheets_record_date", "CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_date ON monthly_order_sheets (record_date)"),
+            ("ix_monthly_sheets_day", "CREATE INDEX IF NOT EXISTS ix_monthly_sheets_day ON monthly_order_sheets (day)"),
+            ("ix_excel_records_batch_id", "CREATE INDEX IF NOT EXISTS ix_excel_records_batch_id ON excel_records (batch_id)"),
+            ("ix_excel_records_customer", "CREATE INDEX IF NOT EXISTS ix_excel_records_customer ON excel_records (customer)"),
+            ("ix_excel_records_status", "CREATE INDEX IF NOT EXISTS ix_excel_records_status ON excel_records (status)"),
+        ]
+        for idx_name, idx_sql in pg_index_migrations:
+            if idx_name not in pg_indexes:
+                _run_pg_ddl_isolated(idx_sql)
+
+        if Vector is not None:
+            try:
+                if "embedding" not in pg_cols.get("photos", set()):
+                    _run_pg_ddl_isolated(
+                        f"ALTER TABLE photos ADD COLUMN IF NOT EXISTS embedding vector({int(VECTOR_DIM)})"
+                    )
+                if "photos_embedding_hnsw" not in pg_indexes:
+                    _run_pg_ddl_isolated(
+                        "CREATE INDEX IF NOT EXISTS photos_embedding_hnsw "
+                        "ON photos USING hnsw (embedding vector_cosine_ops)"
+                    )
+            except Exception:
+                # Do not crash backend startup if pgvector extension/HNSW privileges differ on managed Postgres.
+                pass
+    else:
+        with engine.begin() as conn:
             model_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(models)")).fetchall()}
             if "ai_metadata_json" not in model_cols:
                 conn.execute(text("ALTER TABLE models ADD COLUMN ai_metadata_json TEXT DEFAULT ''"))
@@ -585,23 +671,6 @@ def init_db():
             order_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(orders)")).fetchall()}
             if "unit" not in order_cols:
                 conn.execute(text("ALTER TABLE orders ADD COLUMN unit TEXT DEFAULT 'pcs' NOT NULL"))
-
-    if IS_POSTGRES and Vector is not None:
-        try:
-            with engine.begin() as conn:
-                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-                conn.execute(
-                    text(f"ALTER TABLE photos ADD COLUMN IF NOT EXISTS embedding vector({int(VECTOR_DIM)})")
-                )
-                conn.execute(
-                    text(
-                        "CREATE INDEX IF NOT EXISTS photos_embedding_hnsw "
-                        "ON photos USING hnsw (embedding vector_cosine_ops)"
-                    )
-                )
-        except Exception:
-            # Do not crash backend startup if pgvector extension/HNSW privileges differ on managed Postgres.
-            pass
 
     seed_default_users()
     seed_default_materials()
