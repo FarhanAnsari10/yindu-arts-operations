@@ -330,6 +330,8 @@ export function AiImageSearchModal({
                   {results.map((hit, idx) => {
                     const m = hit.model
                     const thumb = hit.matched_photo_url || m.thumbPhotos?.[0] || m.photos?.[0]
+                    const cs = hit.costing_summary || {}
+                    const displayCost = cs.latest_costing_per_piece ?? m.cost
                     return (
                       <button
                         key={`${m.modelNo}-${idx}`}
@@ -341,7 +343,7 @@ export function AiImageSearchModal({
                         className="group flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white text-left transition hover:border-orange-500 hover:shadow-md"
                       >
                         <div className="relative aspect-[4/3] w-full bg-slate-50 p-1.5">
-                          <img src={thumb} alt={m.name} loading="lazy" className="h-full w-full rounded-lg object-contain" />
+                          <img src={thumb} alt={m.name} loading="lazy" decoding="async" className="h-full w-full rounded-lg object-contain" />
                           <span className="absolute left-2 top-2 rounded-md bg-white/95 px-2 py-0.5 font-mono text-[10.5px] font-bold text-slate-900 shadow-sm">
                             {m.modelNo}
                           </span>
@@ -357,9 +359,21 @@ export function AiImageSearchModal({
                             <div className="mt-0.5 truncate text-[11px] text-slate-500">
                               {m.category} {m.maker ? `· ${m.maker}` : ''}
                             </div>
+                            {cs.work_categories?.length > 0 && (
+                              <div className="mt-1 truncate text-[10px] font-medium text-orange-700">
+                                {cs.work_categories.slice(0, 2).join(', ')}
+                              </div>
+                            )}
                           </div>
                           <div className="mt-2 flex items-center justify-between border-t border-slate-100 pt-1.5 text-[11px]">
-                            <span className="font-mono font-bold text-slate-900">{fmtINR(m.cost)}</span>
+                            <span className="font-mono font-bold text-slate-900">
+                              {fmtINR(displayCost)}
+                              {cs.latest_costing_status ? (
+                                <span className="ml-1 font-sans text-[9.5px] font-semibold text-emerald-700">
+                                  ({cs.latest_costing_status})
+                                </span>
+                              ) : null}
+                            </span>
                             <span className="inline-flex items-center gap-1 font-semibold text-orange-600">
                               <Check size={12} /> {actionLabel}
                             </span>

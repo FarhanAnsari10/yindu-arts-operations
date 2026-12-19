@@ -73,6 +73,7 @@ class Model(Base):
     ai_metadata_json = Column(Text, default="")
     qr_id = Column(Text, unique=True, nullable=False, index=True)
     model_date = Column(Text, default="", index=True)  # ISO YYYY-MM-DD (editable creation/design date)
+    version = Column(Integer, default=1, nullable=False)
     created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, index=True)
 
@@ -237,27 +238,104 @@ class CostingRecord(Base):
     order_code = Column(Text, default="", index=True)
     title = Column(Text, default="")
     status = Column(Text, default="Estimated", nullable=False, index=True)  # Estimated | Confirmed
-    method = Column(Text, default="per_piece", nullable=False)  # per_piece | per_hour | hourly_labour | quantity_based | hybrid
+    method = Column(Text, default="per_hour", nullable=False)  # per_hour | per_minute | per_piece | quantity_based | material_based | labour_based | hourly_labour | hybrid
     quantity = Column(Float, default=1.0, nullable=False)
     rate_per_piece = Column(Float, default=0.0, nullable=False)
     hours = Column(Float, default=0.0, nullable=False)
+    minutes = Column(Float, default=0.0, nullable=False)
     hourly_rate = Column(Float, default=0.0, nullable=False)
+    per_minute_rate = Column(Float, default=0.0, nullable=False)
     labour_hours = Column(Float, default=0.0, nullable=False)
+    labour_minutes = Column(Float, default=0.0, nullable=False)
     labour_hourly_rate = Column(Float, default=0.0, nullable=False)
+    labour_cost = Column(Float, default=0.0, nullable=False)
     material_cost = Column(Float, default=0.0, nullable=False)
     additional_labour_cost = Column(Float, default=0.0, nullable=False)
+    additional_charges = Column(Float, default=0.0, nullable=False)
     operational_cost = Column(Float, default=0.0, nullable=False)
     custom_charges_json = Column(Text, default="[]", nullable=False)
+    work_items_json = Column(Text, default="[]", nullable=False)
     adjustment_amount = Column(Float, default=0.0, nullable=False)
+    subtotal_cost = Column(Float, default=0.0, nullable=False)
     total_cost = Column(Float, default=0.0, nullable=False)
     cost_per_piece = Column(Float, default=0.0, nullable=False)
     notes = Column(Text, default="")
     costing_by = Column(Text, default="")
+    version = Column(Integer, default=1, nullable=False)
     created_by_uid = Column(Text, default="")
     created_by_name = Column(Text, default="")
     updated_by_name = Column(Text, default="")
     created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, index=True)
+
+
+class WorkCategory(Base):
+    __tablename__ = "work_categories"
+    id = Column(Integer, primary_key=True)
+    parent_id = Column(Integer, ForeignKey("work_categories.id", ondelete="CASCADE"), nullable=True, index=True)
+    level = Column(Text, default="work_type", nullable=False, index=True)  # main | subcategory | work_type
+    name = Column(Text, nullable=False, index=True)
+    code = Column(Text, default="", index=True)
+    description = Column(Text, default="")
+    default_hourly_rate = Column(Float, default=0.0, nullable=False)
+    sort_order = Column(Integer, default=0, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False, index=True)
+    is_system = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class CostingWorkItem(Base):
+    __tablename__ = "costing_work_items"
+    id = Column(Integer, primary_key=True)
+    costing_id = Column(Integer, ForeignKey("costings.id", ondelete="CASCADE"), nullable=False, index=True)
+    model_id = Column(Integer, ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True)
+    model_no = Column(Text, default="", index=True)
+    order_id = Column(Integer, ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    work_category_id = Column(Integer, ForeignKey("work_categories.id", ondelete="SET NULL"), nullable=True, index=True)
+    main_category = Column(Text, default="", index=True)
+    subcategory = Column(Text, default="", index=True)
+    work_type = Column(Text, default="", index=True)
+    method = Column(Text, default="per_hour", nullable=False)
+    hours = Column(Float, default=0.0, nullable=False)
+    minutes = Column(Float, default=0.0, nullable=False)
+    hourly_rate = Column(Float, default=0.0, nullable=False)
+    per_minute_rate = Column(Float, default=0.0, nullable=False)
+    quantity = Column(Float, default=1.0, nullable=False)
+    rate_per_piece = Column(Float, default=0.0, nullable=False)
+    labour_cost = Column(Float, default=0.0, nullable=False)
+    material_cost = Column(Float, default=0.0, nullable=False)
+    additional_charges = Column(Float, default=0.0, nullable=False)
+    total_cost = Column(Float, default=0.0, nullable=False)
+    notes = Column(Text, default="")
+    sort_order = Column(Integer, default=0, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+
+
+class ModelWorkCategory(Base):
+    __tablename__ = "model_work_categories"
+    id = Column(Integer, primary_key=True)
+    model_id = Column(Integer, ForeignKey("models.id", ondelete="CASCADE"), nullable=False, index=True)
+    model_no = Column(Text, default="", index=True)
+    work_category_id = Column(Integer, ForeignKey("work_categories.id", ondelete="SET NULL"), nullable=True, index=True)
+    main_category = Column(Text, default="", index=True)
+    subcategory = Column(Text, default="", index=True)
+    work_type = Column(Text, default="", index=True)
+    method = Column(Text, default="per_hour", nullable=False)
+    hours = Column(Float, default=0.0, nullable=False)
+    minutes = Column(Float, default=0.0, nullable=False)
+    hourly_rate = Column(Float, default=0.0, nullable=False)
+    per_minute_rate = Column(Float, default=0.0, nullable=False)
+    quantity = Column(Float, default=1.0, nullable=False)
+    rate_per_piece = Column(Float, default=0.0, nullable=False)
+    labour_cost = Column(Float, default=0.0, nullable=False)
+    material_cost = Column(Float, default=0.0, nullable=False)
+    additional_charges = Column(Float, default=0.0, nullable=False)
+    total_cost = Column(Float, default=0.0, nullable=False)
+    notes = Column(Text, default="")
+    sort_order = Column(Integer, default=0, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
 
 class MaterialItem(Base):
@@ -330,11 +408,17 @@ class MaterialMovement(Base):
 class MonthlyOrderSheet(Base):
     __tablename__ = "monthly_order_sheets"
     id = Column(Integer, primary_key=True)
+    parent_sheet_id = Column(Integer, ForeignKey("monthly_order_sheets.id", ondelete="CASCADE"), nullable=True, index=True)
+    record_type = Column(Text, default="monthly", nullable=False, index=True)  # monthly | daily
     year = Column(Integer, nullable=False, index=True)
     month = Column(Integer, nullable=False, index=True)
+    day = Column(Integer, nullable=True, index=True)
+    record_date = Column(Text, default="", index=True)  # YYYY-MM-DD for daily records
     title = Column(Text, nullable=False)
     custom_columns_json = Column(Text, default="[]", nullable=False)
     notes = Column(Text, default="")
+    version = Column(Integer, default=1, nullable=False)
+    is_archived = Column(Boolean, default=False, nullable=False)
     created_by_uid = Column(Text, default="")
     created_by_name = Column(Text, default="")
     created_at = Column(DateTime(timezone=True), default=_utcnow)
@@ -362,6 +446,7 @@ class MonthlyOrderRow(Base):
     costing_id = Column(Integer, ForeignKey("costings.id", ondelete="SET NULL"), nullable=True)
     remarks = Column(Text, default="")
     extra_cols_json = Column(Text, default="{}", nullable=False)
+    version = Column(Integer, default=1, nullable=False)
     updated_by_name = Column(Text, default="")
     created_at = Column(DateTime(timezone=True), default=_utcnow)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
@@ -391,6 +476,7 @@ def init_db():
         if IS_POSTGRES:
             conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS ai_metadata_json TEXT DEFAULT ''"))
             conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS model_date TEXT DEFAULT ''"))
+            conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1"))
             conn.execute(text("ALTER TABLE models ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()"))
             conn.execute(text("ALTER TABLE photos ADD COLUMN IF NOT EXISTS sort_order INTEGER DEFAULT 0"))
             conn.execute(text("ALTER TABLE photos ADD COLUMN IF NOT EXISTS cloudinary_public_id TEXT DEFAULT ''"))
@@ -400,6 +486,33 @@ def init_db():
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_created_at ON models (created_at)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_updated_at ON models (updated_at)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_photos_sort_order ON photos (sort_order)"))
+            # Costing forward-compatible migrations
+            for cdef in (
+                ("minutes", "DOUBLE PRECISION DEFAULT 0"),
+                ("per_minute_rate", "DOUBLE PRECISION DEFAULT 0"),
+                ("labour_minutes", "DOUBLE PRECISION DEFAULT 0"),
+                ("labour_cost", "DOUBLE PRECISION DEFAULT 0"),
+                ("additional_charges", "DOUBLE PRECISION DEFAULT 0"),
+                ("subtotal_cost", "DOUBLE PRECISION DEFAULT 0"),
+                ("work_items_json", "TEXT DEFAULT '[]'"),
+                ("version", "INTEGER DEFAULT 1"),
+            ):
+                conn.execute(text(f"ALTER TABLE costings ADD COLUMN IF NOT EXISTS {cdef[0]} {cdef[1]}"))
+            # Monthly / Daily sheets forward-compatible migrations
+            for sdef in (
+                ("parent_sheet_id", "INTEGER"),
+                ("record_type", "TEXT DEFAULT 'monthly'"),
+                ("day", "INTEGER"),
+                ("record_date", "TEXT DEFAULT ''"),
+                ("version", "INTEGER DEFAULT 1"),
+                ("is_archived", "BOOLEAN DEFAULT FALSE"),
+            ):
+                conn.execute(text(f"ALTER TABLE monthly_order_sheets ADD COLUMN IF NOT EXISTS {sdef[0]} {sdef[1]}"))
+            conn.execute(text("ALTER TABLE monthly_order_rows ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_parent ON monthly_order_sheets (parent_sheet_id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_type ON monthly_order_sheets (record_type)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_date ON monthly_order_sheets (record_date)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_day ON monthly_order_sheets (day)"))
             for col_name in excel_extra_cols:
                 default_val = "'{}'" if col_name == "dates_json" else "''"
                 conn.execute(text(f"ALTER TABLE excel_records ADD COLUMN IF NOT EXISTS {col_name} TEXT DEFAULT {default_val}"))
@@ -412,6 +525,8 @@ def init_db():
                 conn.execute(text("ALTER TABLE models ADD COLUMN ai_metadata_json TEXT DEFAULT ''"))
             if "model_date" not in model_cols:
                 conn.execute(text("ALTER TABLE models ADD COLUMN model_date TEXT DEFAULT ''"))
+            if "version" not in model_cols:
+                conn.execute(text("ALTER TABLE models ADD COLUMN version INTEGER DEFAULT 1 NOT NULL"))
             if "updated_at" not in model_cols:
                 conn.execute(text("ALTER TABLE models ADD COLUMN updated_at DATETIME"))
             cols = {row[1] for row in conn.execute(text("PRAGMA table_info(photos)")).fetchall()}
@@ -426,6 +541,37 @@ def init_db():
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_created_at ON models (created_at)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_models_updated_at ON models (updated_at)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_photos_sort_order ON photos (sort_order)"))
+            cost_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(costings)")).fetchall()}
+            for cname, cdef in (
+                ("minutes", "REAL DEFAULT 0 NOT NULL"),
+                ("per_minute_rate", "REAL DEFAULT 0 NOT NULL"),
+                ("labour_minutes", "REAL DEFAULT 0 NOT NULL"),
+                ("labour_cost", "REAL DEFAULT 0 NOT NULL"),
+                ("additional_charges", "REAL DEFAULT 0 NOT NULL"),
+                ("subtotal_cost", "REAL DEFAULT 0 NOT NULL"),
+                ("work_items_json", "TEXT DEFAULT '[]' NOT NULL"),
+                ("version", "INTEGER DEFAULT 1 NOT NULL"),
+            ):
+                if cname not in cost_cols:
+                    conn.execute(text(f"ALTER TABLE costings ADD COLUMN {cname} {cdef}"))
+            sheet_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(monthly_order_sheets)")).fetchall()}
+            for sname, sdef in (
+                ("parent_sheet_id", "INTEGER"),
+                ("record_type", "TEXT DEFAULT 'monthly' NOT NULL"),
+                ("day", "INTEGER"),
+                ("record_date", "TEXT DEFAULT ''"),
+                ("version", "INTEGER DEFAULT 1 NOT NULL"),
+                ("is_archived", "BOOLEAN DEFAULT 0 NOT NULL"),
+            ):
+                if sname not in sheet_cols:
+                    conn.execute(text(f"ALTER TABLE monthly_order_sheets ADD COLUMN {sname} {sdef}"))
+            row_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(monthly_order_rows)")).fetchall()}
+            if "version" not in row_cols:
+                conn.execute(text("ALTER TABLE monthly_order_rows ADD COLUMN version INTEGER DEFAULT 1 NOT NULL"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_parent ON monthly_order_sheets (parent_sheet_id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_type ON monthly_order_sheets (record_type)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_date ON monthly_order_sheets (record_date)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_day ON monthly_order_sheets (day)"))
             excel_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(excel_records)")).fetchall()}
             for col_name in excel_extra_cols:
                 if col_name not in excel_cols:
@@ -454,6 +600,130 @@ def init_db():
 
     seed_default_users()
     seed_default_materials()
+    seed_default_work_categories()
+
+
+DEFAULT_WORK_CATEGORY_TREE = [
+    {
+        "name": "3D, Floral, Motifs & Appliqué Work",
+        "code": "3D-FLORAL-MOTIF",
+        "description": "Hierarchical embroidery category for 3D floral, appliqué, stumpwork, and motif work.",
+        "subcategories": [
+            {
+                "name": "3D Floral Work",
+                "code": "3D-FLORAL",
+                "work_types": [
+                    "3D Appliqué Work",
+                    "Fabric Appliqué",
+                    "Organza Appliqué",
+                    "Net Appliqué",
+                    "Velvet Appliqué",
+                    "Lace Appliqué",
+                    "Satin Flower Work",
+                    "Chiffon Petal Work",
+                    "Organza Petal Work",
+                    "Ribbon Work",
+                    "3D Ribbon Embroidery",
+                    "Stumpwork",
+                    "Raised Embroidery",
+                    "Sculpted Embroidery",
+                ],
+            },
+            {
+                "name": "Motif Work",
+                "code": "MOTIF-WORK",
+                "work_types": [
+                    "Patchwork",
+                    "Embroidered Patches",
+                    "Appliqué Motifs",
+                    "Botanical Motifs",
+                    "Animal & Creature Motifs",
+                    "Dragon / Lion Motif Work",
+                    "Butterfly Motif Work",
+                    "Architectural / Pagoda Motif Work",
+                    "Vase / Floral Spray Motif Work",
+                ],
+            },
+        ],
+    },
+    {
+        "name": "Traditional & Hand Embroidery",
+        "code": "TRAD-HAND",
+        "description": "Classic Indian bridal, zardozi, resham, bead, and mirror embroidery categories.",
+        "subcategories": [
+            {
+                "name": "Core Embroidery",
+                "code": "CORE-EMB",
+                "work_types": [
+                    "Bridal embroidery",
+                    "Zardozi",
+                    "Mirror work",
+                    "Thread work",
+                    "Bead work",
+                    "Metal craft",
+                    "Block print",
+                ],
+            },
+        ],
+    },
+]
+
+
+def seed_default_work_categories():
+    db = SessionLocal()
+    try:
+        existing_main = {
+            (r.name.lower(), r.level, r.parent_id): r
+            for r in db.query(WorkCategory).all()
+        }
+
+        def _ensure(name: str, level: str, parent_id: int | None, code: str = "", description: str = "", sort_order: int = 0) -> WorkCategory:
+            key = (name.lower(), level, parent_id)
+            found = existing_main.get(key)
+            if found is not None:
+                return found
+            obj = WorkCategory(
+                name=name,
+                level=level,
+                parent_id=parent_id,
+                code=code,
+                description=description,
+                sort_order=sort_order,
+                is_active=True,
+                is_system=True,
+            )
+            db.add(obj)
+            db.flush()
+            existing_main[key] = obj
+            return obj
+
+        for m_idx, main_def in enumerate(DEFAULT_WORK_CATEGORY_TREE):
+            main_obj = _ensure(
+                main_def["name"],
+                "main",
+                None,
+                code=main_def.get("code", ""),
+                description=main_def.get("description", ""),
+                sort_order=m_idx + 1,
+            )
+            for s_idx, sub_def in enumerate(main_def.get("subcategories", [])):
+                sub_obj = _ensure(
+                    sub_def["name"],
+                    "subcategory",
+                    main_obj.id,
+                    code=sub_def.get("code", ""),
+                    sort_order=s_idx + 1,
+                )
+                for w_idx, wt_name in enumerate(sub_def.get("work_types", [])):
+                    _ensure(
+                        wt_name,
+                        "work_type",
+                        sub_obj.id,
+                        sort_order=w_idx + 1,
+                    )
+        db.commit()
+    finally:
+        db.close()
 
 
 def seed_default_materials():

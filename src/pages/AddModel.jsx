@@ -1,26 +1,62 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Camera, ImagePlus, Loader2, QrCode, Save, Sparkles, X } from 'lucide-react'
 import { CATEGORIES, makeQrId, nextModelNo } from '../lib/seed.js'
 import { filesToDataURLs } from '../lib/clip.js'
-import { apiExtractImageMetadata } from '../lib/api.js'
+import { apiExtractImageMetadata, apiFetchWorkCategories, apiSaveModelWorkCategories } from '../lib/api.js'
+import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { todayISO, useStore } from '../lib/store.jsx'
+import { WorkCategoryCostingEditor, WorkCategoryManagerModal } from '../components/WorkCategoryCosting.jsx'
 import { Badge, Field, PageHeader, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 import { QrImage } from './Catalogue.jsx'
 
+const DRAFT_KEY = 'yindu-add-model-draft-v1'
+
 export default function AddModel({ go }) {
   const { db, backend, addModel, showToast } = useStore()
-  const [form, setForm] = useState({ modelNo: '', name: '', category: CATEGORIES[0], maker: '', material: '', cost: '', modelDate: todayISO(), description: '' })
+  const [form, setForm] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem(DRAFT_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object') return { modelNo: '', name: '', category: CATEGORIES[0], maker: '', material: '', cost: '', modelDate: todayISO(), description: '', ...parsed }
+      }
+    } catch { /* ignore */ }
+    return { modelNo: '', name: '', category: CATEGORIES[0], maker: '', material: '', cost: '', modelDate: todayISO(), description: '' }
+  })
   const [backgroundEmbed, setBackgroundEmbed] = useState(false)
   const [photos, setPhotos] = useState([])
   const [rawFiles, setRawFiles] = useState([])
   const [llmProvider, setLlmProvider] = useState('gemini')
   const [extracting, setExtracting] = useState(false)
   const [aiMeta, setAiMeta] = useState(null)
+  const [workItems, setWorkItems] = useState([])
+  const [catTree, setCatTree] = useState([])
+  const [catManagerOpen, setCatManagerOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [dragOver, setDragOver] = useState(false)
   const fileRef = useRef(null)
   const cameraRef = useRef(null)
+
+  const isDirty = Boolean(
+    form.modelNo.trim() || form.name.trim() || form.maker.trim() || form.material.trim() || form.description.trim() || photos.length || workItems.length,
+  )
+  useUnsavedChanges(isDirty && !saving, 'Add New Model')
+
+  useEffect(() => {
+    try {
+      if (isDirty) sessionStorage.setItem(DRAFT_KEY, JSON.stringify(form))
+      else sessionStorage.removeItem(DRAFT_KEY)
+    } catch { /* ignore */ }
+  }, [form, isDirty])
+
+  const loadCategories = () => {
+    if (backend?.status !== 'online') return
+    apiFetchWorkCategories(true).then((r) => setCatTree(r.tree || [])).catch(() => {})
+  }
+  useEffect(() => {
+    loadCategories()
+  }, [backend?.status]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const suggestion = useMemo(() => nextModelNo(db.models), [db.models])
   const effectiveNo = form.modelNo.trim() || suggestion
@@ -85,12 +121,22 @@ export default function AddModel({ go }) {
         photos,
         rawFiles,
       )
+      if (created.fromBackend && workItems.length > 0) {
+        try {
+          await apiSaveModelWorkCategories(
+            created.modelNo,
+            workItems.map(({ _key, ...rest }) => rest),
+            false,
+          )
+        } catch { /* non-fatal */ }
+      }
+      try { sessionStorage.removeItem(DRAFT_KEY) } catch { /* ignore */ }
       showToast(
         created.fromBackend
           ? `Model ${created.modelNo} saved to database · QR ${created.qrId} generated`
           : `Model ${created.modelNo} saved locally (server offline) · QR ${created.qrId}`,
       )
-      go('model-detail', { modelNo: created.modelNo, model: created })
+      go('model-detail', { modelNo: created.modelNo, model: created, skipGuard: true })
     } catch (err) {
       setError(err?.message || 'Could not save model.')
     } finally {
@@ -316,6 +362,17 @@ export default function AddModel({ go }) {
               </Field>
             </div>
 
+            {backend?.status === 'online' && (
+              <div className="mt-5 border-t border-slate-200 pt-4">
+                <WorkCategoryCostingEditor
+                  items={workItems}
+                  onChange={setWorkItems}
+                  tree={catTree}
+                  onManageCategories={() => setCatManagerOpen(true)}
+                />
+              </div>
+            )}
+
             {error && (
               <p role="alert" className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[12px] font-medium text-rose-700">
                 {error}
@@ -347,6 +404,13 @@ export default function AddModel({ go }) {
           </button>
         </aside>
       </form>
+
+      <WorkCategoryManagerModal
+        open={catManagerOpen}
+        onClose={() => setCatManagerOpen(false)}
+        tree={catTree}
+        onReload={loadCategories}
+      />
     </>
   )
 }

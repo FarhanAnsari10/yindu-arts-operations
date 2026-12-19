@@ -333,7 +333,7 @@ export default function ExcelImport({ go }) {
             modeTab === 'monthly' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
-          <CalendarDays size={14} /> Monthly Order Status Sheets
+          <CalendarDays size={14} /> Monthly &amp; Daily Order Folders
         </button>
         <button
           type="button"
@@ -477,7 +477,7 @@ export default function ExcelImport({ go }) {
                 <thead className="sticky top-0 z-10">
                   <tr>
                     <th scope="col">Row</th>
-                    {sheet.headers.slice(0, 10).map((h) => (
+                    {sheet.headers.map((h) => (
                       <th scope="col" key={h}>
                         {h}
                         {mapping[h] && <span className="ml-1.5 normal-case text-orange-600">→ {TARGET_FIELDS.find((t) => t.key === mapping[h])?.label}</span>}
@@ -488,7 +488,7 @@ export default function ExcelImport({ go }) {
                 <tbody>
                   {built
                     .filter((r) => r.sheet === sheet.name && r.sourceFile === sheet.sourceFile)
-                    .slice(0, 12)
+                    .slice(0, 25)
                     .map((r) => (
                       <tr key={r.id} className={dupeIds.has(r.id) ? 'opacity-55' : ''}>
                         <td className="font-mono text-[11px]">
@@ -499,7 +499,7 @@ export default function ExcelImport({ go }) {
                             </span>
                           )}
                         </td>
-                        {sheet.headers.slice(0, 10).map((h) => (
+                        {sheet.headers.map((h) => (
                           <td key={h} className="max-w-[180px] truncate">
                             {r.raw[h] || '—'}
                           </td>

@@ -30,12 +30,15 @@ from .auth import configure_auth, get_current_user, require_perm, router as auth
 from .db import (
     IS_POSTGRES,
     VECTOR_DIM,
+    AuditLog,
     CostingRecord,
+    CostingWorkItem,
     ExcelRecord,
     MaterialAllocation,
     MaterialMovement,
     Model,
     ModelMaterialRequirement,
+    ModelWorkCategory,
     MonthlyOrderRow,
     Order,
     Photo,
@@ -213,6 +216,7 @@ def model_dict(model: Model, photos: list[Photo] | None = None) -> dict[str, Any
         "qr_id": model.qr_id,
         "qr_payload": qr_payload(model),
         "model_date": m_date,
+        "version": int(getattr(model, "version", 1) or 1),
         "created_at": created_iso,
         "updated_at": updated_iso,
         "photos": [photo_dict(photo, model) for photo in (photos or [])],
@@ -809,6 +813,12 @@ def update_model(
         db.query(CostingRecord).filter(or_(CostingRecord.model_id == model.id, func.lower(CostingRecord.model_no) == old_no.lower())).update(
             {CostingRecord.model_id: model.id, CostingRecord.model_no: new_no}, synchronize_session=False
         )
+        db.query(CostingWorkItem).filter(or_(CostingWorkItem.model_id == model.id, func.lower(CostingWorkItem.model_no) == old_no.lower())).update(
+            {CostingWorkItem.model_id: model.id, CostingWorkItem.model_no: new_no}, synchronize_session=False
+        )
+        db.query(ModelWorkCategory).filter(ModelWorkCategory.model_id == model.id).update(
+            {ModelWorkCategory.model_no: new_no}, synchronize_session=False
+        )
         db.query(ModelMaterialRequirement).filter(ModelMaterialRequirement.model_id == model.id).update(
             {ModelMaterialRequirement.model_no: new_no}, synchronize_session=False
         )
@@ -822,6 +832,14 @@ def update_model(
             {MonthlyOrderRow.model_id: model.id, MonthlyOrderRow.model_no: new_no}, synchronize_session=False
         )
 
+    expected_version = payload.get("expected_version")
+    cur_version = int(getattr(model, "version", 1) or 1)
+    if expected_version is not None and int(expected_version) != cur_version:
+        raise HTTPException(
+            status_code=409,
+            detail="Another employee modified this model. Please refresh to load the latest version before saving.",
+        )
+
     for field in ("name", "category", "maker", "material", "description"):
         if field in payload and payload[field] is not None:
             setattr(model, field, str(payload[field]).strip())
@@ -833,6 +851,7 @@ def update_model(
             model.cost = float(payload["cost"])
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail="Invalid cost") from exc
+    model.version = cur_version + 1
     model.updated_at = datetime.now(timezone.utc)
 
     if getattr(model, "ai_metadata_json", ""):
@@ -1037,6 +1056,72 @@ async def add_model_photos(
     return {"photos": [photo_dict(photo, model) for photo in saved], "model": model_dict(model, all_rows), "background_embedding": bool(background_embed and EMBED_ON_UPLOAD)}
 
 
+@app.get("/api/models/{model_no}/history", dependencies=api_security)
+def get_model_history(
+    model_no: str,
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    model = get_model_or_404(db, model_no)
+    pat = f"%{model.model_no}%"
+    logs = (
+        db.query(AuditLog)
+        .filter(AuditLog.detail.ilike(pat))
+        .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+        .limit(limit)
+        .all()
+    )
+    return {
+        "model_no": model.model_no,
+        "version": int(getattr(model, "version", 1) or 1),
+        "updated_at": model.updated_at.isoformat() if getattr(model, "updated_at", None) else None,
+        "items": [
+            {
+                "id": log.id,
+                "action": log.action,
+                "detail": log.detail,
+                "user_name": log.user_name or log.username,
+                "role": log.role,
+                "created_at": log.created_at.isoformat() if log.created_at else None,
+            }
+            for log in logs
+        ],
+    }
+
+
+@app.get("/api/photos/embed-status", dependencies=api_security)
+def get_photo_embed_status(db: Session = Depends(get_db)) -> dict[str, Any]:
+    total = int(db.query(func.count(Photo.id)).scalar() or 0)
+    embedded = int(db.query(func.count(Photo.id)).filter(Photo.embedding_json != "").scalar() or 0)
+    missing = max(0, total - embedded)
+    return {
+        "total_photos": total,
+        "embedded_photos": embedded,
+        "missing_photos": missing,
+        "coverage_pct": round((embedded / total * 100.0), 1) if total else 100.0,
+        "job": rag.get_index_job_status(),
+    }
+
+
+@app.post("/api/photos/embed-missing", dependencies=[Depends(require_perm("catalogue:write"))])
+def trigger_embed_missing(
+    limit: int = Query(500, ge=1, le=5000),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    missing_model_ids = [
+        mid
+        for (mid,) in db.query(func.distinct(Photo.model_id))
+        .filter(or_(Photo.embedding_json.is_(None), Photo.embedding_json == ""))
+        .limit(limit)
+        .all()
+        if mid is not None
+    ]
+    if not missing_model_ids:
+        return {"queued_models": 0, "message": "All photos are already indexed."}
+    rag.enqueue_model_index(missing_model_ids, STORAGE_ROOT)
+    return {"queued_models": len(missing_model_ids), "message": f"Queued {len(missing_model_ids)} model(s) for background embedding."}
+
+
 @app.get("/api/photos", dependencies=api_security)
 def list_photos(
     model_no: str | None = Query(None),
@@ -1099,10 +1184,108 @@ def index_photos(
     return {"indexed": indexed, "skipped": skipped, "errors": errors, "ai": ai.engine_info()}
 
 
+_search_matrix_lock = threading.Lock()
+_search_matrix_cache: dict[str, Any] = {"sig": None, "matrix": None, "photo_ids": [], "model_ids": []}
+
+
+def _get_cached_photo_matrix(db: Session):
+    """Cached L2-normalized NumPy matrix for fast cosine search across up to 100k photos on SQLite."""
+    import numpy as np
+
+    count, max_id = db.query(func.count(Photo.id), func.coalesce(func.max(Photo.id), 0)).filter(Photo.embedding_json != "").one()
+    sig = (int(count or 0), int(max_id or 0), VECTOR_DIM)
+    with _search_matrix_lock:
+        if _search_matrix_cache["sig"] == sig and _search_matrix_cache["matrix"] is not None:
+            return _search_matrix_cache["matrix"], _search_matrix_cache["photo_ids"], _search_matrix_cache["model_ids"]
+
+    rows = db.query(Photo.id, Photo.model_id, Photo.embedding_json).filter(Photo.embedding_json != "").order_by(Photo.id.asc()).all()
+    vecs: list[list[float]] = []
+    pids: list[int] = []
+    mids: list[int] = []
+    for pid, mid, raw in rows:
+        try:
+            v = json.loads(raw or "[]")
+        except Exception:
+            continue
+        if isinstance(v, list) and len(v) == VECTOR_DIM:
+            vecs.append(v)
+            pids.append(int(pid))
+            mids.append(int(mid))
+    if not vecs:
+        return None, [], []
+    mat = np.asarray(vecs, dtype=np.float32)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    mat = mat / norms
+    with _search_matrix_lock:
+        _search_matrix_cache["sig"] = sig
+        _search_matrix_cache["matrix"] = mat
+        _search_matrix_cache["photo_ids"] = pids
+        _search_matrix_cache["model_ids"] = mids
+    return mat, pids, mids
+
+
+def _model_costing_summary_map(db: Session, model_ids: list[int]) -> dict[int, dict[str, Any]]:
+    if not model_ids:
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    cost_rows = (
+        db.query(CostingRecord)
+        .filter(CostingRecord.model_id.in_(model_ids))
+        .order_by(CostingRecord.updated_at.desc(), CostingRecord.id.desc())
+        .all()
+    )
+    for c in cost_rows:
+        if not c.model_id:
+            continue
+        cur = out.setdefault(
+            c.model_id,
+            {
+                "costing_count": 0,
+                "latest_costing_total": None,
+                "latest_costing_per_piece": None,
+                "latest_costing_status": None,
+                "latest_costing_code": None,
+                "work_categories": [],
+            },
+        )
+        cur["costing_count"] += 1
+        if cur["latest_costing_code"] is None or (c.status == "Confirmed" and cur["latest_costing_status"] != "Confirmed"):
+            cur["latest_costing_total"] = float(c.total_cost or 0.0)
+            cur["latest_costing_per_piece"] = float(c.cost_per_piece or 0.0)
+            cur["latest_costing_status"] = c.status
+            cur["latest_costing_code"] = c.costing_code
+
+    wc_rows = (
+        db.query(ModelWorkCategory.model_id, ModelWorkCategory.work_type, ModelWorkCategory.subcategory)
+        .filter(ModelWorkCategory.model_id.in_(model_ids))
+        .all()
+    )
+    for mid, wt, sub in wc_rows:
+        if not mid:
+            continue
+        cur = out.setdefault(
+            mid,
+            {
+                "costing_count": 0,
+                "latest_costing_total": None,
+                "latest_costing_per_piece": None,
+                "latest_costing_status": None,
+                "latest_costing_code": None,
+                "work_categories": [],
+            },
+        )
+        label = wt or sub
+        if label and label not in cur["work_categories"]:
+            cur["work_categories"].append(label)
+    return out
+
+
 @app.post("/api/search/image", dependencies=api_security)
 async def search_image(
     file: UploadFile = File(...),
     top_k: int = Form(12),
+    offset: int = Form(0),
     exclude_model_no: str | None = Form(None),
     exclude_photo_id: int | None = Form(None),
     exclude_query_image: bool = Form(False),
@@ -1181,6 +1364,49 @@ async def search_image(
 
     if not candidates:
         view_weights = [1.0, 0.985, 0.97] if len(query_views) >= 3 else [1.0, 0.97]
+        try:
+            import numpy as np
+
+            mat, pids, mids = _get_cached_photo_matrix(db)
+            if mat is not None and len(pids) > 0:
+                best_scores = np.full(len(pids), -1.0, dtype=np.float32)
+                for qv, vw in zip(query_views, view_weights):
+                    if len(qv) != VECTOR_DIM:
+                        continue
+                    q_arr = np.asarray(qv, dtype=np.float32)
+                    q_norm = float(np.linalg.norm(q_arr)) or 1.0
+                    scores = (mat @ (q_arr / q_norm)) * float(vw)
+                    best_scores = np.maximum(best_scores, scores)
+                top_n = min(len(pids), max((offset + top_k) * 5, 100))
+                if top_n < len(pids):
+                    top_idx = np.argpartition(best_scores, -top_n)[-top_n:]
+                    top_idx = top_idx[np.argsort(best_scores[top_idx])[::-1]]
+                else:
+                    top_idx = np.argsort(best_scores)[::-1]
+                chosen_pids = [
+                    pids[i]
+                    for i in top_idx
+                    if pids[i] not in excluded_photo_ids and mids[i] not in excluded_model_ids
+                ]
+                photo_map = (
+                    {p.id: p for p in db.query(Photo).filter(Photo.id.in_(chosen_pids)).all()}
+                    if chosen_pids
+                    else {}
+                )
+                for i in top_idx:
+                    pid = pids[i]
+                    mid = mids[i]
+                    if pid in excluded_photo_ids or mid in excluded_model_ids:
+                        continue
+                    ph = photo_map.get(pid)
+                    if ph is not None:
+                        candidates.append((max(0.0, float(best_scores[i])), ph))
+                backend = "numpy-cached"
+        except Exception:
+            candidates = []
+
+    if not candidates:
+        view_weights = [1.0, 0.985, 0.97] if len(query_views) >= 3 else [1.0, 0.97]
         rows = db.query(Photo).filter(Photo.embedding_json != "").all()
         for photo in rows:
             if photo.id in excluded_photo_ids or photo.model_id in excluded_model_ids:
@@ -1196,9 +1422,10 @@ async def search_image(
             candidates.append((max(0.0, best_sc), photo))
         candidates.sort(key=lambda item: item[0], reverse=True)
 
-    model_ids = {photo.model_id for _, photo in candidates}
+    model_ids = list({photo.model_id for _, photo in candidates})
     models = {model.id: model for model in db.query(Model).filter(Model.id.in_(model_ids)).all()} if model_ids else {}
-    results: list[dict[str, Any]] = []
+    cost_map = _model_costing_summary_map(db, model_ids)
+    all_results: list[dict[str, Any]] = []
     seen_models: set[int] = set()
     for score, photo in candidates:
         if photo.id in excluded_photo_ids or photo.model_id in excluded_model_ids:
@@ -1211,13 +1438,17 @@ async def search_image(
                 continue
             seen_models.add(model.id)
         item = photo_dict(photo, model)
+        csum = cost_map.get(photo.model_id, {})
         item["score"] = round(score, 6)
         item["match_pct"] = round(score * 100, 2)
         item["match_tier"] = "same" if score >= same_threshold else "similar"
-        results.append(item)
-        if len(results) >= top_k:
+        item["costing_summary"] = csum
+        all_results.append(item)
+        if len(all_results) >= offset + top_k + 1:
             break
 
+    results = all_results[offset : offset + top_k]
+    has_more = len(all_results) > offset + top_k
     same_count = sum(1 for r in results if r["match_tier"] == "same")
     return {
         "query_engine": query_result["engine"],
@@ -1227,6 +1458,9 @@ async def search_image(
         "same_threshold": same_threshold,
         "same_count": same_count,
         "similar_count": len(results) - same_count,
+        "offset": offset,
+        "limit": top_k,
+        "has_more": has_more,
         "results": results,
     }
 
@@ -1461,6 +1695,7 @@ async def search_rag(
     models = db.query(Model).filter(Model.model_no.in_(hit_nos)).all() if hit_nos else []
     by_no = {m.model_no: m for m in models}
     grouped = photos_for_models(db, models)
+    cost_map = _model_costing_summary_map(db, [m.id for m in models])
 
     enriched = []
     for h in rag_res["hits"]:
@@ -1494,6 +1729,7 @@ async def search_rag(
                 "matched_attrs": h.get("matched_attrs", []),
                 "matched_photo_id": h.get("matched_photo_id"),
                 "matched_photo_url": matched_photo_url,
+                "costing_summary": cost_map.get(m.id, {}),
             }
         )
         if len(enriched) >= top_k:

@@ -496,6 +496,235 @@ class ErpFeaturesTests(unittest.TestCase):
             self.assertEqual(r_bg_s.status_code, 200, r_bg_s.text)
             self.assertEqual(r_bg_s.json()["results"][0]["model"]["model_no"], "YN-BG-77")
 
+    def test_08_time_based_costing_exact_example_and_work_categories(self) -> None:
+        # 1) Exact prompt formula example: Hours=1, Minutes=10, Rate=₹50/hr -> Labour ₹58.33, Material ₹50 -> Total ₹108.33
+        r_ex = self.client.post(
+            "/api/costings",
+            headers=self.owner_headers,
+            json={
+                "model_no": "M-RENAMED-99",
+                "title": "Time-Based Example Verification",
+                "method": "per_hour",
+                "quantity": 1,
+                "hours": 1,
+                "minutes": 10,
+                "hourly_rate": 50,
+                "material_cost": 50,
+                "additional_charges": 0,
+                "status": "Estimated",
+            },
+        )
+        self.assertEqual(r_ex.status_code, 201, r_ex.text)
+        c_ex = r_ex.json()["costing"]
+        self.assertAlmostEqual(c_ex["labour_cost"], 58.33, places=2)
+        self.assertAlmostEqual(c_ex["total_cost"], 108.33, places=2)
+
+        # 2) Verify seeded hierarchical embroidery & work categories
+        r_wc = self.client.get("/api/work-categories", headers=self.emp_headers)
+        self.assertEqual(r_wc.status_code, 200, r_wc.text)
+        tree = r_wc.json()["tree"]
+        main_3d = next((m for m in tree if m["name"] == "3D, Floral, Motifs & Appliqué Work"), None)
+        self.assertIsNotNone(main_3d)
+        sub_names = {s["name"]: s for s in main_3d["children"]}
+        self.assertIn("3D Floral Work", sub_names)
+        self.assertIn("Motif Work", sub_names)
+        floral_types = {w["name"] for w in sub_names["3D Floral Work"]["children"]}
+        motif_types = {w["name"] for w in sub_names["Motif Work"]["children"]}
+        for required_f in (
+            "3D Appliqué Work", "Fabric Appliqué", "Organza Appliqué", "Net Appliqué",
+            "Velvet Appliqué", "Lace Appliqué", "Satin Flower Work", "Chiffon Petal Work",
+            "Organza Petal Work", "Ribbon Work", "3D Ribbon Embroidery", "Stumpwork",
+            "Raised Embroidery", "Sculpted Embroidery",
+        ):
+            self.assertIn(required_f, floral_types)
+        for required_m in (
+            "Patchwork", "Embroidered Patches", "Appliqué Motifs", "Botanical Motifs",
+            "Animal & Creature Motifs", "Dragon / Lion Motif Work", "Butterfly Motif Work",
+            "Architectural / Pagoda Motif Work", "Vase / Floral Spray Motif Work",
+        ):
+            self.assertIn(required_m, motif_types)
+
+        # 3) Custom category CRUD (add -> edit -> disable)
+        motif_sub_id = sub_names["Motif Work"]["id"]
+        r_add = self.client.post(
+            "/api/work-categories",
+            headers=self.owner_headers,
+            json={"name": "Celestial Sunburst Motif", "level": "work_type", "parent_id": motif_sub_id, "default_hourly_rate": 120},
+        )
+        self.assertEqual(r_add.status_code, 201, r_add.text)
+        custom_id = r_add.json()["category"]["id"]
+        r_edit = self.client.patch(
+            f"/api/work-categories/{custom_id}",
+            headers=self.owner_headers,
+            json={"name": "Royal Sunburst Motif", "default_hourly_rate": 150},
+        )
+        self.assertEqual(r_edit.status_code, 200)
+        self.assertEqual(r_edit.json()["category"]["name"], "Royal Sunburst Motif")
+        r_dis = self.client.delete(f"/api/work-categories/{custom_id}", headers=self.owner_headers)
+        self.assertEqual(r_dis.status_code, 200)
+        self.assertTrue(r_dis.json()["disabled"])
+
+        # 4) Multiple work category items under one costing & model with automatic totals
+        r_multi = self.client.post(
+            "/api/costings",
+            headers=self.owner_headers,
+            json={
+                "model_no": "M-RENAMED-99",
+                "title": "Bridal 3D Floral + Motif",
+                "method": "hybrid",
+                "quantity": 1,
+                "sync_work_categories_to_model": True,
+                "work_items": [
+                    {
+                        "main_category": "3D, Floral, Motifs & Appliqué Work",
+                        "subcategory": "3D Floral Work",
+                        "work_type": "Organza Appliqué",
+                        "hours": 1,
+                        "minutes": 10,
+                        "hourly_rate": 50,
+                        "material_cost": 50,
+                        "additional_charges": 0,
+                    },
+                    {
+                        "main_category": "3D, Floral, Motifs & Appliqué Work",
+                        "subcategory": "Motif Work",
+                        "work_type": "Dragon / Lion Motif Work",
+                        "hours": 2,
+                        "minutes": 0,
+                        "hourly_rate": 100,
+                        "material_cost": 75,
+                        "additional_charges": 25,
+                    },
+                ],
+                "status": "Confirmed",
+            },
+        )
+        self.assertEqual(r_multi.status_code, 201, r_multi.text)
+        cm = r_multi.json()["costing"]
+        # Item 1 = 58.33 + 50 = 108.33; Item 2 = 200 + 75 + 25 = 300; Total = 408.33
+        self.assertAlmostEqual(cm["total_cost"], 408.33, places=2)
+        self.assertEqual(len(cm["work_items"]), 2)
+
+        # Verify saved to model context
+        r_ctx = self.client.get("/api/models/M-RENAMED-99/context", headers=self.emp_headers)
+        self.assertEqual(r_ctx.status_code, 200)
+        self.assertEqual(len(r_ctx.json()["work_categories"]), 2)
+
+    def test_09_model_history_and_optimistic_locking(self) -> None:
+        r_m = self.client.get("/api/models/M-RENAMED-99", headers=self.emp_headers)
+        self.assertEqual(r_m.status_code, 200)
+        cur_v = r_m.json()["model"]["version"]
+
+        # Stale version returns 409 Conflict
+        r_stale = self.client.patch(
+            "/api/models/M-RENAMED-99",
+            headers=self.owner_headers,
+            json={"name": "Conflicting Edit", "expected_version": cur_v - 1},
+        )
+        self.assertEqual(r_stale.status_code, 409, r_stale.text)
+
+        # Current version succeeds & bumps version
+        r_ok = self.client.patch(
+            "/api/models/M-RENAMED-99",
+            headers=self.owner_headers,
+            json={"name": "Updated Motif Name", "expected_version": cur_v},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertEqual(r_ok.json()["model"]["version"], cur_v + 1)
+
+        # Modification history includes our edits
+        r_hist = self.client.get("/api/models/M-RENAMED-99/history", headers=self.emp_headers)
+        self.assertEqual(r_hist.status_code, 200)
+        self.assertGreaterEqual(len(r_hist.json()["items"]), 1)
+
+    def test_10_hierarchical_year_month_daily_sheets_and_unlimited_columns(self) -> None:
+        # Auto-create daily sheet for 2026-12-04 (also ensures 2026 -> December folder exists)
+        r_d4 = self.client.post(
+            "/api/monthly-sheets/ensure-daily",
+            headers=self.owner_headers,
+            json={"date": "2026-12-04"},
+        )
+        self.assertEqual(r_d4.status_code, 201, r_d4.text)
+        d4 = r_d4.json()["sheet"]
+        parent_id = r_d4.json()["parent"]["id"]
+        self.assertEqual(d4["record_type"], "daily")
+        self.assertEqual(d4["day"], 4)
+        self.assertEqual(d4["record_date"], "2026-12-04")
+
+        # Generate ALL 31 days for December 2026
+        r_all = self.client.post(
+            f"/api/monthly-sheets/{parent_id}/daily",
+            headers=self.owner_headers,
+            json={"generate_all_days": True},
+        )
+        self.assertEqual(r_all.status_code, 201, r_all.text)
+        self.assertEqual(len(r_all.json()["daily_sheets"]), 31)
+
+        # Add 12 custom columns (> 8-column limit removed! Total = 11 standard + 12 custom = 23 cols)
+        custom_cols = [{"key": f"custom_field_{i}", "label": f"Custom Col {i}", "type": "text"} for i in range(1, 13)]
+        r_cols = self.client.patch(
+            f"/api/monthly-sheets/{d4['id']}",
+            headers=self.owner_headers,
+            json={"custom_columns": custom_cols},
+        )
+        self.assertEqual(r_cols.status_code, 200, r_cols.text)
+        self.assertEqual(len(r_cols.json()["sheet"]["custom_columns"]), 12)
+
+        # Add row with values in all 12 custom columns
+        extra_vals = {f"custom_field_{i}": f"Val {i}" for i in range(1, 13)}
+        r_row = self.client.post(
+            f"/api/monthly-sheets/{d4['id']}/rows",
+            headers=self.owner_headers,
+            json={"model_no": "M-RENAMED-99", "quantity": "40", "remarks": "Day 4 entry", "extra_cols": extra_vals},
+        )
+        self.assertEqual(r_row.status_code, 201, r_row.text)
+        row_obj = r_row.json()["row"]
+        self.assertEqual(row_obj["extra_cols"]["custom_field_12"], "Val 12")
+
+        # Optimistic concurrency on row edit
+        r_row_stale = self.client.patch(
+            f"/api/monthly-sheets/{d4['id']}/rows/{row_obj['id']}",
+            headers=self.owner_headers,
+            json={"remarks": "Conflict", "expected_version": row_obj["version"] - 1},
+        )
+        self.assertEqual(r_row_stale.status_code, 409)
+
+        # Folder tree endpoint returns Year -> Month -> Daily Files
+        r_tree = self.client.get("/api/monthly-sheets/tree?year=2026", headers=self.emp_headers)
+        self.assertEqual(r_tree.status_code, 200)
+        yr_2026 = r_tree.json()["years"][0]
+        self.assertEqual(yr_2026["year"], 2026)
+        dec_node = next((m for m in yr_2026["months"] if m["id"] == parent_id), None)
+        self.assertIsNotNone(dec_node)
+        self.assertEqual(len(dec_node["daily_sheets"]), 31)
+
+        # Cross-month/day search finds Day 4 entry
+        r_srch = self.client.get("/api/monthly-sheets/search?q=Val+12&year=2026&month=12", headers=self.emp_headers)
+        self.assertEqual(r_srch.status_code, 200)
+        self.assertEqual(r_srch.json()["total"], 1)
+        self.assertEqual(r_srch.json()["items"][0]["day"], 4)
+
+        # Multi-tab Excel export of the Monthly folder includes daily tabs
+        r_exp = self.client.get(f"/api/monthly-sheets/{parent_id}/export?include_daily=true&include_images=false", headers=self.owner_headers)
+        self.assertEqual(r_exp.status_code, 200)
+        out_wb = load_workbook(io.BytesIO(r_exp.content))
+        self.assertGreater(len(out_wb.sheetnames), 10)
+
+    def test_11_fast_numpy_cached_image_search_with_costing_and_pagination(self) -> None:
+        r_s = self.client.post(
+            "/api/search/image",
+            headers=self.emp_headers,
+            data={"top_k": "2", "offset": "0", "exclude_query_image": "false"},
+            files={"file": ("query.png", _png_bytes((10, 120, 240)), "image/png")},
+        )
+        self.assertEqual(r_s.status_code, 200, r_s.text)
+        data = r_s.json()
+        self.assertIn("search_backend", data)
+        self.assertIn("has_more", data)
+        self.assertIn("offset", data)
+        if data["results"]:
+            self.assertIn("costing_summary", data["results"][0])
+
 
 if __name__ == "__main__":
     unittest.main()

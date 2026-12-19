@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Calculator, Camera, ChevronLeft, ChevronRight, Download, Expand, ImagePlus, Loader2, PackageCheck, Pencil, Printer, QrCode, RefreshCw, Search, Trash2, X } from 'lucide-react'
+import { ArrowLeft, Calculator, Camera, ChevronLeft, ChevronRight, Download, Expand, History, ImagePlus, Layers, Loader2, PackageCheck, Pencil, Printer, QrCode, RefreshCw, Search, Trash2, X } from 'lucide-react'
 import { CATEGORIES } from '../lib/seed.js'
-import { apiGetModel, apiGetModelContext } from '../lib/api.js'
+import { apiFetchModelHistory, apiFetchWorkCategories, apiGetModel, apiGetModelContext, apiSaveModelWorkCategories } from '../lib/api.js'
 import { filesToDataURLs } from '../lib/clip.js'
-import { dispatchedQty, fmtDate, fmtINR, orderStatus, useStore } from '../lib/store.jsx'
+import { useUnsavedChanges } from '../lib/navigation.jsx'
+import { dispatchedQty, fmtDate, fmtDateTime, fmtINR, orderStatus, useStore } from '../lib/store.jsx'
+import { WorkCategoryCostingEditor, WorkCategoryManagerModal, fmtMoney } from '../components/WorkCategoryCosting.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, btnDanger, btnGhost, btnPrimary, btnSmall, inputCls, statusTone } from '../components/ui.jsx'
 import { QrImage, downloadQr, qrPayload } from './Catalogue.jsx'
 
@@ -28,10 +30,22 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
   const [zoomOpen, setZoomOpen] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [edit, setEdit] = useState(null)
+  const [editDirty, setEditDirty] = useState(false)
+  const [catTree, setCatTree] = useState([])
+  const [catManagerOpen, setCatManagerOpen] = useState(false)
+  const [editWorkItems, setEditWorkItems] = useState([])
+  const [modHistory, setModHistory] = useState([])
   const photoRef = useRef(null)
   const cameraRef = useRef(null)
   const replaceRef = useRef(null)
   const replaceSlotRef = useRef(-1)
+
+  useUnsavedChanges(editing && editDirty, `Edit Model ${model?.modelNo || ''}`)
+
+  const loadWorkCats = () => {
+    if (backend?.status !== 'online') return
+    apiFetchWorkCategories(true).then((r) => setCatTree(r.tree || [])).catch(() => {})
+  }
 
   const beginEdit = (m = model) => {
     if (!m) return
@@ -44,8 +58,12 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
       cost: m.cost ?? 0,
       modelDate: m.modelDate || m.createdAt || '',
       description: m.description || '',
+      version: m.version ?? 1,
     })
+    setEditWorkItems((modelCtx?.work_categories || []).map((wc, i) => ({ ...wc, _key: `mwc-${wc.id || i}` })))
+    loadWorkCats()
     setEditError('')
+    setEditDirty(false)
     setEditing(true)
   }
 
@@ -88,7 +106,13 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
         if (alive && ctx) {
           setModelCtx(ctx)
           if (ctx.model && !storeModel) setFetchedModel(ctx.model)
+          setEditWorkItems((ctx.work_categories || []).map((wc, i) => ({ ...wc, _key: `mwc-${wc.id || i}` })))
         }
+      })
+      .catch(() => {})
+    apiFetchModelHistory(String(modelNo).trim())
+      .then((h) => {
+        if (alive && h?.items) setModHistory(h.items)
       })
       .catch(() => {})
     return () => {
@@ -187,13 +211,28 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
           modelNo: edit.modelNo.trim(),
           name: edit.name.trim(),
           cost: Number(edit.cost || 0),
+          expected_version: edit.version,
         },
         model,
       )
+      if (backend?.status === 'online' && editWorkItems.length >= 0) {
+        try {
+          const targetNoAfter = updated?.modelNo || edit.modelNo.trim()
+          const wcRes = await apiSaveModelWorkCategories(
+            targetNoAfter,
+            editWorkItems.map(({ _key, ...rest }) => rest),
+            false,
+          )
+          setModelCtx((prev) => (prev ? { ...prev, work_categories: wcRes.items || [] } : prev))
+        } catch { /* non-fatal if model details already saved */ }
+      }
       if (updated) setFetchedModel(updated)
+      setEditDirty(false)
       setEditing(false)
+      const refreshNo = updated?.modelNo || model.modelNo
+      apiFetchModelHistory(refreshNo).then((h) => h?.items && setModHistory(h.items)).catch(() => {})
       if (updated?.modelNo && updated.modelNo !== model.modelNo) {
-        go('model-detail', { modelNo: updated.modelNo, model: updated })
+        go('model-detail', { modelNo: updated.modelNo, model: updated, skipGuard: true })
       }
     } catch (err) {
       setEditError(err?.message || 'Could not save changes.')
@@ -217,15 +256,16 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
 
   const modelOrders = db.orders.filter((o) => o.modelNo === model.modelNo)
   const modelCostings = modelCtx?.costings || []
+  const modelWorkCats = modelCtx?.work_categories || []
   const modelBom = modelCtx?.material_requirements || []
   const similar = db.models.filter((m) => m.id !== model.id && m.category === model.category).slice(0, 4)
 
   return (
     <>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3 animate-in">
-        <button type="button" className={btnGhost} onClick={() => go('catalogue')}>
-          <ArrowLeft size={14} /> Model Library
-        </button>
+        <span className="text-[12px] font-medium text-slate-500">
+          v{model.version ?? 1} · Model details &amp; live database references
+        </span>
         <div className="flex flex-wrap gap-2">
           <button type="button" className={btnGhost} onClick={() => go('similarity', { fromModelNo: model.modelNo })}>
             <Search size={14} /> Find Visually Similar
@@ -418,6 +458,32 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
               </div>
             )}
 
+            {modelWorkCats.length > 0 && (
+              <div className="mt-6 rounded-2xl border border-orange-200/80 bg-orange-50/40 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="flex items-center gap-1.5 text-[13px] font-bold text-slate-900">
+                    <Layers size={14} className="text-orange-600" /> Embroidery &amp; Work Categories ({modelWorkCats.length})
+                  </h3>
+                  <span className="font-mono text-[12.5px] font-bold text-orange-700">
+                    Total: {fmtMoney(modelWorkCats.reduce((s, w) => s + Number(w.total_cost || 0), 0))}
+                  </span>
+                </div>
+                <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+                  {modelWorkCats.map((wc, idx) => (
+                    <div key={wc.id || idx} className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-[12px]">
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-slate-900">{wc.work_type || wc.subcategory || wc.main_category}</div>
+                        <div className="truncate text-[10.5px] text-slate-500">
+                          {wc.main_category}{wc.subcategory ? ` → ${wc.subcategory}` : ''} · {wc.hours || 0}h {wc.minutes || 0}m @ {fmtMoney(wc.hourly_rate)}/hr
+                        </div>
+                      </div>
+                      <span className="shrink-0 font-mono font-bold text-slate-900">{fmtMoney(wc.total_cost)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {model.description && (
               <p className="mt-5 border-t border-slate-200 pt-4 text-[13.5px] leading-relaxed text-slate-600">{model.description}</p>
             )}
@@ -559,13 +625,30 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
                 </button>
               </section>
             )}
+            {modHistory.length > 0 && (
+              <section className="panel p-5">
+                <h3 className="flex items-center gap-2 font-display text-[17px] text-slate-900">
+                  <History size={15} className="text-orange-600" /> Modification History
+                </h3>
+                <ol className="mt-3 max-h-60 space-y-2.5 overflow-y-auto border-l-2 border-slate-200 pl-3.5">
+                  {modHistory.map((h) => (
+                    <li key={h.id} className="relative text-[11.5px]">
+                      <span className="absolute -left-[19px] top-1.5 h-2 w-2 rounded-full bg-orange-500" />
+                      <div className="font-semibold text-slate-900">{h.action}</div>
+                      <div className="text-slate-600">{h.detail}</div>
+                      <div className="text-[10.5px] text-slate-400">{h.user_name} · {fmtDateTime(h.created_at)}</div>
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            )}
           </aside>
         </div>
       ) : (
-        <form onSubmit={saveEdit} className="panel grid max-w-3xl gap-4 p-5 sm:grid-cols-2 sm:p-6">
+        <form onSubmit={saveEdit} className="panel grid max-w-4xl gap-4 p-5 sm:grid-cols-2 sm:p-6">
           <div className="sm:col-span-2">
             <h2 className="font-display text-[19px] text-slate-900">Edit Model {model.modelNo}</h2>
-            <p className="mt-0.5 text-[12px] text-slate-500">Update model details, pricing, or manage photographs.</p>
+            <p className="mt-0.5 text-[12px] text-slate-500">Update model details, work categories, pricing, or manage photographs. Changing model number cascades across all orders, costings, and sheets.</p>
           </div>
           {editError && (
             <div className="sm:col-span-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[12.5px] font-medium text-rose-700">
@@ -573,33 +656,46 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
             </div>
           )}
           <Field label="Model number">
-            <input required className={`${inputCls} font-mono`} value={edit.modelNo} onChange={(e) => setEdit({ ...edit, modelNo: e.target.value })} />
+            <input required className={`${inputCls} font-mono`} value={edit.modelNo} onChange={(e) => { setEditDirty(true); setEdit({ ...edit, modelNo: e.target.value }) }} />
           </Field>
           <Field label="Design name">
-            <input required autoFocus className={inputCls} value={edit.name} onChange={(e) => setEdit({ ...edit, name: e.target.value })} />
+            <input required autoFocus className={inputCls} value={edit.name} onChange={(e) => { setEditDirty(true); setEdit({ ...edit, name: e.target.value }) }} />
           </Field>
           <Field label="Category">
-            <select className={inputCls} value={edit.category} onChange={(e) => setEdit({ ...edit, category: e.target.value })}>
+            <select className={inputCls} value={edit.category} onChange={(e) => { setEditDirty(true); setEdit({ ...edit, category: e.target.value }) }}>
               {[...new Set([edit.category, ...CATEGORIES].filter(Boolean))].map((c) => (
                 <option key={c} value={c}>{c}</option>
               ))}
             </select>
           </Field>
           <Field label="Maker">
-            <input className={inputCls} value={edit.maker} onChange={(e) => setEdit({ ...edit, maker: e.target.value })} />
+            <input className={inputCls} value={edit.maker} onChange={(e) => { setEditDirty(true); setEdit({ ...edit, maker: e.target.value }) }} />
           </Field>
           <Field label="Material">
-            <input className={inputCls} value={edit.material} onChange={(e) => setEdit({ ...edit, material: e.target.value })} />
+            <input className={inputCls} value={edit.material} onChange={(e) => { setEditDirty(true); setEdit({ ...edit, material: e.target.value }) }} />
           </Field>
           <Field label="Cost (₹)">
-            <input className={inputCls} type="number" min="0" step="any" value={edit.cost} onChange={(e) => setEdit({ ...edit, cost: e.target.value })} />
+            <input className={inputCls} type="number" min="0" step="any" value={edit.cost} onChange={(e) => { setEditDirty(true); setEdit({ ...edit, cost: e.target.value }) }} />
           </Field>
           <Field label="Model creation / design date">
-            <input className={inputCls} type="date" value={edit.modelDate || ''} onChange={(e) => setEdit({ ...edit, modelDate: e.target.value })} />
+            <input className={inputCls} type="date" value={edit.modelDate || ''} onChange={(e) => { setEditDirty(true); setEdit({ ...edit, modelDate: e.target.value }) }} />
           </Field>
           <Field label="Description" className="sm:col-span-2">
-            <textarea className={inputCls} rows={3} value={edit.description} onChange={(e) => setEdit({ ...edit, description: e.target.value })} />
+            <textarea className={inputCls} rows={3} value={edit.description} onChange={(e) => { setEditDirty(true); setEdit({ ...edit, description: e.target.value }) }} />
           </Field>
+          {backend?.status === 'online' && (
+            <div className="sm:col-span-2 border-t border-slate-200 pt-4">
+              <WorkCategoryCostingEditor
+                items={editWorkItems}
+                onChange={(items) => {
+                  setEditDirty(true)
+                  setEditWorkItems(items)
+                }}
+                tree={catTree}
+                onManageCategories={() => setCatManagerOpen(true)}
+              />
+            </div>
+          )}
           <div className="sm:col-span-2 border-t border-slate-200 pt-4">
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -712,6 +808,13 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
           </div>
         </Modal>
       )}
+
+      <WorkCategoryManagerModal
+        open={catManagerOpen}
+        onClose={() => setCatManagerOpen(false)}
+        tree={catTree}
+        onReload={loadWorkCats}
+      />
 
       {confirmDelete && (
         <ConfirmDialog

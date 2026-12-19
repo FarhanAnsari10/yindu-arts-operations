@@ -1,6 +1,7 @@
 """Database-backed ERP API routes for Costings, Material Inventory & Approvals, Orders/Dispatches, Model Context, and Monthly Order Status Excel Manager."""
 from __future__ import annotations
 
+import calendar
 import csv
 import io
 import json
@@ -18,18 +19,22 @@ from sqlalchemy.orm import Session
 
 from .auth import get_current_user, require_perm, write_audit_log
 from .db import (
+    AuditLog,
     CostingRecord,
+    CostingWorkItem,
     Dispatch,
     MaterialAllocation,
     MaterialItem,
     MaterialMovement,
     Model,
     ModelMaterialRequirement,
+    ModelWorkCategory,
     MonthlyOrderRow,
     MonthlyOrderSheet,
     Order,
     Photo,
     User,
+    WorkCategory,
     get_db,
 )
 from .security import has_permission, sanitize_excel_cell
@@ -234,22 +239,95 @@ def _next_code(db: Session, model_cls: Any, col: Any, prefix: str, start: int) -
 
 
 # ---------------------------------------------------------------------------
-# Costing Calculator & Historical Records
+# Costing Calculator & Historical Records (Time-based + Multi-item + Categories)
 # ---------------------------------------------------------------------------
+
+VALID_COSTING_METHODS = {
+    "per_hour",
+    "per_minute",
+    "per_piece",
+    "quantity_based",
+    "material_based",
+    "labour_based",
+    "hourly_labour",
+    "hybrid",
+}
+
+
+def _compute_work_item(item: dict[str, Any]) -> dict[str, Any]:
+    method = str(item.get("method") or "per_hour").strip().lower()
+    if method not in VALID_COSTING_METHODS:
+        method = "per_hour"
+    hours = max(0.0, _safe_float(item.get("hours"), 0.0))
+    minutes = max(0.0, _safe_float(item.get("minutes"), 0.0))
+    hourly_rate = max(0.0, _safe_float(item.get("hourly_rate"), 0.0))
+    per_minute_rate = max(0.0, _safe_float(item.get("per_minute_rate"), 0.0))
+    quantity = max(0.0, _safe_float(item.get("quantity"), 1.0))
+    rate_per_piece = max(0.0, _safe_float(item.get("rate_per_piece"), 0.0))
+    material_cost = max(0.0, _safe_float(item.get("material_cost"), 0.0))
+    additional_charges = max(0.0, _safe_float(item.get("additional_charges"), 0.0))
+
+    total_minutes = (hours * 60.0) + minutes
+    # Exact required formula: Labour Cost = ((Hours × 60) + Minutes) / 60 × Hourly Rate
+    if method == "per_minute" and per_minute_rate > 0 and hourly_rate == 0:
+        labour_cost = total_minutes * per_minute_rate
+    elif method == "per_piece" or method == "quantity_based":
+        labour_cost = (total_minutes / 60.0 * hourly_rate) if (total_minutes > 0 and hourly_rate > 0) else 0.0
+    elif method == "material_based":
+        labour_cost = (total_minutes / 60.0 * hourly_rate) if (total_minutes > 0 and hourly_rate > 0) else 0.0
+    else:
+        labour_cost = (total_minutes / 60.0) * hourly_rate
+        if per_minute_rate > 0 and hourly_rate == 0:
+            labour_cost = total_minutes * per_minute_rate
+
+    piece_cost = quantity * rate_per_piece if (rate_per_piece > 0 and quantity > 0) else 0.0
+    if method == "material_based":
+        total_cost = material_cost + additional_charges + labour_cost + piece_cost
+    else:
+        total_cost = labour_cost + piece_cost + material_cost + additional_charges
+
+    raw_cat_id = item.get("work_category_id")
+    try:
+        cat_id = int(raw_cat_id) if raw_cat_id not in (None, "", 0) else None
+    except (TypeError, ValueError):
+        cat_id = None
+
+    return {
+        "work_category_id": cat_id,
+        "main_category": str(item.get("main_category") or "").strip(),
+        "subcategory": str(item.get("subcategory") or "").strip(),
+        "work_type": str(item.get("work_type") or "").strip(),
+        "method": method,
+        "hours": round(hours, 2),
+        "minutes": round(minutes, 2),
+        "hourly_rate": round(hourly_rate, 2),
+        "per_minute_rate": round(per_minute_rate, 4),
+        "quantity": round(quantity, 4),
+        "rate_per_piece": round(rate_per_piece, 2),
+        "labour_cost": round(labour_cost, 2),
+        "material_cost": round(material_cost, 2),
+        "additional_charges": round(additional_charges, 2),
+        "total_cost": round(total_cost, 2),
+        "notes": str(item.get("notes") or "").strip(),
+    }
 
 
 def _compute_costing_totals(data: dict[str, Any]) -> dict[str, Any]:
-    method = str(data.get("method") or "per_piece").strip().lower()
-    if method not in {"per_piece", "per_hour", "hourly_labour", "quantity_based", "hybrid"}:
-        method = "per_piece"
+    method = str(data.get("method") or "per_hour").strip().lower()
+    if method not in VALID_COSTING_METHODS:
+        method = "per_hour"
     quantity = max(0.0, _safe_float(data.get("quantity"), 1.0))
     rate_per_piece = max(0.0, _safe_float(data.get("rate_per_piece"), 0.0))
     hours = max(0.0, _safe_float(data.get("hours"), 0.0))
+    minutes = max(0.0, _safe_float(data.get("minutes"), 0.0))
     hourly_rate = max(0.0, _safe_float(data.get("hourly_rate"), 0.0))
+    per_minute_rate = max(0.0, _safe_float(data.get("per_minute_rate"), 0.0))
     labour_hours = max(0.0, _safe_float(data.get("labour_hours"), 0.0))
+    labour_minutes = max(0.0, _safe_float(data.get("labour_minutes"), 0.0))
     labour_hourly_rate = max(0.0, _safe_float(data.get("labour_hourly_rate"), 0.0))
     material_cost = max(0.0, _safe_float(data.get("material_cost"), 0.0))
     additional_labour_cost = max(0.0, _safe_float(data.get("additional_labour_cost"), 0.0))
+    additional_charges = max(0.0, _safe_float(data.get("additional_charges"), 0.0))
     operational_cost = max(0.0, _safe_float(data.get("operational_cost"), 0.0))
     adjustment_amount = _safe_float(data.get("adjustment_amount"), 0.0)
 
@@ -264,22 +342,51 @@ def _compute_costing_totals(data: dict[str, Any]) -> dict[str, Any]:
             if label or amount != 0.0:
                 custom_charges.append({"label": label or "Custom Charge", "amount": round(amount, 2)})
 
-    piece_total = quantity * rate_per_piece
-    hour_total = hours * hourly_rate
-    labour_hour_total = labour_hours * labour_hourly_rate
-    custom_total = sum(float(c["amount"]) for c in custom_charges)
+    raw_work_items = data.get("work_items")
+    work_items: list[dict[str, Any]] = []
+    if isinstance(raw_work_items, list):
+        for wi in raw_work_items:
+            if not isinstance(wi, dict):
+                continue
+            calc_wi = _compute_work_item(wi)
+            if calc_wi["work_type"] or calc_wi["main_category"] or calc_wi["total_cost"] > 0:
+                work_items.append(calc_wi)
 
-    total_cost = round(
+    # Exact time-based formula: Labour Cost = ((Hours × 60) + Minutes) / 60 × Hourly Rate
+    time_minutes = (hours * 60.0) + minutes
+    if hourly_rate > 0:
+        time_labour_cost = (time_minutes / 60.0) * hourly_rate
+    elif per_minute_rate > 0:
+        time_labour_cost = time_minutes * per_minute_rate
+    else:
+        time_labour_cost = 0.0
+
+    karigar_minutes = (labour_hours * 60.0) + labour_minutes
+    karigar_labour_cost = (karigar_minutes / 60.0) * labour_hourly_rate
+
+    piece_total = quantity * rate_per_piece
+    custom_total = sum(float(c["amount"]) for c in custom_charges)
+    work_items_labour = sum(float(wi["labour_cost"]) for wi in work_items)
+    work_items_material = sum(float(wi["material_cost"]) for wi in work_items)
+    work_items_additional = sum(float(wi["additional_charges"]) for wi in work_items)
+    work_items_total = sum(float(wi["total_cost"]) for wi in work_items)
+
+    labour_cost_total = round(time_labour_cost + karigar_labour_cost + additional_labour_cost + work_items_labour, 2)
+    effective_material = round(material_cost + work_items_material, 2)
+    effective_additional = round(additional_charges + operational_cost + custom_total + work_items_additional, 2)
+
+    base_total = (
         piece_total
-        + hour_total
-        + labour_hour_total
+        + time_labour_cost
+        + karigar_labour_cost
         + material_cost
         + additional_labour_cost
+        + additional_charges
         + operational_cost
         + custom_total
-        + adjustment_amount,
-        2,
     )
+    subtotal_cost = round(base_total + work_items_total, 2)
+    total_cost = round(subtotal_cost + adjustment_amount, 2)
     denom = quantity if quantity > 0 else 1.0
     cost_per_piece = round(total_cost / denom, 2)
     return {
@@ -287,20 +394,65 @@ def _compute_costing_totals(data: dict[str, Any]) -> dict[str, Any]:
         "quantity": round(quantity, 4),
         "rate_per_piece": round(rate_per_piece, 2),
         "hours": round(hours, 2),
+        "minutes": round(minutes, 2),
         "hourly_rate": round(hourly_rate, 2),
+        "per_minute_rate": round(per_minute_rate, 4),
         "labour_hours": round(labour_hours, 2),
+        "labour_minutes": round(labour_minutes, 2),
         "labour_hourly_rate": round(labour_hourly_rate, 2),
+        "labour_cost": round(time_labour_cost + karigar_labour_cost, 2),
+        "labour_cost_total": labour_cost_total,
         "material_cost": round(material_cost, 2),
+        "effective_material_cost": effective_material,
         "additional_labour_cost": round(additional_labour_cost, 2),
+        "additional_charges": round(additional_charges, 2),
+        "effective_additional_charges": effective_additional,
         "operational_cost": round(operational_cost, 2),
         "custom_charges": custom_charges,
+        "work_items": work_items,
+        "work_items_total": round(work_items_total, 2),
         "adjustment_amount": round(adjustment_amount, 2),
+        "subtotal_cost": subtotal_cost,
         "total_cost": total_cost,
         "cost_per_piece": cost_per_piece,
     }
 
 
-def _costing_dict(row: CostingRecord) -> dict[str, Any]:
+def _costing_work_item_dict(wi: CostingWorkItem) -> dict[str, Any]:
+    return {
+        "id": wi.id,
+        "costing_id": wi.costing_id,
+        "model_no": wi.model_no or "",
+        "work_category_id": wi.work_category_id,
+        "main_category": wi.main_category or "",
+        "subcategory": wi.subcategory or "",
+        "work_type": wi.work_type or "",
+        "method": wi.method or "per_hour",
+        "hours": wi.hours,
+        "minutes": wi.minutes,
+        "hourly_rate": wi.hourly_rate,
+        "per_minute_rate": wi.per_minute_rate,
+        "quantity": wi.quantity,
+        "rate_per_piece": wi.rate_per_piece,
+        "labour_cost": wi.labour_cost,
+        "material_cost": wi.material_cost,
+        "additional_charges": wi.additional_charges,
+        "total_cost": wi.total_cost,
+        "notes": wi.notes or "",
+        "sort_order": wi.sort_order,
+    }
+
+
+def _costing_dict(row: CostingRecord, work_items: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    items = work_items if work_items is not None else _parse_json_list(getattr(row, "work_items_json", "[]"))
+    labour_c = float(getattr(row, "labour_cost", 0.0) or 0.0)
+    if labour_c == 0.0 and (float(row.hours or 0.0) > 0 or float(getattr(row, "minutes", 0.0) or 0.0) > 0 or float(row.labour_hours or 0.0) > 0):
+        t_min = float(row.hours or 0.0) * 60.0 + float(getattr(row, "minutes", 0.0) or 0.0)
+        k_min = float(row.labour_hours or 0.0) * 60.0 + float(getattr(row, "labour_minutes", 0.0) or 0.0)
+        labour_c = round((t_min / 60.0) * float(row.hourly_rate or 0.0) + (k_min / 60.0) * float(row.labour_hourly_rate or 0.0), 2)
+    subtotal_c = float(getattr(row, "subtotal_cost", 0.0) or 0.0)
+    if subtotal_c == 0.0:
+        subtotal_c = round(float(row.total_cost or 0.0) - float(row.adjustment_amount or 0.0), 2)
     return {
         "id": row.id,
         "costing_code": row.costing_code,
@@ -310,28 +462,85 @@ def _costing_dict(row: CostingRecord) -> dict[str, Any]:
         "order_code": row.order_code or "",
         "title": row.title or "",
         "status": row.status or "Estimated",
-        "method": row.method or "per_piece",
+        "method": row.method or "per_hour",
         "quantity": row.quantity,
         "rate_per_piece": row.rate_per_piece,
         "hours": row.hours,
+        "minutes": float(getattr(row, "minutes", 0.0) or 0.0),
         "hourly_rate": row.hourly_rate,
+        "per_minute_rate": float(getattr(row, "per_minute_rate", 0.0) or 0.0),
         "labour_hours": row.labour_hours,
+        "labour_minutes": float(getattr(row, "labour_minutes", 0.0) or 0.0),
         "labour_hourly_rate": row.labour_hourly_rate,
+        "labour_cost": labour_c,
         "material_cost": row.material_cost,
         "additional_labour_cost": row.additional_labour_cost,
+        "additional_charges": float(getattr(row, "additional_charges", 0.0) or 0.0),
         "operational_cost": row.operational_cost,
         "custom_charges": _parse_json_list(row.custom_charges_json),
+        "work_items": items,
         "adjustment_amount": row.adjustment_amount,
+        "subtotal_cost": subtotal_c,
         "total_cost": row.total_cost,
         "cost_per_piece": row.cost_per_piece,
         "notes": row.notes or "",
         "costing_by": row.costing_by or "",
+        "version": int(getattr(row, "version", 1) or 1),
         "created_by_uid": row.created_by_uid or "",
         "created_by_name": row.created_by_name or "",
         "updated_by_name": row.updated_by_name or "",
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
+
+
+def _sync_costing_work_items(
+    db: Session,
+    costing: CostingRecord,
+    work_items: list[dict[str, Any]],
+) -> None:
+    db.query(CostingWorkItem).filter(CostingWorkItem.costing_id == costing.id).delete(synchronize_session=False)
+    for idx, wi in enumerate(work_items):
+        db.add(
+            CostingWorkItem(
+                costing_id=costing.id,
+                model_id=costing.model_id,
+                model_no=costing.model_no or "",
+                order_id=costing.order_id,
+                work_category_id=wi.get("work_category_id"),
+                main_category=wi.get("main_category", ""),
+                subcategory=wi.get("subcategory", ""),
+                work_type=wi.get("work_type", ""),
+                method=wi.get("method", "per_hour"),
+                hours=float(wi.get("hours", 0.0)),
+                minutes=float(wi.get("minutes", 0.0)),
+                hourly_rate=float(wi.get("hourly_rate", 0.0)),
+                per_minute_rate=float(wi.get("per_minute_rate", 0.0)),
+                quantity=float(wi.get("quantity", 1.0)),
+                rate_per_piece=float(wi.get("rate_per_piece", 0.0)),
+                labour_cost=float(wi.get("labour_cost", 0.0)),
+                material_cost=float(wi.get("material_cost", 0.0)),
+                additional_charges=float(wi.get("additional_charges", 0.0)),
+                total_cost=float(wi.get("total_cost", 0.0)),
+                notes=wi.get("notes", ""),
+                sort_order=idx,
+            )
+        )
+
+
+def _costings_with_items(db: Session, rows: list[CostingRecord]) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    ids = [r.id for r in rows]
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for wi in (
+        db.query(CostingWorkItem)
+        .filter(CostingWorkItem.costing_id.in_(ids))
+        .order_by(CostingWorkItem.sort_order.asc(), CostingWorkItem.id.asc())
+        .all()
+    ):
+        grouped.setdefault(wi.costing_id, []).append(_costing_work_item_dict(wi))
+    return [_costing_dict(r, grouped.get(r.id) if r.id in grouped else None) for r in rows]
 
 
 @router.get("/costings")
@@ -383,7 +592,29 @@ def list_costings(
             pass
     total = query.count()
     rows = query.order_by(CostingRecord.updated_at.desc(), CostingRecord.id.desc()).offset(offset).limit(limit).all()
-    return {"items": [_costing_dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+    items = _costings_with_items(db, rows)
+    # Group subtotals by model_no for multi-entry summary view
+    model_totals: dict[str, dict[str, Any]] = {}
+    for it in items:
+        key = it["model_no"] or "UNASSIGNED"
+        g = model_totals.setdefault(
+            key,
+            {"model_no": it["model_no"], "entry_count": 0, "confirmed_count": 0, "estimated_count": 0, "subtotal_cost": 0.0, "grand_total": 0.0},
+        )
+        g["entry_count"] += 1
+        if it["status"] == "Confirmed":
+            g["confirmed_count"] += 1
+        else:
+            g["estimated_count"] += 1
+        g["subtotal_cost"] = round(g["subtotal_cost"] + float(it["subtotal_cost"] or 0.0), 2)
+        g["grand_total"] = round(g["grand_total"] + float(it["total_cost"] or 0.0), 2)
+    return {
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "model_summaries": list(model_totals.values()),
+    }
 
 
 @router.post("/costings", status_code=201)
@@ -427,36 +658,50 @@ def create_costing(
         quantity=calc["quantity"],
         rate_per_piece=calc["rate_per_piece"],
         hours=calc["hours"],
+        minutes=calc["minutes"],
         hourly_rate=calc["hourly_rate"],
+        per_minute_rate=calc["per_minute_rate"],
         labour_hours=calc["labour_hours"],
+        labour_minutes=calc["labour_minutes"],
         labour_hourly_rate=calc["labour_hourly_rate"],
+        labour_cost=calc["labour_cost"],
         material_cost=calc["material_cost"],
         additional_labour_cost=calc["additional_labour_cost"],
+        additional_charges=calc["additional_charges"],
         operational_cost=calc["operational_cost"],
         custom_charges_json=json.dumps(calc["custom_charges"], ensure_ascii=False),
+        work_items_json=json.dumps(calc["work_items"], ensure_ascii=False),
         adjustment_amount=calc["adjustment_amount"],
+        subtotal_cost=calc["subtotal_cost"],
         total_cost=calc["total_cost"],
         cost_per_piece=calc["cost_per_piece"],
         notes=str(payload.get("notes") or "").strip(),
         costing_by=str(payload.get("costing_by") or actor.name or "").strip(),
+        version=1,
         created_by_uid=actor.uid,
         created_by_name=actor.name,
         updated_by_name=actor.name,
     )
     db.add(row)
+    db.flush()
+    if calc["work_items"]:
+        _sync_costing_work_items(db, row, calc["work_items"])
+        if bool(payload.get("sync_work_categories_to_model")) and model is not None:
+            _replace_model_work_categories(db, model, calc["work_items"])
     if bool(payload.get("sync_to_model")) and model is not None:
         model.cost = calc["cost_per_piece"]
         model.updated_at = _utcnow()
+        model.version = int(getattr(model, "version", 1) or 1) + 1
     write_audit_log(
         db,
         actor,
         "Costing saved",
-        f"{row.costing_code} · {canonical_model_no or 'No model'} · Total ₹{calc['total_cost']} ({status})",
+        f"{row.costing_code} · {canonical_model_no or 'No model'} · Total ₹{calc['total_cost']} ({status}, {len(calc['work_items'])} work item(s))",
         request.client.host if request.client else "",
     )
     db.commit()
     db.refresh(row)
-    return {"costing": _costing_dict(row)}
+    return {"costing": _costings_with_items(db, [row])[0]}
 
 
 @router.patch("/costings/{costing_id}")
@@ -471,7 +716,16 @@ def update_costing(
     if row is None:
         raise HTTPException(status_code=404, detail="Costing record not found")
 
-    merged = {**_costing_dict(row), **payload}
+    expected_version = payload.get("expected_version")
+    cur_version = int(getattr(row, "version", 1) or 1)
+    if expected_version is not None and int(expected_version) != cur_version:
+        raise HTTPException(
+            status_code=409,
+            detail="This costing record was modified by another employee. Reload before saving to avoid overwriting their changes.",
+        )
+
+    existing_dict = _costings_with_items(db, [row])[0]
+    merged = {**existing_dict, **payload}
     calc = _compute_costing_totals(merged)
 
     if "model_no" in payload:
@@ -498,24 +752,40 @@ def update_costing(
     row.quantity = calc["quantity"]
     row.rate_per_piece = calc["rate_per_piece"]
     row.hours = calc["hours"]
+    row.minutes = calc["minutes"]
     row.hourly_rate = calc["hourly_rate"]
+    row.per_minute_rate = calc["per_minute_rate"]
     row.labour_hours = calc["labour_hours"]
+    row.labour_minutes = calc["labour_minutes"]
     row.labour_hourly_rate = calc["labour_hourly_rate"]
+    row.labour_cost = calc["labour_cost"]
     row.material_cost = calc["material_cost"]
     row.additional_labour_cost = calc["additional_labour_cost"]
+    row.additional_charges = calc["additional_charges"]
     row.operational_cost = calc["operational_cost"]
     row.custom_charges_json = json.dumps(calc["custom_charges"], ensure_ascii=False)
+    row.work_items_json = json.dumps(calc["work_items"], ensure_ascii=False)
     row.adjustment_amount = calc["adjustment_amount"]
+    row.subtotal_cost = calc["subtotal_cost"]
     row.total_cost = calc["total_cost"]
     row.cost_per_piece = calc["cost_per_piece"]
+    row.version = cur_version + 1
     row.updated_by_name = actor.name
     row.updated_at = _utcnow()
+
+    if "work_items" in payload:
+        _sync_costing_work_items(db, row, calc["work_items"])
+        if bool(payload.get("sync_work_categories_to_model")) and row.model_id:
+            model = db.query(Model).filter(Model.id == row.model_id).one_or_none()
+            if model is not None:
+                _replace_model_work_categories(db, model, calc["work_items"])
 
     if bool(payload.get("sync_to_model")) and row.model_id:
         model = db.query(Model).filter(Model.id == row.model_id).one_or_none()
         if model is not None:
             model.cost = calc["cost_per_piece"]
             model.updated_at = _utcnow()
+            model.version = int(getattr(model, "version", 1) or 1) + 1
 
     write_audit_log(
         db,
@@ -526,7 +796,7 @@ def update_costing(
     )
     db.commit()
     db.refresh(row)
-    return {"costing": _costing_dict(row)}
+    return {"costing": _costings_with_items(db, [row])[0]}
 
 
 @router.delete("/costings/{costing_id}")
@@ -540,10 +810,295 @@ def delete_costing(
     if row is None:
         raise HTTPException(status_code=404, detail="Costing record not found")
     code = row.costing_code
+    db.query(CostingWorkItem).filter(CostingWorkItem.costing_id == costing_id).delete(synchronize_session=False)
     db.delete(row)
     write_audit_log(db, actor, "Costing deleted", code, request.client.host if request.client else "")
     db.commit()
     return {"deleted": costing_id}
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical Embroidery & Work Categories
+# ---------------------------------------------------------------------------
+
+
+def _work_cat_dict(row: WorkCategory) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "parent_id": row.parent_id,
+        "level": row.level,
+        "name": row.name,
+        "code": row.code or "",
+        "description": row.description or "",
+        "default_hourly_rate": float(row.default_hourly_rate or 0.0),
+        "sort_order": int(row.sort_order or 0),
+        "is_active": bool(row.is_active),
+        "is_system": bool(row.is_system),
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def _build_work_cat_tree(rows: list[WorkCategory]) -> list[dict[str, Any]]:
+    nodes = {r.id: {**_work_cat_dict(r), "children": []} for r in rows}
+    roots: list[dict[str, Any]] = []
+    for r in rows:
+        node = nodes[r.id]
+        if r.parent_id and r.parent_id in nodes:
+            nodes[r.parent_id]["children"].append(node)
+        else:
+            roots.append(node)
+    return roots
+
+
+def _model_work_cat_dict(row: ModelWorkCategory) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "model_id": row.model_id,
+        "model_no": row.model_no or "",
+        "work_category_id": row.work_category_id,
+        "main_category": row.main_category or "",
+        "subcategory": row.subcategory or "",
+        "work_type": row.work_type or "",
+        "method": row.method or "per_hour",
+        "hours": row.hours,
+        "minutes": row.minutes,
+        "hourly_rate": row.hourly_rate,
+        "per_minute_rate": row.per_minute_rate,
+        "quantity": row.quantity,
+        "rate_per_piece": row.rate_per_piece,
+        "labour_cost": row.labour_cost,
+        "material_cost": row.material_cost,
+        "additional_charges": row.additional_charges,
+        "total_cost": row.total_cost,
+        "notes": row.notes or "",
+        "sort_order": row.sort_order,
+    }
+
+
+def _replace_model_work_categories(db: Session, model: Model, items: list[dict[str, Any]]) -> list[ModelWorkCategory]:
+    db.query(ModelWorkCategory).filter(ModelWorkCategory.model_id == model.id).delete(synchronize_session=False)
+    created: list[ModelWorkCategory] = []
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            continue
+        calc = _compute_work_item(raw)
+        if not (calc["work_type"] or calc["subcategory"] or calc["main_category"]):
+            continue
+        obj = ModelWorkCategory(
+            model_id=model.id,
+            model_no=model.model_no,
+            work_category_id=calc["work_category_id"],
+            main_category=calc["main_category"],
+            subcategory=calc["subcategory"],
+            work_type=calc["work_type"],
+            method=calc["method"],
+            hours=calc["hours"],
+            minutes=calc["minutes"],
+            hourly_rate=calc["hourly_rate"],
+            per_minute_rate=calc["per_minute_rate"],
+            quantity=calc["quantity"],
+            rate_per_piece=calc["rate_per_piece"],
+            labour_cost=calc["labour_cost"],
+            material_cost=calc["material_cost"],
+            additional_charges=calc["additional_charges"],
+            total_cost=calc["total_cost"],
+            notes=calc["notes"],
+            sort_order=idx,
+        )
+        db.add(obj)
+        created.append(obj)
+    db.flush()
+    return created
+
+
+@router.get("/work-categories")
+def list_work_categories(
+    include_inactive: bool = Query(False),
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    query = db.query(WorkCategory)
+    if not include_inactive:
+        query = query.filter(WorkCategory.is_active == True)  # noqa: E712
+    rows = query.order_by(WorkCategory.level.asc(), WorkCategory.sort_order.asc(), WorkCategory.name.asc()).all()
+    return {
+        "items": [_work_cat_dict(r) for r in rows],
+        "tree": _build_work_cat_tree(rows),
+    }
+
+
+@router.post("/work-categories", status_code=201)
+def create_work_category(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Category name is required")
+    level = str(payload.get("level") or "work_type").strip().lower()
+    if level not in {"main", "subcategory", "work_type"}:
+        level = "work_type"
+    parent_id = payload.get("parent_id")
+    pid: int | None = int(parent_id) if parent_id not in (None, "", 0) else None
+    if level != "main" and pid is None:
+        raise HTTPException(status_code=422, detail="Subcategories and work types require a parent_id")
+    if pid is not None:
+        parent = db.query(WorkCategory).filter(WorkCategory.id == pid).one_or_none()
+        if parent is None:
+            raise HTTPException(status_code=404, detail="Parent category not found")
+    dup = (
+        db.query(WorkCategory)
+        .filter(func.lower(WorkCategory.name) == name.lower(), WorkCategory.parent_id == pid)
+        .first()
+    )
+    if dup is not None:
+        raise HTTPException(status_code=409, detail=f"'{name}' already exists under this parent category")
+    max_sort = db.query(func.coalesce(func.max(WorkCategory.sort_order), 0)).filter(WorkCategory.parent_id == pid).scalar() or 0
+    obj = WorkCategory(
+        parent_id=pid,
+        level=level,
+        name=name,
+        code=str(payload.get("code") or "").strip(),
+        description=str(payload.get("description") or "").strip(),
+        default_hourly_rate=max(0.0, _safe_float(payload.get("default_hourly_rate"), 0.0)),
+        sort_order=int(payload.get("sort_order") or (int(max_sort) + 1)),
+        is_active=bool(payload.get("is_active", True)),
+        is_system=False,
+    )
+    db.add(obj)
+    write_audit_log(db, actor, "Work category added", f"{level}: {name}", request.client.host if request.client else "")
+    db.commit()
+    db.refresh(obj)
+    return {"category": _work_cat_dict(obj)}
+
+
+@router.patch("/work-categories/{category_id}")
+def update_work_category(
+    category_id: int,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    obj = db.query(WorkCategory).filter(WorkCategory.id == category_id).one_or_none()
+    if obj is None:
+        raise HTTPException(status_code=404, detail="Work category not found")
+    if "name" in payload and payload["name"] is not None:
+        new_name = str(payload["name"]).strip()
+        if not new_name:
+            raise HTTPException(status_code=422, detail="Category name cannot be empty")
+        dup = (
+            db.query(WorkCategory)
+            .filter(func.lower(WorkCategory.name) == new_name.lower(), WorkCategory.parent_id == obj.parent_id, WorkCategory.id != obj.id)
+            .first()
+        )
+        if dup is not None:
+            raise HTTPException(status_code=409, detail=f"'{new_name}' already exists under this parent")
+        obj.name = new_name
+    for f in ("code", "description"):
+        if f in payload and payload[f] is not None:
+            setattr(obj, f, str(payload[f]).strip())
+    if "default_hourly_rate" in payload:
+        obj.default_hourly_rate = max(0.0, _safe_float(payload["default_hourly_rate"], obj.default_hourly_rate))
+    if "sort_order" in payload and payload["sort_order"] is not None:
+        obj.sort_order = int(payload["sort_order"])
+    if "is_active" in payload and payload["is_active"] is not None:
+        obj.is_active = bool(payload["is_active"])
+    obj.updated_at = _utcnow()
+    write_audit_log(db, actor, "Work category updated", f"{obj.level}: {obj.name} (active={obj.is_active})", request.client.host if request.client else "")
+    db.commit()
+    db.refresh(obj)
+    return {"category": _work_cat_dict(obj)}
+
+
+@router.delete("/work-categories/{category_id}")
+def delete_work_category(
+    category_id: int,
+    request: Request,
+    hard: bool = Query(False),
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    obj = db.query(WorkCategory).filter(WorkCategory.id == category_id).one_or_none()
+    if obj is None:
+        raise HTTPException(status_code=404, detail="Work category not found")
+    if hard and not obj.is_system:
+        name = obj.name
+        db.delete(obj)
+        write_audit_log(db, actor, "Work category deleted", name, request.client.host if request.client else "")
+        db.commit()
+        return {"deleted": category_id, "disabled": False}
+    obj.is_active = False
+    obj.updated_at = _utcnow()
+    write_audit_log(db, actor, "Work category disabled", obj.name, request.client.host if request.client else "")
+    db.commit()
+    return {"deleted": category_id, "disabled": True}
+
+
+@router.get("/models/{model_no}/work-categories")
+def get_model_work_categories(
+    model_no: str,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    model = _find_model(db, model_no)
+    if model is None:
+        raise HTTPException(status_code=404, detail="Model not found")
+    rows = (
+        db.query(ModelWorkCategory)
+        .filter(ModelWorkCategory.model_id == model.id)
+        .order_by(ModelWorkCategory.sort_order.asc(), ModelWorkCategory.id.asc())
+        .all()
+    )
+    items = [_model_work_cat_dict(r) for r in rows]
+    total_cost = round(sum(float(i["total_cost"]) for i in items), 2)
+    total_labour = round(sum(float(i["labour_cost"]) for i in items), 2)
+    total_material = round(sum(float(i["material_cost"]) for i in items), 2)
+    total_additional = round(sum(float(i["additional_charges"]) for i in items), 2)
+    return {
+        "model_no": model.model_no,
+        "items": items,
+        "totals": {
+            "labour_cost": total_labour,
+            "material_cost": total_material,
+            "additional_charges": total_additional,
+            "total_cost": total_cost,
+        },
+    }
+
+
+@router.put("/models/{model_no}/work-categories")
+def save_model_work_categories(
+    model_no: str,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("catalogue:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    model = _find_model(db, model_no)
+    if model is None:
+        raise HTTPException(status_code=404, detail="Model not found")
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list):
+        raise HTTPException(status_code=422, detail="items must be a list")
+    created = _replace_model_work_categories(db, model, raw_items)
+    total_cost = round(sum(float(c.total_cost) for c in created), 2)
+    if bool(payload.get("sync_to_model")) and total_cost > 0:
+        model.cost = total_cost
+    model.updated_at = _utcnow()
+    model.version = int(getattr(model, "version", 1) or 1) + 1
+    write_audit_log(
+        db,
+        actor,
+        "Model work categories updated",
+        f"{model.model_no} · {len(created)} work type(s) · Total ₹{total_cost}",
+        request.client.host if request.client else "",
+    )
+    db.commit()
+    return get_model_work_categories(model.model_no, actor, db)
 
 
 # ---------------------------------------------------------------------------
@@ -1280,6 +1835,16 @@ def get_model_context(
     )
     confirmed_costing = next((c for c in costings if c.status == "Confirmed"), None)
     latest_costing = confirmed_costing or (costings[0] if costings else None)
+    costing_dicts = _costings_with_items(db, costings)
+    latest_costing_dict = _costings_with_items(db, [latest_costing])[0] if latest_costing else None
+
+    work_cat_rows = (
+        db.query(ModelWorkCategory)
+        .filter(or_(ModelWorkCategory.model_id == model.id, func.lower(ModelWorkCategory.model_no) == model.model_no.lower()))
+        .order_by(ModelWorkCategory.sort_order.asc(), ModelWorkCategory.id.asc())
+        .all()
+    )
+    work_categories = [_model_work_cat_dict(wc) for wc in work_cat_rows]
 
     mat_reqs = get_model_materials(model.model_no, _user, db).get("items", [])
 
@@ -1291,16 +1856,17 @@ def get_model_context(
         .all()
     )
     order_ids = [o.id for o in orders]
-    disp_sums = (
-        dict(
-            db.query(Dispatch.order_id, func.coalesce(func.sum(Dispatch.qty), 0.0))
-            .filter(Dispatch.order_id.in_(order_ids))
-            .group_by(Dispatch.order_id)
-            .all()
-        )
+    dispatches_rows = (
+        db.query(Dispatch)
+        .filter(Dispatch.order_id.in_(order_ids))
+        .order_by(Dispatch.id.desc())
+        .all()
         if order_ids
-        else {}
+        else []
     )
+    disp_sums: dict[int, float] = {}
+    for d in dispatches_rows:
+        disp_sums[d.order_id] = disp_sums.get(d.order_id, 0.0) + float(d.qty or 0.0)
     order_summaries = [
         {**_order_dict(o), "dispatched_qty": float(disp_sums.get(o.id, 0.0) or 0.0)}
         for o in orders
@@ -1317,18 +1883,43 @@ def get_model_context(
 
     from .main import model_dict  # safe circular import inside function
 
+    latest_order = orders[0] if orders else None
+    latest_dispatch = dispatches_rows[0] if dispatches_rows else None
+    total_mat_req = round(sum(float(m.get("required_qty") or 0.0) for m in mat_reqs), 3)
+    total_mat_avail = round(sum(float(m.get("available_qty") or 0.0) for m in mat_reqs), 3)
+    shortage_items = [m for m in mat_reqs if float(m.get("shortage_qty") or 0.0) > 0]
+
     return {
         "model": model_dict(model, photos),
-        "latest_costing": _costing_dict(latest_costing) if latest_costing else None,
-        "costings": [_costing_dict(c) for c in costings],
+        "latest_costing": latest_costing_dict,
+        "costings": costing_dicts,
+        "work_categories": work_categories,
         "material_requirements": mat_reqs,
+        "materials_summary": {
+            "count": len(mat_reqs),
+            "total_required": total_mat_req,
+            "total_available": total_mat_avail,
+            "shortage_count": len(shortage_items),
+        },
         "orders": order_summaries,
+        "dispatches": [_dispatch_dict(d) for d in dispatches_rows],
+        "dates": {
+            "model_date": getattr(model, "model_date", "") or "",
+            "created_at": model.created_at.isoformat() if model.created_at else None,
+            "updated_at": model.updated_at.isoformat() if getattr(model, "updated_at", None) else None,
+            "latest_order_date": latest_order.order_date if latest_order else "",
+            "latest_dispatch_date": latest_dispatch.dispatch_date if latest_dispatch else (latest_order.dispatch_date if latest_order else ""),
+            "latest_delivery_date": latest_order.delivery_date if latest_order else "",
+        },
         "monthly_records": [
             {
                 **_monthly_row_dict(r, db),
                 "sheet_title": s.title,
+                "record_type": getattr(s, "record_type", "monthly") or "monthly",
+                "record_date": getattr(s, "record_date", "") or "",
                 "year": s.year,
                 "month": s.month,
+                "day": getattr(s, "day", None),
             }
             for r, s in monthly_rows
         ],
@@ -1340,16 +1931,23 @@ def get_model_context(
 # ---------------------------------------------------------------------------
 
 
-def _sheet_dict(sheet: MonthlyOrderSheet, row_count: int = 0) -> dict[str, Any]:
+def _sheet_dict(sheet: MonthlyOrderSheet, row_count: int = 0, daily_count: int = 0) -> dict[str, Any]:
     return {
         "id": sheet.id,
+        "parent_sheet_id": getattr(sheet, "parent_sheet_id", None),
+        "record_type": getattr(sheet, "record_type", "monthly") or "monthly",
         "year": sheet.year,
         "month": sheet.month,
+        "day": getattr(sheet, "day", None),
+        "record_date": getattr(sheet, "record_date", "") or "",
         "month_name": MONTH_NAMES[sheet.month] if 1 <= sheet.month <= 12 else str(sheet.month),
         "title": sheet.title,
         "custom_columns": _parse_json_list(sheet.custom_columns_json),
         "notes": sheet.notes or "",
         "row_count": row_count,
+        "daily_count": daily_count,
+        "version": int(getattr(sheet, "version", 1) or 1),
+        "is_archived": bool(getattr(sheet, "is_archived", False)),
         "created_by_name": sheet.created_by_name or "",
         "created_at": sheet.created_at.isoformat() if sheet.created_at else None,
         "updated_at": sheet.updated_at.isoformat() if sheet.updated_at else None,
@@ -1383,6 +1981,7 @@ def _monthly_row_dict(row: MonthlyOrderRow, db: Session | None = None, thumb_map
         "costing_id": row.costing_id,
         "remarks": row.remarks or "",
         "extra_cols": _parse_json_dict(row.extra_cols_json),
+        "version": int(getattr(row, "version", 1) or 1),
         "updated_by_name": row.updated_by_name or "",
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
@@ -1406,10 +2005,399 @@ def _thumb_map_for_rows(db: Session, rows: list[MonthlyOrderRow]) -> dict[int, s
     return out
 
 
+def _sanitize_custom_columns(raw_cols: Any) -> list[dict[str, str]]:
+    if not isinstance(raw_cols, list):
+        return []
+    clean_cols: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+    allowed_types = {"text", "number", "date", "currency", "select"}
+    for idx, c in enumerate(raw_cols):
+        if not isinstance(c, dict):
+            continue
+        label = str(c.get("label") or "").strip()
+        if not label:
+            continue
+        key = str(c.get("key") or "").strip() or re.sub(r"[^a-z0-9_]+", "_", label.lower()).strip("_") or f"col_{idx + 1}"
+        if key in seen_keys:
+            suffix = 2
+            while f"{key}_{suffix}" in seen_keys:
+                suffix += 1
+            key = f"{key}_{suffix}"
+        seen_keys.add(key)
+        ctype = str(c.get("type") or "text").strip().lower()
+        clean_cols.append(
+            {
+                "key": key,
+                "label": label,
+                "type": ctype if ctype in allowed_types else "text",
+            }
+        )
+    return clean_cols
+
+
+def _ensure_monthly_folder(db: Session, year: int, month: int, actor: User, title: str = "") -> MonthlyOrderSheet:
+    existing = (
+        db.query(MonthlyOrderSheet)
+        .filter(
+            MonthlyOrderSheet.year == year,
+            MonthlyOrderSheet.month == month,
+            MonthlyOrderSheet.record_type == "monthly",
+        )
+        .order_by(MonthlyOrderSheet.id.asc())
+        .first()
+    )
+    if existing is not None:
+        return existing
+    sheet = MonthlyOrderSheet(
+        parent_sheet_id=None,
+        record_type="monthly",
+        year=year,
+        month=month,
+        day=None,
+        record_date="",
+        title=title.strip() or f"{MONTH_NAMES[month]} {year} Order Status",
+        custom_columns_json="[]",
+        notes="",
+        version=1,
+        created_by_uid=actor.uid,
+        created_by_name=actor.name,
+    )
+    db.add(sheet)
+    db.flush()
+    return sheet
+
+
+def _ensure_daily_record(
+    db: Session,
+    parent: MonthlyOrderSheet,
+    day: int,
+    actor: User,
+    title: str = "",
+    inherit_columns: bool = True,
+) -> tuple[MonthlyOrderSheet, bool]:
+    max_day = calendar.monthrange(parent.year, parent.month)[1]
+    if day < 1 or day > max_day:
+        raise HTTPException(status_code=422, detail=f"day must be between 1 and {max_day} for {MONTH_NAMES[parent.month]} {parent.year}")
+    rec_date = f"{parent.year:04d}-{parent.month:02d}-{day:02d}"
+    existing = (
+        db.query(MonthlyOrderSheet)
+        .filter(
+            MonthlyOrderSheet.parent_sheet_id == parent.id,
+            MonthlyOrderSheet.record_type == "daily",
+            MonthlyOrderSheet.day == day,
+        )
+        .first()
+    )
+    if existing is not None:
+        return existing, False
+    obj = MonthlyOrderSheet(
+        parent_sheet_id=parent.id,
+        record_type="daily",
+        year=parent.year,
+        month=parent.month,
+        day=day,
+        record_date=rec_date,
+        title=title.strip() or f"{MONTH_NAMES[parent.month]} {day:02d}",
+        custom_columns_json=parent.custom_columns_json if inherit_columns else "[]",
+        notes="",
+        version=1,
+        created_by_uid=actor.uid,
+        created_by_name=actor.name,
+    )
+    db.add(obj)
+    db.flush()
+    return obj, True
+
+
+@router.get("/monthly-sheets/tree")
+def get_monthly_sheets_tree(
+    year: int | None = Query(None),
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    query = db.query(MonthlyOrderSheet)
+    if year:
+        query = query.filter(MonthlyOrderSheet.year == year)
+    all_sheets = query.order_by(
+        MonthlyOrderSheet.year.desc(),
+        MonthlyOrderSheet.month.desc(),
+        MonthlyOrderSheet.record_type.asc(),
+        MonthlyOrderSheet.day.asc(),
+        MonthlyOrderSheet.id.asc(),
+    ).all()
+    counts = dict(
+        db.query(MonthlyOrderRow.sheet_id, func.count(MonthlyOrderRow.id))
+        .group_by(MonthlyOrderRow.sheet_id)
+        .all()
+    )
+    dailies_by_parent: dict[int, list[dict[str, Any]]] = {}
+    monthlies: list[MonthlyOrderSheet] = []
+    orphan_dailies: list[MonthlyOrderSheet] = []
+    monthly_ids = {s.id for s in all_sheets if (getattr(s, "record_type", "monthly") or "monthly") == "monthly"}
+    for s in all_sheets:
+        rtype = getattr(s, "record_type", "monthly") or "monthly"
+        if rtype == "daily":
+            pid = getattr(s, "parent_sheet_id", None)
+            if pid and pid in monthly_ids:
+                dailies_by_parent.setdefault(pid, []).append(_sheet_dict(s, int(counts.get(s.id, 0)), 0))
+            else:
+                orphan_dailies.append(s)
+        else:
+            monthlies.append(s)
+
+    years_map: dict[int, dict[str, Any]] = {}
+    for m in monthlies:
+        d_list = sorted(dailies_by_parent.get(m.id, []), key=lambda x: (x.get("day") or 999, x["id"]))
+        m_rows = int(counts.get(m.id, 0))
+        d_rows = sum(int(d["row_count"]) for d in d_list)
+        m_entry = {
+            **_sheet_dict(m, m_rows, len(d_list)),
+            "total_rows_incl_daily": m_rows + d_rows,
+            "daily_sheets": d_list,
+        }
+        yr_node = years_map.setdefault(
+            m.year,
+            {"year": m.year, "month_count": 0, "daily_count": 0, "total_rows": 0, "months": []},
+        )
+        yr_node["months"].append(m_entry)
+        yr_node["month_count"] += 1
+        yr_node["daily_count"] += len(d_list)
+        yr_node["total_rows"] += m_rows + d_rows
+
+    for od in orphan_dailies:
+        yr_node = years_map.setdefault(
+            od.year,
+            {"year": od.year, "month_count": 0, "daily_count": 0, "total_rows": 0, "months": []},
+        )
+        rc = int(counts.get(od.id, 0))
+        yr_node["daily_count"] += 1
+        yr_node["total_rows"] += rc
+        yr_node["months"].append({**_sheet_dict(od, rc, 0), "total_rows_incl_daily": rc, "daily_sheets": []})
+
+    years_list = sorted(years_map.values(), key=lambda x: x["year"], reverse=True)
+    return {"years": years_list}
+
+
+@router.get("/monthly-sheets/search")
+def search_across_monthly_and_daily(
+    q: str | None = Query(None),
+    model_no: str | None = Query(None),
+    year: int | None = Query(None),
+    month: int | None = Query(None),
+    day: int | None = Query(None),
+    record_type: str | None = Query(None),
+    date_field: str = Query("order_date"),
+    from_date: str | None = Query(None, alias="from"),
+    to_date: str | None = Query(None, alias="to"),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    query = db.query(MonthlyOrderRow, MonthlyOrderSheet).join(
+        MonthlyOrderSheet, MonthlyOrderSheet.id == MonthlyOrderRow.sheet_id
+    )
+    if year:
+        query = query.filter(MonthlyOrderSheet.year == year)
+    if month:
+        query = query.filter(MonthlyOrderSheet.month == month)
+    if day:
+        query = query.filter(MonthlyOrderSheet.day == day)
+    if record_type in {"monthly", "daily"}:
+        query = query.filter(MonthlyOrderSheet.record_type == record_type)
+    if model_no:
+        query = query.filter(MonthlyOrderRow.model_no.ilike(f"%{model_no.strip()}%"))
+    if q:
+        pat = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                MonthlyOrderRow.model_no.ilike(pat),
+                MonthlyOrderRow.factory_pax.ilike(pat),
+                MonthlyOrderRow.costing_by.ilike(pat),
+                MonthlyOrderRow.received_designs.ilike(pat),
+                MonthlyOrderRow.sent_pieces.ilike(pat),
+                MonthlyOrderRow.remarks.ilike(pat),
+                MonthlyOrderRow.extra_cols_json.ilike(pat),
+                MonthlyOrderSheet.title.ilike(pat),
+            )
+        )
+    col_map = {
+        "order_date": MonthlyOrderRow.order_date,
+        "material_dispatch_date": MonthlyOrderRow.material_dispatch_date,
+        "sent_pieces_date": MonthlyOrderRow.sent_pieces_date,
+        "delivery_date": MonthlyOrderRow.delivery_date,
+        "record_date": MonthlyOrderSheet.record_date,
+    }
+    col = col_map.get(date_field)
+    if col is not None:
+        if from_date:
+            query = query.filter(col >= from_date.strip())
+        if to_date:
+            query = query.filter(col <= to_date.strip())
+
+    total = query.count()
+    pairs = (
+        query.order_by(
+            MonthlyOrderSheet.year.desc(),
+            MonthlyOrderSheet.month.desc(),
+            MonthlyOrderSheet.day.desc(),
+            MonthlyOrderRow.id.desc(),
+        )
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    rows_only = [r for r, _ in pairs]
+    tmap = _thumb_map_for_rows(db, rows_only)
+    items = [
+        {
+            **_monthly_row_dict(r, thumb_map=tmap),
+            "sheet_title": s.title,
+            "record_type": getattr(s, "record_type", "monthly") or "monthly",
+            "record_date": getattr(s, "record_date", "") or "",
+            "year": s.year,
+            "month": s.month,
+            "month_name": MONTH_NAMES[s.month] if 1 <= s.month <= 12 else str(s.month),
+            "day": getattr(s, "day", None),
+        }
+        for r, s in pairs
+    ]
+    return {"items": items, "total": total, "limit": limit, "offset": offset, "has_more": (offset + len(items)) < total}
+
+
+@router.post("/monthly-sheets/ensure-daily", status_code=201)
+def ensure_daily_sheet_by_date(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    raw_date = _norm_date(payload.get("date") or payload.get("record_date")) or _utcnow().date().isoformat()
+    dt = datetime.strptime(raw_date, "%Y-%m-%d").date()
+    parent = _ensure_monthly_folder(db, dt.year, dt.month, actor)
+    daily, created = _ensure_daily_record(
+        db,
+        parent,
+        dt.day,
+        actor,
+        title=str(payload.get("title") or "").strip(),
+        inherit_columns=bool(payload.get("inherit_columns", True)),
+    )
+    if created:
+        write_audit_log(db, actor, "Daily record created", f"{parent.year} / {MONTH_NAMES[parent.month]} / {daily.title}", request.client.host if request.client else "")
+    db.commit()
+    db.refresh(daily)
+    rc = int(db.query(func.count(MonthlyOrderRow.id)).filter(MonthlyOrderRow.sheet_id == daily.id).scalar() or 0)
+    return {"sheet": _sheet_dict(daily, rc, 0), "parent": _sheet_dict(parent, 0, 0), "created": created}
+
+
+@router.post("/monthly-sheets/{sheet_id}/daily", status_code=201)
+def create_daily_under_month(
+    sheet_id: int,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    parent = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    if parent is None:
+        raise HTTPException(status_code=404, detail="Monthly folder not found")
+    if (getattr(parent, "record_type", "monthly") or "monthly") == "daily" and parent.parent_sheet_id:
+        parent = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == parent.parent_sheet_id).one_or_none() or parent
+
+    generate_all = bool(payload.get("generate_all_days", False))
+    inherit_cols = bool(payload.get("inherit_columns", True))
+    if generate_all:
+        max_day = calendar.monthrange(parent.year, parent.month)[1]
+        created_count = 0
+        sheets_out = []
+        for d in range(1, max_day + 1):
+            obj, was_new = _ensure_daily_record(db, parent, d, actor, inherit_columns=inherit_cols)
+            if was_new:
+                created_count += 1
+            sheets_out.append(_sheet_dict(obj, 0, 0))
+        write_audit_log(
+            db,
+            actor,
+            "Daily folders generated",
+            f"{parent.title} · {created_count} new day(s) ({max_day} total)",
+            request.client.host if request.client else "",
+        )
+        db.commit()
+        return {"created_count": created_count, "daily_sheets": sheets_out}
+
+    day_val = int(payload.get("day") or 0)
+    if not day_val and payload.get("record_date"):
+        iso = _norm_date(payload.get("record_date"))
+        if iso:
+            day_val = int(iso.split("-")[2])
+    if not day_val:
+        day_val = _utcnow().day
+    daily, was_new = _ensure_daily_record(
+        db,
+        parent,
+        day_val,
+        actor,
+        title=str(payload.get("title") or "").strip(),
+        inherit_columns=inherit_cols,
+    )
+    if was_new:
+        write_audit_log(db, actor, "Daily record created", f"{parent.year} / {MONTH_NAMES[parent.month]} / {daily.title}", request.client.host if request.client else "")
+    db.commit()
+    db.refresh(daily)
+    rc = int(db.query(func.count(MonthlyOrderRow.id)).filter(MonthlyOrderRow.sheet_id == daily.id).scalar() or 0)
+    return {"sheet": _sheet_dict(daily, rc, 0), "created": was_new}
+
+
+@router.get("/monthly-sheets/{sheet_id}/overview")
+def get_monthly_overview(
+    sheet_id: int,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    parent = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    if parent is None:
+        raise HTTPException(status_code=404, detail="Monthly sheet not found")
+    dailies = (
+        db.query(MonthlyOrderSheet)
+        .filter(MonthlyOrderSheet.parent_sheet_id == parent.id, MonthlyOrderSheet.record_type == "daily")
+        .order_by(MonthlyOrderSheet.day.asc(), MonthlyOrderSheet.id.asc())
+        .all()
+    )
+    all_ids = [parent.id, *[d.id for d in dailies]]
+    rows = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.sheet_id.in_(all_ids)).all()
+    by_sheet: dict[int, list[MonthlyOrderRow]] = {sid: [] for sid in all_ids}
+    for r in rows:
+        by_sheet.setdefault(r.sheet_id, []).append(r)
+
+    daily_summaries = []
+    for d in dailies:
+        drows = by_sheet.get(d.id, [])
+        models = sorted({r.model_no for r in drows if r.model_no})
+        daily_summaries.append(
+            {
+                **_sheet_dict(d, len(drows), 0),
+                "unique_models": len(models),
+                "sample_models": models[:5],
+                "confirmed_deliveries": sum(1 for r in drows if r.delivery_status == "Confirmed"),
+            }
+        )
+    all_models = {r.model_no for r in rows if r.model_no}
+    return {
+        "month": _sheet_dict(parent, len(by_sheet.get(parent.id, [])), len(dailies)),
+        "total_rows": len(rows),
+        "unique_models": len(all_models),
+        "daily_count": len(dailies),
+        "daily_summaries": daily_summaries,
+    }
+
+
 @router.get("/monthly-sheets")
 def list_monthly_sheets(
     year: int | None = Query(None),
     month: int | None = Query(None),
+    record_type: str | None = Query(None),
+    parent_sheet_id: int | None = Query(None),
     _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -1418,13 +2406,34 @@ def list_monthly_sheets(
         query = query.filter(MonthlyOrderSheet.year == year)
     if month:
         query = query.filter(MonthlyOrderSheet.month == month)
-    sheets = query.order_by(MonthlyOrderSheet.year.desc(), MonthlyOrderSheet.month.desc(), MonthlyOrderSheet.id.desc()).all()
+    if record_type in {"monthly", "daily"}:
+        query = query.filter(MonthlyOrderSheet.record_type == record_type)
+    if parent_sheet_id is not None:
+        query = query.filter(MonthlyOrderSheet.parent_sheet_id == parent_sheet_id)
+    sheets = query.order_by(
+        MonthlyOrderSheet.year.desc(),
+        MonthlyOrderSheet.month.desc(),
+        MonthlyOrderSheet.record_type.asc(),
+        MonthlyOrderSheet.day.asc(),
+        MonthlyOrderSheet.id.desc(),
+    ).all()
     counts = dict(
         db.query(MonthlyOrderRow.sheet_id, func.count(MonthlyOrderRow.id))
         .group_by(MonthlyOrderRow.sheet_id)
         .all()
     )
-    return {"items": [_sheet_dict(s, int(counts.get(s.id, 0))) for s in sheets]}
+    daily_counts = dict(
+        db.query(MonthlyOrderSheet.parent_sheet_id, func.count(MonthlyOrderSheet.id))
+        .filter(MonthlyOrderSheet.record_type == "daily", MonthlyOrderSheet.parent_sheet_id.isnot(None))
+        .group_by(MonthlyOrderSheet.parent_sheet_id)
+        .all()
+    )
+    return {
+        "items": [
+            _sheet_dict(s, int(counts.get(s.id, 0)), int(daily_counts.get(s.id, 0)))
+            for s in sheets
+        ]
+    }
 
 
 @router.post("/monthly-sheets", status_code=201)
@@ -1521,24 +2530,24 @@ def update_monthly_sheet(
         if 1 <= m <= 12:
             sheet.month = m
     if "custom_columns" in payload and isinstance(payload["custom_columns"], list):
-        clean_cols = []
-        for c in payload["custom_columns"]:
-            if isinstance(c, dict) and str(c.get("label") or "").strip():
-                key = str(c.get("key") or "").strip() or re.sub(r"[^a-z0-9_]+", "_", str(c.get("label")).lower()).strip("_")
-                if key:
-                    clean_cols.append(
-                        {
-                            "key": key,
-                            "label": str(c["label"]).strip(),
-                            "type": str(c.get("type") or "text") if c.get("type") in {"text", "number", "date"} else "text",
-                        }
-                    )
+        clean_cols = _sanitize_custom_columns(payload["custom_columns"])
         sheet.custom_columns_json = json.dumps(clean_cols, ensure_ascii=False)
+    if "is_archived" in payload and payload["is_archived"] is not None:
+        sheet.is_archived = bool(payload["is_archived"])
+    expected_version = payload.get("expected_version")
+    cur_v = int(getattr(sheet, "version", 1) or 1)
+    if expected_version is not None and int(expected_version) != cur_v:
+        raise HTTPException(
+            status_code=409,
+            detail="This sheet was updated by another user. Reload the sheet to get the latest columns and changes.",
+        )
+    sheet.version = cur_v + 1
     sheet.updated_at = _utcnow()
     db.commit()
     db.refresh(sheet)
     cnt = db.query(func.count(MonthlyOrderRow.id)).filter(MonthlyOrderRow.sheet_id == sheet.id).scalar() or 0
-    return {"sheet": _sheet_dict(sheet, int(cnt))}
+    dcnt = db.query(func.count(MonthlyOrderSheet.id)).filter(MonthlyOrderSheet.parent_sheet_id == sheet.id, MonthlyOrderSheet.record_type == "daily").scalar() or 0
+    return {"sheet": _sheet_dict(sheet, int(cnt), int(dcnt))}
 
 
 @router.delete("/monthly-sheets/{sheet_id}")
@@ -1552,11 +2561,18 @@ def delete_monthly_sheet(
     if sheet is None:
         raise HTTPException(status_code=404, detail="Monthly sheet not found")
     title = sheet.title
-    db.query(MonthlyOrderRow).filter(MonthlyOrderRow.sheet_id == sheet.id).delete(synchronize_session=False)
+    # Also clean up child daily sheets if deleting a monthly folder
+    child_ids = [
+        cid for (cid,) in db.query(MonthlyOrderSheet.id).filter(MonthlyOrderSheet.parent_sheet_id == sheet.id).all()
+    ]
+    all_del_ids = [sheet.id, *child_ids]
+    db.query(MonthlyOrderRow).filter(MonthlyOrderRow.sheet_id.in_(all_del_ids)).delete(synchronize_session=False)
+    if child_ids:
+        db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id.in_(child_ids)).delete(synchronize_session=False)
     db.delete(sheet)
-    write_audit_log(db, actor, "Monthly sheet deleted", title, request.client.host if request.client else "")
+    write_audit_log(db, actor, "Monthly sheet deleted", f"{title} ({len(child_ids)} daily file(s))", request.client.host if request.client else "")
     db.commit()
-    return {"deleted": sheet_id}
+    return {"deleted": sheet_id, "deleted_daily_count": len(child_ids)}
 
 
 @router.get("/monthly-sheets/{sheet_id}/rows")
@@ -1567,6 +2583,8 @@ def list_monthly_sheet_rows(
     date_field: str = Query("order_date"),
     from_date: str | None = Query(None, alias="from"),
     to_date: str | None = Query(None, alias="to"),
+    sort_by: str = Query("row_order"),
+    sort_dir: str = Query("asc"),
     limit: int = Query(500, ge=1, le=2000),
     offset: int = Query(0, ge=0),
     _user: User = Depends(get_current_user),
@@ -1606,15 +2624,30 @@ def list_monthly_sheet_rows(
         if to_date:
             query = query.filter(col <= to_date.strip())
 
+    sort_cols = {
+        "row_order": MonthlyOrderRow.row_order,
+        "model_no": MonthlyOrderRow.model_no,
+        "order_date": MonthlyOrderRow.order_date,
+        "material_dispatch_date": MonthlyOrderRow.material_dispatch_date,
+        "delivery_date": MonthlyOrderRow.delivery_date,
+        "factory_pax": MonthlyOrderRow.factory_pax,
+        "costing_by": MonthlyOrderRow.costing_by,
+        "updated_at": MonthlyOrderRow.updated_at,
+    }
+    sort_col = sort_cols.get(sort_by, MonthlyOrderRow.row_order)
+    order_expr = sort_col.desc() if sort_dir.lower() == "desc" else sort_col.asc()
+
     total = query.count()
-    rows = query.order_by(MonthlyOrderRow.row_order.asc(), MonthlyOrderRow.id.asc()).offset(offset).limit(limit).all()
+    rows = query.order_by(order_expr, MonthlyOrderRow.id.asc()).offset(offset).limit(limit).all()
     tmap = _thumb_map_for_rows(db, rows)
+    dcnt = db.query(func.count(MonthlyOrderSheet.id)).filter(MonthlyOrderSheet.parent_sheet_id == sheet.id, MonthlyOrderSheet.record_type == "daily").scalar() or 0
     return {
-        "sheet": _sheet_dict(sheet, total),
+        "sheet": _sheet_dict(sheet, total, int(dcnt)),
         "items": [_monthly_row_dict(r, thumb_map=tmap) for r in rows],
         "total": total,
         "limit": limit,
         "offset": offset,
+        "has_more": (offset + len(rows)) < total,
     }
 
 
@@ -1683,7 +2716,15 @@ def update_monthly_sheet_row(
     row = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.id == row_id, MonthlyOrderRow.sheet_id == sheet_id).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Monthly row not found")
+    expected_version = payload.get("expected_version")
+    cur_v = int(getattr(row, "version", 1) or 1)
+    if expected_version is not None and int(expected_version) != cur_v:
+        raise HTTPException(
+            status_code=409,
+            detail="Another employee updated this row. Refresh to see the latest values before saving.",
+        )
     _apply_row_fields(db, row, payload, actor.name)
+    row.version = cur_v + 1
     sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
     if sheet is not None:
         sheet.updated_at = _utcnow()
@@ -1705,6 +2746,26 @@ def delete_monthly_sheet_row(
         raise HTTPException(status_code=404, detail="Monthly row not found")
     db.commit()
     return {"deleted": row_id}
+
+
+@router.post("/monthly-sheets/{sheet_id}/rows/bulk-delete")
+def bulk_delete_monthly_sheet_rows(
+    sheet_id: int,
+    payload: dict[str, Any] = Body(...),
+    _actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    raw_ids = payload.get("row_ids") or []
+    ids = [int(i) for i in raw_ids if str(i).isdigit()]
+    if not ids:
+        raise HTTPException(status_code=422, detail="row_ids must be a non-empty list of integers")
+    deleted = (
+        db.query(MonthlyOrderRow)
+        .filter(MonthlyOrderRow.sheet_id == sheet_id, MonthlyOrderRow.id.in_(ids))
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return {"deleted_count": deleted}
 
 
 @router.post("/monthly-sheets/{sheet_id}/import")
@@ -1826,34 +2887,19 @@ async def import_monthly_sheet_excel(
     return {"inserted": inserted, "sheet_id": sheet_id}
 
 
-@router.get("/monthly-sheets/{sheet_id}/export")
-def export_monthly_sheet_excel(
-    sheet_id: int,
-    include_images: bool = Query(True),
-    _actor: User = Depends(require_perm("reports:export")),
-    db: Session = Depends(get_db),
-) -> Response:
-    from openpyxl import Workbook
-    from openpyxl.drawing.image import Image as XLImage
-    from openpyxl.styles import Font
-
-    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
-    if sheet is None:
-        raise HTTPException(status_code=404, detail="Monthly sheet not found")
-
-    rows = (
-        db.query(MonthlyOrderRow)
-        .filter(MonthlyOrderRow.sheet_id == sheet_id)
-        .order_by(MonthlyOrderRow.row_order.asc(), MonthlyOrderRow.id.asc())
-        .all()
-    )
+def _write_sheet_to_worksheet(
+    ws: Any,
+    sheet: MonthlyOrderSheet,
+    rows: list[MonthlyOrderRow],
+    db: Session,
+    include_images: bool,
+    storage_root: Path,
+    img_bufs: list[io.BytesIO],
+    font_cls: Any,
+    xl_image_cls: Any,
+) -> None:
     custom_cols = [c for c in _parse_json_list(sheet.custom_columns_json) if isinstance(c, dict)]
-
-    wb = Workbook()
-    ws = wb.active
-    ws.title = re.sub(r"[\[\]:*?/\\]", "-", sheet.title)[:31] or "Monthly Orders"
     ws.freeze_panes = "A2"
-
     headers = [
         "Model Number",
         *(["Model Image"] if include_images else []),
@@ -1871,9 +2917,8 @@ def export_monthly_sheet_excel(
     ]
     ws.append(headers)
     for cell in ws[1]:
-        cell.font = Font(bold=True)
+        cell.font = font_cls(bold=True)
 
-    storage_root = _get_storage_root()
     mids = list({r.model_id for r in rows if r.model_id})
     photo_by_mid: dict[int, Photo] = {}
     if include_images and mids:
@@ -1881,7 +2926,6 @@ def export_monthly_sheet_excel(
             if p.model_id not in photo_by_mid:
                 photo_by_mid[p.model_id] = p
 
-    img_bufs: list[io.BytesIO] = []
     for r_idx, row in enumerate(rows, start=2):
         extras = _parse_json_dict(row.extra_cols_json)
         vals = [
@@ -1912,7 +2956,7 @@ def export_monthly_sheet_excel(
                         th.save(buf, format="JPEG", quality=75)
                         buf.seek(0)
                         img_bufs.append(buf)
-                        xl_img = XLImage(buf)
+                        xl_img = xl_image_cls(buf)
                         xl_img.width = th.width
                         xl_img.height = th.height
                         ws.add_image(xl_img, f"B{r_idx}")
@@ -1923,6 +2967,66 @@ def export_monthly_sheet_excel(
     for col_i in range(1, len(headers) + 1):
         col_letter = ws.cell(row=1, column=col_i).column_letter
         ws.column_dimensions[col_letter].width = 16 if (include_images and col_i == 2) else 20
+
+
+@router.get("/monthly-sheets/{sheet_id}/export")
+def export_monthly_sheet_excel(
+    sheet_id: int,
+    include_images: bool = Query(True),
+    include_daily: bool = Query(True),
+    _actor: User = Depends(require_perm("reports:export")),
+    db: Session = Depends(get_db),
+) -> Response:
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.styles import Font
+
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    if sheet is None:
+        raise HTTPException(status_code=404, detail="Monthly sheet not found")
+
+    wb = Workbook()
+    storage_root = _get_storage_root()
+    img_bufs: list[io.BytesIO] = []
+    used_titles: set[str] = set()
+
+    def _safe_ws_title(raw: str) -> str:
+        base = re.sub(r"[\[\]:*?/\\]", "-", raw)[:31].strip() or "Sheet"
+        candidate = base
+        idx = 2
+        while candidate.lower() in used_titles:
+            suf = f"-{idx}"
+            candidate = f"{base[:31 - len(suf)]}{suf}"
+            idx += 1
+        used_titles.add(candidate.lower())
+        return candidate
+
+    ws = wb.active
+    ws.title = _safe_ws_title(sheet.title)
+    rows = (
+        db.query(MonthlyOrderRow)
+        .filter(MonthlyOrderRow.sheet_id == sheet_id)
+        .order_by(MonthlyOrderRow.row_order.asc(), MonthlyOrderRow.id.asc())
+        .all()
+    )
+    _write_sheet_to_worksheet(ws, sheet, rows, db, include_images, storage_root, img_bufs, Font, XLImage)
+
+    if include_daily and (getattr(sheet, "record_type", "monthly") or "monthly") == "monthly":
+        dailies = (
+            db.query(MonthlyOrderSheet)
+            .filter(MonthlyOrderSheet.parent_sheet_id == sheet.id, MonthlyOrderSheet.record_type == "daily")
+            .order_by(MonthlyOrderSheet.day.asc(), MonthlyOrderSheet.id.asc())
+            .all()
+        )
+        for d in dailies:
+            drows = (
+                db.query(MonthlyOrderRow)
+                .filter(MonthlyOrderRow.sheet_id == d.id)
+                .order_by(MonthlyOrderRow.row_order.asc(), MonthlyOrderRow.id.asc())
+                .all()
+            )
+            dws = wb.create_sheet(title=_safe_ws_title(d.title))
+            _write_sheet_to_worksheet(dws, d, drows, db, include_images, storage_root, img_bufs, Font, XLImage)
 
     out = io.BytesIO()
     wb.save(out)

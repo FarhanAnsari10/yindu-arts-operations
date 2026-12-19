@@ -239,6 +239,7 @@ export function normalizeApiModel(m) {
     qrId: m.qr_id,
     qrPayload: m.qr_payload,
     modelDate: (m.model_date || createdDate).slice(0, 10),
+    version: m.version ?? 1,
     createdAt: createdDate,
     createdAtFull: m.created_at || '',
     updatedAt: (m.updated_at || m.created_at || '').slice(0, 10),
@@ -936,6 +937,8 @@ export async function apiFetchMonthlySheetRows(sheetId, params = {}) {
     date_field: params.dateField,
     from: params.from,
     to: params.to,
+    sort_by: params.sortBy,
+    sort_dir: params.sortDir,
     limit: params.limit || 500,
     offset: params.offset || 0,
   })
@@ -981,9 +984,119 @@ export async function apiImportMonthlySheet(sheetId, file) {
   return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/import`, { method: 'POST', body: fd })
 }
 
-export async function apiDownloadMonthlySheetExport(sheetId, filename = 'monthly-order-status.xlsx', includeImages = true) {
+export async function apiDownloadMonthlySheetExport(sheetId, filename = 'monthly-order-status.xlsx', includeImages = true, includeDaily = true) {
   return downloadAuthenticatedFile(
-    `/api/monthly-sheets/${encodeURIComponent(sheetId)}/export?include_images=${includeImages ? 'true' : 'false'}`,
+    `/api/monthly-sheets/${encodeURIComponent(sheetId)}/export?include_images=${includeImages ? 'true' : 'false'}&include_daily=${includeDaily ? 'true' : 'false'}`,
     filename,
   )
+}
+
+export async function apiFetchMonthlyTree(year = '') {
+  return request(`/api/monthly-sheets/tree${buildQuery({ year })}`)
+}
+
+export async function apiEnsureDailySheet(date, title = '', inheritColumns = true) {
+  return request('/api/monthly-sheets/ensure-daily', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ date, title, inherit_columns: inheritColumns }),
+  })
+}
+
+export async function apiCreateDailyUnderMonth(sheetId, payload) {
+  return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/daily`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiFetchMonthlyOverview(sheetId) {
+  return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/overview`)
+}
+
+export async function apiSearchMonthlyAll(params = {}) {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    year: params.year,
+    month: params.month,
+    day: params.day,
+    record_type: params.recordType,
+    date_field: params.dateField,
+    from: params.from,
+    to: params.to,
+    limit: params.limit || 100,
+    offset: params.offset || 0,
+  })
+  const res = await request(`/api/monthly-sheets/search${qs}`)
+  return {
+    ...res,
+    items: (res.items || []).map((row) => ({
+      ...row,
+      image_url: row.image_url ? resolveMediaUrl(row.image_url) : '',
+    })),
+  }
+}
+
+export async function apiBulkDeleteMonthlyRows(sheetId, rowIds) {
+  return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/rows/bulk-delete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ row_ids: rowIds }),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Work Categories (Hierarchical Embroidery & Costing Categories)
+// ---------------------------------------------------------------------------
+
+export async function apiFetchWorkCategories(includeInactive = false) {
+  return request(`/api/work-categories${buildQuery({ include_inactive: includeInactive ? 'true' : undefined })}`)
+}
+
+export async function apiCreateWorkCategory(payload) {
+  return request('/api/work-categories', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiUpdateWorkCategory(id, payload) {
+  return request(`/api/work-categories/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiDeleteWorkCategory(id, hard = false) {
+  return request(`/api/work-categories/${encodeURIComponent(id)}${buildQuery({ hard: hard ? 'true' : undefined })}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function apiGetModelWorkCategories(modelNo) {
+  return request(`/api/models/${encodeURIComponent(modelNo)}/work-categories`)
+}
+
+export async function apiSaveModelWorkCategories(modelNo, items, syncToModel = false) {
+  return request(`/api/models/${encodeURIComponent(modelNo)}/work-categories`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items, sync_to_model: syncToModel }),
+  })
+}
+
+export async function apiFetchModelHistory(modelNo, limit = 50) {
+  return request(`/api/models/${encodeURIComponent(modelNo)}/history?limit=${limit}`)
+}
+
+export async function apiPhotoEmbedStatus() {
+  return request('/api/photos/embed-status')
+}
+
+export async function apiTriggerEmbedMissing(limit = 500) {
+  return request(`/api/photos/embed-missing?limit=${limit}`, { method: 'POST' })
 }

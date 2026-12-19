@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { AlertTriangle, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, X } from 'lucide-react'
+import { useNavigation } from '../lib/navigation.jsx'
 
 export const inputCls = 'inp'
 export const btnPrimary =
@@ -13,16 +14,34 @@ export const btnDanger =
 export const btnDangerSolid =
   'inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 text-[12.5px] font-semibold text-white shadow-sm transition duration-150 hover:bg-rose-700 active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-50'
 
-export function PageHeader({ eyebrow, title, sub, actions }) {
+export function PageHeader({ eyebrow, title, sub, actions, showBack = true, onBack, backLabel }) {
+  const nav = useNavigation()
+  const handleBack = onBack || nav.goBack
+  const shouldShowBack = showBack && (Boolean(onBack) || nav.canGoBack)
+  const resolvedLabel = backLabel || nav.previousLabel || 'Back'
   return (
     <div className="mb-5 flex flex-col gap-3.5 animate-in sm:mb-7 sm:flex-row sm:flex-wrap sm:items-end sm:justify-between sm:gap-4">
       <div className="min-w-0 flex-1">
-        {eyebrow && (
-          <div className="mb-2 inline-flex max-w-full flex-wrap items-center gap-2 rounded-full border border-orange-200/80 bg-orange-50/90 px-3 py-1 text-[10.5px] font-bold uppercase tracking-[0.14em] text-orange-700">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-500" aria-hidden="true" />
-            <span>{eyebrow}</span>
-          </div>
-        )}
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          {shouldShowBack && (
+            <button
+              type="button"
+              onClick={handleBack}
+              aria-label={`Back to ${resolvedLabel}`}
+              title={`Back to ${resolvedLabel}`}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 text-[11.5px] font-semibold text-slate-700 shadow-sm transition hover:border-orange-300 hover:bg-orange-50 hover:text-orange-700 active:scale-[0.98]"
+            >
+              <ArrowLeft size={13} aria-hidden="true" />
+              <span>{resolvedLabel}</span>
+            </button>
+          )}
+          {eyebrow && (
+            <div className="inline-flex max-w-full flex-wrap items-center gap-2 rounded-full border border-orange-200/80 bg-orange-50/90 px-3 py-1 text-[10.5px] font-bold uppercase tracking-[0.14em] text-orange-700">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-orange-500" aria-hidden="true" />
+              <span>{eyebrow}</span>
+            </div>
+          )}
+        </div>
         <h1 className="font-display text-[clamp(1.375rem,1.05rem+1.6vw,2rem)] leading-[1.15] tracking-[-0.03em] text-slate-900">
           {title}
         </h1>

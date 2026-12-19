@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowLeft,
   ArrowRight,
   BarChart3,
   Bell,
@@ -32,7 +33,8 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { Modal, btnGhost, btnPrimary } from './components/ui.jsx'
+import { ConfirmDialog, Modal, btnGhost, btnPrimary } from './components/ui.jsx'
+import { NavigationProvider, useDirtyRegistry } from './lib/navigation.jsx'
 import { usePwaInstall } from './lib/pwa.js'
 import { StoreProvider, useStore } from './lib/store.jsx'
 import Login from './pages/Login.jsx'
@@ -103,6 +105,9 @@ function Shell() {
   const [similarityQuery, setSimilarityQuery] = useState('')
   const [costingModelNo, setCostingModelNo] = useState('')
   const [dateSearchFilter, setDateSearchFilter] = useState(null)
+  const [historyStack, setHistoryStack] = useState([])
+  const [pendingNav, setPendingNav] = useState(null)
+  const { registerDirty, getDirtyLabel, clearDirty } = useDirtyRegistry()
   const searchRef = useRef(null)
   const searchBoxRef = useRef(null)
   const mobileSearchBoxRef = useRef(null)
@@ -117,7 +122,77 @@ function Shell() {
   const pendingAllocations = pendingList.length
   const backendOnline = backend?.status === 'online'
 
-  const go = (target, params = {}) => {
+  const PAGE_LABELS = useMemo(() => ({
+    dashboard: 'Overview',
+    catalogue: 'Model Library',
+    'add-model': 'Add New Model',
+    'model-detail': 'Model Details',
+    similarity: 'AI Visual Search',
+    costing: 'Costing Calculator',
+    qr: 'QR Labels',
+    'qr-scan': 'QR Scanner',
+    excel: 'Excel Manager',
+    'date-search': 'Search & Export',
+    orders: 'Orders',
+    dispatch: 'Dispatch',
+    calendar: 'Dispatch Calendar',
+    allocations: 'Material Management',
+    reports: 'Reports & Logs',
+    users: 'Users & Permissions',
+    security: 'Security & 2FA',
+    settings: 'Settings',
+  }), [])
+
+  const snapshotView = () => ({
+    page,
+    orderTab,
+    detailModelNo,
+    detailModel,
+    detailEdit,
+    similarityFrom,
+    similarityQuery,
+    costingModelNo,
+    dateSearchFilter,
+  })
+
+  const labelForSnapshot = (snap) => {
+    if (!snap) return 'Overview'
+    if (snap.page === 'orders') {
+      if (snap.orderTab === 'dispatch') return 'Dispatch'
+      if (snap.orderTab === 'calendar') return 'Dispatch Calendar'
+      return 'Orders'
+    }
+    if (snap.page === 'model-detail' && snap.detailModelNo) return snap.detailModelNo
+    return PAGE_LABELS[snap.page] || 'Previous'
+  }
+
+  const restoreSnapshot = (snap) => {
+    setPage(snap.page || 'dashboard')
+    setOrderTab(snap.orderTab || 'orders')
+    setDetailModelNo(snap.detailModelNo || '')
+    setDetailModel(snap.detailModel || null)
+    setDetailEdit(Boolean(snap.detailEdit))
+    setSimilarityFrom(snap.similarityFrom || '')
+    setSimilarityQuery(snap.similarityQuery || '')
+    setCostingModelNo(snap.costingModelNo || '')
+    setDateSearchFilter(snap.dateSearchFilter || null)
+    setMenuOpen(false)
+    setUserMenu(false)
+    setHeaderUserMenu(false)
+    setNotifOpen(false)
+    setSearchOpen(false)
+    setMobileSearchOpen(false)
+    window.scrollTo({ top: 0, behavior: 'instant' })
+  }
+
+  const applyGo = (target, params = {}, skipHistory = false) => {
+    if (!skipHistory) {
+      const cur = snapshotView()
+      setHistoryStack((prev) => [...prev.slice(-30), cur])
+      try {
+        window.history.pushState({ yinduSnap: true, idx: Date.now() }, '', window.location.href)
+      } catch { /* ignore history restrictions */ }
+    }
     const requestedModelNo = target === 'costing' ? params.openModelNo : (params.openModelNo ?? params.modelNo)
     if (requestedModelNo !== undefined && requestedModelNo !== null && requestedModelNo !== '') {
       setDetailModelNo(String(requestedModelNo))
@@ -160,6 +235,70 @@ function Shell() {
     setMobileSearchOpen(false)
     window.scrollTo({ top: 0, behavior: 'instant' })
   }
+
+  const runWithDirtyCheck = (label, actionFn, force = false) => {
+    const dirtyLabel = getDirtyLabel()
+    if (!force && dirtyLabel) {
+      setPendingNav({ label: dirtyLabel, run: actionFn })
+      return
+    }
+    clearDirty()
+    actionFn()
+  }
+
+  const go = (target, params = {}) => {
+    const requestedModelNo = target === 'costing' ? params.openModelNo : (params.openModelNo ?? params.modelNo)
+    const isSamePage =
+      !requestedModelNo &&
+      target === page &&
+      !(target === 'orders' && params.tab && params.tab !== orderTab) &&
+      !(target === 'dispatch' && orderTab !== 'dispatch') &&
+      !(target === 'calendar' && orderTab !== 'calendar')
+    if (params.skipGuard || isSamePage) {
+      applyGo(target, params, Boolean(params.skipHistory || isSamePage))
+      return
+    }
+    runWithDirtyCheck('', () => applyGo(target, params, Boolean(params.skipHistory)))
+  }
+
+  const goBack = () => {
+    runWithDirtyCheck('', () => {
+      setHistoryStack((prev) => {
+        if (prev.length > 0) {
+          const next = prev.slice(0, -1)
+          const targetSnap = prev[prev.length - 1]
+          restoreSnapshot(targetSnap)
+          return next
+        }
+        // Sensible fallback when user landed via deep link
+        if (page === 'model-detail' || page === 'add-model') {
+          applyGo('catalogue', {}, true)
+        } else if (page !== 'dashboard') {
+          applyGo('dashboard', {}, true)
+        }
+        return prev
+      })
+    })
+  }
+
+  const previousSnap = historyStack.length > 0 ? historyStack[historyStack.length - 1] : null
+  const canGoBack = historyStack.length > 0 || page !== 'dashboard'
+  const previousLabel = previousSnap
+    ? labelForSnapshot(previousSnap)
+    : page === 'model-detail' || page === 'add-model'
+      ? 'Model Library'
+      : 'Overview'
+
+  // Handle browser/phone hardware back button
+  useEffect(() => {
+    const onPopState = () => {
+      if (historyStack.length > 0) {
+        goBack()
+      }
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Lock background scroll only while mobile drawer is open and user is signed in
   useEffect(() => {
@@ -470,7 +609,19 @@ function Shell() {
     </div>
   )
 
+  const navContextValue = useMemo(
+    () => ({
+      goBack,
+      canGoBack,
+      previousLabel,
+      registerDirty,
+      confirmLeave: (fn) => runWithDirtyCheck('', fn),
+    }),
+    [canGoBack, previousLabel, registerDirty], // eslint-disable-line react-hooks/exhaustive-deps
+  )
+
   return (
+    <NavigationProvider value={navContextValue}>
     <div className="app-shell min-h-dvh overflow-x-clip bg-[var(--bg-canvas)] text-slate-900">
       <a href="#main-content" className="skip-link">
         Skip to main content
@@ -698,6 +849,19 @@ function Shell() {
             >
               {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
             </button>
+
+            {canGoBack && (
+              <button
+                type="button"
+                onClick={goBack}
+                aria-label={`Go back to ${previousLabel}`}
+                title={`Back to ${previousLabel}`}
+                className="flex h-9 shrink-0 items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 text-[12px] font-semibold text-slate-700 shadow-sm transition hover:border-orange-300 hover:bg-orange-50 hover:text-orange-700"
+              >
+                <ArrowLeft size={15} aria-hidden="true" />
+                <span className="hidden sm:inline">Back</span>
+              </button>
+            )}
 
             <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-2 text-[12px] text-slate-500 sm:flex">
               <button type="button" onClick={() => go('dashboard')} className="shrink-0 font-medium transition hover:text-slate-900">
@@ -1162,6 +1326,23 @@ function Shell() {
         </Modal>
       )}
 
+      {pendingNav && (
+        <ConfirmDialog
+          title="Discard unsaved changes?"
+          message={`You have unsaved changes in ${pendingNav.label || 'this form'}. If you leave now, those changes will be lost.`}
+          confirmLabel="Discard & Go Back"
+          cancelLabel="Keep Editing"
+          danger
+          onConfirm={() => {
+            const run = pendingNav.run
+            setPendingNav(null)
+            clearDirty()
+            run?.()
+          }}
+          onClose={() => setPendingNav(null)}
+        />
+      )}
+
       {toast && (
         <div
           role="status"
@@ -1183,6 +1364,7 @@ function Shell() {
         </div>
       )}
     </div>
+    </NavigationProvider>
   )
 }
 
