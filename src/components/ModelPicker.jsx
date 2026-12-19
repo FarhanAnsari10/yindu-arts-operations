@@ -463,7 +463,9 @@ export function ModelSelector({
   const [suggestions, setSuggestions] = useState([])
   const [loadingSug, setLoadingSug] = useState(false)
   const [loadingCtx, setLoadingCtx] = useState(false)
+  const [searchDoneQuery, setSearchDoneQuery] = useState('')
   const wrapRef = useRef(null)
+  const reqSeqRef = useRef(0)
   const isOnline = backend?.status === 'online'
 
   useEffect(() => {
@@ -476,28 +478,49 @@ export function ModelSelector({
 
   useEffect(() => {
     if (!open) return
-    let alive = true
+    const q = String(value || '').trim()
+    const localHits = filterLocal(db.models, q)
+    setSuggestions(localHits)
+    if (!isOnline) {
+      setLoadingSug(false)
+      setSearchDoneQuery(q)
+      return
+    }
+    const seq = ++reqSeqRef.current
+    const controller = new AbortController()
     const timer = setTimeout(async () => {
-      const q = String(value || '').trim()
-      if (isOnline) {
-        setLoadingSug(true)
-        try {
-          const res = await apiFetchModelsPage({ q: q || undefined, limit: 10, offset: 0 })
-          if (alive) setSuggestions(res.items || [])
-        } catch {
-          if (alive) setSuggestions(filterLocal(db.models, q))
-        } finally {
-          if (alive) setLoadingSug(false)
+      setLoadingSug(true)
+      try {
+        const res = await apiFetchModelsPage({ q: q || undefined, limit: 12, offset: 0, signal: controller.signal })
+        if (seq === reqSeqRef.current) {
+          setSuggestions(res.items || [])
+          setSearchDoneQuery(q)
         }
-      } else {
-        setSuggestions(filterLocal(db.models, q))
+      } catch (err) {
+        if (err?.name === 'AbortError') return
+        if (seq === reqSeqRef.current) {
+          setSuggestions(localHits)
+          setSearchDoneQuery(q)
+        }
+      } finally {
+        if (seq === reqSeqRef.current) setLoadingSug(false)
       }
-    }, 150)
+    }, 220)
     return () => {
-      alive = false
       clearTimeout(timer)
+      controller.abort()
     }
   }, [open, value, isOnline, db.models])
+
+  const trimmedQuery = String(value || '').trim()
+  const onlyPartialMatch =
+    Boolean(trimmedQuery) &&
+    suggestions.length > 0 &&
+    !loadingSug &&
+    searchDoneQuery === trimmedQuery &&
+    !suggestions.some((m) => String(m.modelNo || '').toLowerCase() === trimmedQuery.toLowerCase()) &&
+    !suggestions.some((m) => String(m.modelNo || '').toLowerCase().startsWith(trimmedQuery.toLowerCase())) &&
+    /^[a-z0-9._-]+$/i.test(trimmedQuery)
 
   const localContextFallback = useMemo(
     () => (m) => ({
@@ -517,19 +540,19 @@ export function ModelSelector({
     onSelectModel?.(model)
     setOpen(false)
     if (onSelectContext) {
+      // Populate immediately so the form responds with zero perceived latency.
+      const baseCtx = localContextFallback(model)
+      onSelectContext(baseCtx)
       if (isOnline) {
         setLoadingCtx(true)
         try {
           const ctx = await apiGetModelContext(model.modelNo)
           onSelectContext(ctx)
-        } catch (err) {
-          onSelectContext(localContextFallback(model))
-          showToast(err?.message || `Selected ${model.modelNo}`)
+        } catch {
+          // Keep the immediate local context if enrichment fails.
         } finally {
           setLoadingCtx(false)
         }
-      } else {
-        onSelectContext(localContextFallback(model))
       }
     }
   }
@@ -574,40 +597,52 @@ export function ModelSelector({
 
       {open && !disabled && (
         <div className="absolute left-0 right-0 top-full z-40 mt-1 max-h-64 overflow-y-auto rounded-2xl border border-slate-200 bg-white p-1.5 shadow-lift">
-          {loadingSug ? (
+          {loadingSug && suggestions.length === 0 ? (
             <div className="flex items-center justify-center py-4 text-[12px] text-slate-500">
               <Loader2 size={14} className="mr-1.5 animate-spin text-orange-600" /> Searching models…
             </div>
           ) : suggestions.length === 0 ? (
             <div className="px-3 py-3 text-center text-[11.5px] text-slate-500">
-              No matching model in library. Click <strong>AI Photo</strong> to match visually.
+              No model matching <strong>{trimmedQuery || 'query'}</strong> found in catalogue. Click <strong>AI Photo</strong> to match visually.
             </div>
           ) : (
-            suggestions.map((m) => (
-              <button
-                key={m.id || m.modelNo}
-                type="button"
-                onClick={() => handlePick(m)}
-                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-orange-50"
-              >
-                <img
-                  src={m.thumbPhotos?.[0] || m.photos?.[0]}
-                  alt=""
-                  loading="lazy"
-                  className="h-9 w-11 shrink-0 rounded-lg bg-slate-50 object-contain ring-1 ring-slate-200"
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[11.5px] font-bold text-orange-600">{m.modelNo}</span>
-                    <span className="font-mono text-[11px] font-semibold text-slate-700">{fmtINR(m.cost)}</span>
-                  </div>
-                  <div className="truncate text-[12px] font-semibold text-slate-900">{m.name}</div>
-                  <div className="truncate text-[10.5px] text-slate-500">
-                    {m.category} {m.maker ? `· ${m.maker}` : ''}
-                  </div>
+            <>
+              {loadingSug && (
+                <div className="flex items-center gap-1.5 px-2.5 py-1 text-[10.5px] font-medium text-slate-500">
+                  <Loader2 size={11} className="animate-spin text-orange-600" /> Updating results…
                 </div>
-              </button>
-            ))
+              )}
+              {onlyPartialMatch && (
+                <div className="mb-1 rounded-xl border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800">
+                  No exact model <strong>{trimmedQuery}</strong> in catalogue — showing closest partial match{suggestions.length > 1 ? 'es' : ''}.
+                </div>
+              )}
+              {suggestions.map((m) => (
+                <button
+                  key={m.id || m.modelNo}
+                  type="button"
+                  onClick={() => handlePick(m)}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-orange-50"
+                >
+                  <img
+                    src={m.thumbPhotos?.[0] || m.photos?.[0]}
+                    alt=""
+                    loading="lazy"
+                    className="h-9 w-11 shrink-0 rounded-lg bg-slate-50 object-contain ring-1 ring-slate-200"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[11.5px] font-bold text-orange-600">{m.modelNo}</span>
+                      <span className="font-mono text-[11px] font-semibold text-slate-700">{fmtINR(m.cost)}</span>
+                    </div>
+                    <div className="truncate text-[12px] font-semibold text-slate-900">{m.name}</div>
+                    <div className="truncate text-[10.5px] text-slate-500">
+                      {m.category} {m.maker ? `· ${m.maker}` : ''}
+                    </div>
+                  </div>
+                </button>
+              ))}
+            </>
           )}
         </div>
       )}
@@ -623,10 +658,29 @@ export function ModelSelector({
   )
 }
 
+function naturalCompareModelNo(a, b) {
+  const sa = String(a || '')
+  const sb = String(b || '')
+  if (sa.length !== sb.length) return sa.length - sb.length
+  return sa.localeCompare(sb, undefined, { sensitivity: 'base' })
+}
+
 function filterLocal(models, q) {
   const clean = (q || '').trim().toLowerCase()
-  if (!clean) return models.slice(0, 10)
-  return models
-    .filter((m) => `${m.modelNo} ${m.name} ${m.category} ${m.maker}`.toLowerCase().includes(clean))
-    .slice(0, 10)
+  if (!clean) return [...models].sort((a, b) => naturalCompareModelNo(a.modelNo, b.modelNo)).slice(0, 12)
+  const ranked = []
+  for (const m of models) {
+    const no = String(m.modelNo || '').toLowerCase()
+    const hay = `${no} ${m.name || ''} ${m.category || ''} ${m.maker || ''}`.toLowerCase()
+    if (!hay.includes(clean)) continue
+    let rank = 3
+    if (no === clean) rank = 0
+    else if (no.startsWith(clean)) rank = 1
+    else if (no.includes(clean)) rank = 2
+    ranked.push({ m, rank })
+  }
+  return ranked
+    .sort((a, b) => a.rank - b.rank || naturalCompareModelNo(a.m.modelNo, b.m.modelNo))
+    .map((x) => x.m)
+    .slice(0, 12)
 }

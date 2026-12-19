@@ -64,6 +64,7 @@ async function request(path, opts = {}) {
       }
       break
     } catch (err) {
+      if (err?.name === 'AbortError') throw err
       if (attempt < retryDelays.length && canRetryNetwork) {
         await new Promise((r) => setTimeout(r, retryDelays[attempt]))
         continue
@@ -263,7 +264,7 @@ export async function apiFetchModelsPage(params = {}) {
     limit: params.limit ?? 48,
     offset: params.offset ?? 0,
   })
-  const page = await request(`/api/models${qs}`)
+  const page = await request(`/api/models${qs}`, params.signal ? { signal: params.signal } : {})
   return {
     items: (page.items || []).map(normalizeApiModel),
     total: page.total || 0,

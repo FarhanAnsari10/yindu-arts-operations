@@ -512,7 +512,7 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
                         <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-slate-600">
                           <span>{fmtDate(o.orderDate)}</span>
                           <span className="font-mono tabular-nums">
-                            {dispatchedQty(o.id, db.dispatches)} / {o.requiredQty} pcs
+                            {dispatchedQty(o.id, db.dispatches)} / {o.requiredQty} {o.unit || 'pcs'}
                           </span>
                         </div>
                       </div>
@@ -536,8 +536,8 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
                             <td className="font-mono text-[11.5px] font-semibold text-orange-600">{o.id}</td>
                             <td className="font-medium">{o.customer || '—'}</td>
                             <td className="whitespace-nowrap text-slate-600">{fmtDate(o.orderDate)}</td>
-                            <td className="font-mono tabular-nums">{o.requiredQty}</td>
-                            <td className="font-mono font-semibold text-emerald-600 tabular-nums">{dispatchedQty(o.id, db.dispatches)}</td>
+                            <td className="font-mono tabular-nums">{o.requiredQty} {o.unit || 'pcs'}</td>
+                            <td className="font-mono font-semibold text-emerald-600 tabular-nums">{dispatchedQty(o.id, db.dispatches)} {o.unit || 'pcs'}</td>
                             <td>
                               <Badge tone={statusTone(orderStatus(o, db.dispatches))} dot>
                                 {orderStatus(o, db.dispatches)}

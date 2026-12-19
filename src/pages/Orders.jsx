@@ -1,32 +1,62 @@
-import { useMemo, useState } from 'react'
-import { CalendarDays, Download, PackageCheck, Plus, RotateCcw, Search, Shirt, Trash2, Truck, X } from 'lucide-react'
+import { useMemo, useRef, useState } from 'react'
+import { CalendarDays, Download, Loader2, PackageCheck, Pencil, Plus, RotateCcw, Search, Shirt, Trash2, Truck, X } from 'lucide-react'
 import { exportRowsToExcel } from '../lib/excel.js'
 import DispatchCalendar from './DispatchCalendar.jsx'
-import { dispatchedQty, fmtDate, fmtINR, orderStatus, todayISO, useStore } from '../lib/store.jsx'
+import { ORDER_UNITS, dispatchedQty, fmtDate, fmtINR, orderStatus, orderUnit, todayISO, useStore } from '../lib/store.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls, statusTone } from '../components/ui.jsx'
 
 const ORDER_STATUSES = ['All', 'Pending', 'Partially dispatched', 'Completed']
 
+const UNIT_LABELS = {
+  pcs: 'Pieces (pcs)',
+  pairs: 'Pairs',
+  meters: 'Meters',
+  sets: 'Sets',
+}
+
+const emptyOrderForm = () => ({
+  modelNo: '',
+  item: '',
+  customer: '',
+  location: '',
+  requiredQty: '',
+  unit: 'pcs',
+  orderDate: todayISO(),
+  dispatchDate: '',
+  deliveryDate: '',
+  notes: '',
+})
+
+function parsePositiveQty(raw) {
+  const cleaned = String(raw ?? '').replace(/,/g, '').trim()
+  if (!cleaned || !/^\d+(\.\d+)?$/.test(cleaned)) return NaN
+  const n = Number(cleaned)
+  return Number.isFinite(n) && n > 0 ? n : NaN
+}
+
+function fmtQty(value, unit = 'pcs') {
+  const n = Number(value || 0)
+  const formatted = Number.isInteger(n) ? n.toLocaleString('en-IN') : n.toLocaleString('en-IN', { maximumFractionDigits: 4 })
+  return `${formatted} ${unit || 'pcs'}`
+}
+
 export default function Orders({ tab, setTab, go }) {
-  const { db, addOrder, deleteOrder, addDispatch, can, currentUser, showToast } = useStore()
+  const { db, addOrder, updateOrder, deleteOrder, addDispatch, can, currentUser, showToast } = useStore()
   const [showOrder, setShowOrder] = useState(false)
+  const [editingOrderId, setEditingOrderId] = useState('')
   const [dispatchFor, setDispatchFor] = useState(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState('')
   const [dForm, setDForm] = useState({ orderId: '', qty: '', date: todayISO(), note: '' })
   const [dError, setDError] = useState('')
-  const [oForm, setOForm] = useState({
-    modelNo: '',
-    item: '',
-    customer: '',
-    location: '',
-    requiredQty: '',
-    orderDate: todayISO(),
-    dispatchDate: '',
-    deliveryDate: '',
-    notes: '',
-  })
+  const [oForm, setOForm] = useState(emptyOrderForm)
+  const [oError, setOError] = useState('')
   const [oModelPreview, setOModelPreview] = useState(null)
+  const [submittingOrder, setSubmittingOrder] = useState(false)
+  const [submittingDispatch, setSubmittingDispatch] = useState(false)
+  const orderLockRef = useRef(false)
+  const dispatchLockRef = useRef(false)
+  const autoFilledItemRef = useRef('')
   const [filterOrder, setFilterOrder] = useState('All')
   const [orderSearch, setOrderSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState('All')
@@ -37,23 +67,28 @@ export default function Orders({ tab, setTab, go }) {
       db.orders
         .map((o) => {
           const done = dispatchedQty(o.id, db.dispatches)
+          const unit = orderUnit(o)
           return {
             ...o,
+            unit,
             done,
-            pending: Math.max(0, Number(o.requiredQty) - done),
+            pending: Math.max(0, Number((Number(o.requiredQty) - done).toFixed(4))),
             status: orderStatus(o, db.dispatches),
             model: db.models.find((m) => m.modelNo === o.modelNo),
           }
         })
-        .sort((a, b) => b.orderDate.localeCompare(a.orderDate)),
+        .sort((a, b) => (b.orderDate || '').localeCompare(a.orderDate || '')),
     [db],
   )
+
+  const hasMixedUnits = useMemo(() => new Set(enriched.map((o) => o.unit)).size > 1, [enriched])
+  const commonUnit = useMemo(() => (hasMixedUnits ? 'units' : enriched[0]?.unit || 'pcs'), [enriched, hasMixedUnits])
 
   const filteredOrders = useMemo(() => {
     const q = orderSearch.trim().toLowerCase()
     return enriched.filter((o) => {
       if (statusFilter !== 'All' && o.status !== statusFilter) return false
-      if (q && !`${o.id} ${o.modelNo} ${o.item || ''} ${o.customer || ''} ${o.location || ''} ${o.notes || ''}`.toLowerCase().includes(q)) {
+      if (q && !`${o.id} ${o.modelNo} ${o.item || ''} ${o.customer || ''} ${o.location || ''} ${o.notes || ''} ${o.unit}`.toLowerCase().includes(q)) {
         return false
       }
       return true
@@ -70,6 +105,48 @@ export default function Orders({ tab, setTab, go }) {
     [enriched],
   )
 
+  const editingOrder = useMemo(
+    () => (editingOrderId ? enriched.find((o) => o.id === editingOrderId) || null : null),
+    [editingOrderId, enriched],
+  )
+
+  const openCreateOrder = () => {
+    setEditingOrderId('')
+    setOForm(emptyOrderForm())
+    setOError('')
+    setOModelPreview(null)
+    autoFilledItemRef.current = ''
+    setShowOrder(true)
+  }
+
+  const openEditOrder = (order) => {
+    if (!order) return
+    setEditingOrderId(order.id)
+    setOForm({
+      modelNo: order.modelNo || '',
+      item: order.item || '',
+      customer: order.customer || '',
+      location: order.location || '',
+      requiredQty: order.requiredQty != null ? String(order.requiredQty) : '',
+      unit: order.unit || 'pcs',
+      orderDate: order.orderDate || todayISO(),
+      dispatchDate: order.dispatchDate || '',
+      deliveryDate: order.deliveryDate || '',
+      notes: order.notes || '',
+    })
+    setOError('')
+    setOModelPreview(order.model ? { model: order.model } : null)
+    autoFilledItemRef.current = order.item || ''
+    setShowOrder(true)
+  }
+
+  const closeOrderModal = () => {
+    if (submittingOrder) return
+    setShowOrder(false)
+    setEditingOrderId('')
+    setOError('')
+  }
+
   const openDispatch = (orderId = '') => {
     const o = enriched.find((x) => x.id === orderId)
     setDForm({ orderId, qty: '', date: todayISO(), note: '' })
@@ -79,31 +156,76 @@ export default function Orders({ tab, setTab, go }) {
 
   const submitDispatch = async (e) => {
     e.preventDefault()
-    const err = await addDispatch(dForm.orderId, dForm.qty, dForm.date, dForm.note)
-    if (err) setDError(err)
-    else setDispatchFor(null)
+    if (dispatchLockRef.current) return
+    if (!dForm.orderId) {
+      setDError('Select an order first.')
+      return
+    }
+    const qtyVal = parsePositiveQty(dForm.qty)
+    if (!Number.isFinite(qtyVal)) {
+      setDError('Enter a valid quantity greater than zero.')
+      return
+    }
+    dispatchLockRef.current = true
+    setSubmittingDispatch(true)
+    setDError('')
+    try {
+      const err = await addDispatch(dForm.orderId, qtyVal, dForm.date || todayISO(), dForm.note)
+      if (err) setDError(err)
+      else setDispatchFor(null)
+    } finally {
+      dispatchLockRef.current = false
+      setSubmittingDispatch(false)
+    }
   }
 
   const submitOrder = async (e) => {
     e.preventDefault()
-    if (!oForm.modelNo.trim() || !(Number(oForm.requiredQty) > 0)) return
+    if (orderLockRef.current) return
+    const modelNo = oForm.modelNo.trim()
+    if (!modelNo) {
+      setOError('Select or enter a model number.')
+      return
+    }
+    const qtyVal = parsePositiveQty(oForm.requiredQty)
+    if (!Number.isFinite(qtyVal)) {
+      setOError('Enter a valid positive number for Required quantity.')
+      return
+    }
+    if (editingOrder && qtyVal + 1e-6 < editingOrder.done) {
+      setOError(`Required quantity cannot be less than already dispatched (${fmtQty(editingOrder.done, oForm.unit)}).`)
+      return
+    }
+    const payload = {
+      ...oForm,
+      modelNo,
+      requiredQty: qtyVal,
+      unit: oForm.unit || 'pcs',
+      orderDate: oForm.orderDate || todayISO(),
+      dispatchDate: oForm.dispatchDate || '',
+      deliveryDate: oForm.deliveryDate || '',
+    }
+    orderLockRef.current = true
+    setSubmittingOrder(true)
+    setOError('')
     try {
-      await addOrder(oForm)
+      if (editingOrderId) {
+        await updateOrder(editingOrderId, payload)
+      } else {
+        await addOrder(payload)
+      }
       setShowOrder(false)
-      setOForm({
-        modelNo: '',
-        item: '',
-        customer: '',
-        location: '',
-        requiredQty: '',
-        orderDate: todayISO(),
-        dispatchDate: '',
-        deliveryDate: '',
-        notes: '',
-      })
+      setEditingOrderId('')
+      setOForm(emptyOrderForm())
       setOModelPreview(null)
+      autoFilledItemRef.current = ''
     } catch (err) {
-      showToast(err?.message || 'Could not create order.')
+      const msg = err?.message || (editingOrderId ? 'Could not update order.' : 'Could not create order.')
+      setOError(msg)
+      showToast(msg)
+    } finally {
+      orderLockRef.current = false
+      setSubmittingOrder(false)
     }
   }
 
@@ -114,7 +236,7 @@ export default function Orders({ tab, setTab, go }) {
       db.dispatches
         .filter((d) => filterOrder === 'All' || d.orderId === filterOrder)
         .map((d) => ({ ...d, order: db.orders.find((o) => o.id === d.orderId) }))
-        .sort((a, b) => b.date.localeCompare(a.date)),
+        .sort((a, b) => (b.date || '').localeCompare(a.date || '')),
     [db, filterOrder],
   )
 
@@ -127,6 +249,7 @@ export default function Orders({ tab, setTab, go }) {
           'Model No': d.order?.modelNo || '',
           Item: d.order?.item || '',
           Qty: d.qty,
+          Unit: orderUnit(d.order),
           'Recorded By': d.by || '',
           Note: d.note || '',
         })),
@@ -142,10 +265,13 @@ export default function Orders({ tab, setTab, go }) {
           Customer: o.customer,
           Location: o.location,
           'Order Date': o.orderDate,
+          'Delivery Date': o.deliveryDate || '',
           Required: o.requiredQty,
+          Unit: o.unit,
           Dispatched: o.done,
           Pending: o.pending,
           Status: o.status,
+          Notes: o.notes || '',
         })),
         'Orders',
         'yindu-orders.xlsx',
@@ -158,7 +284,7 @@ export default function Orders({ tab, setTab, go }) {
       <PageHeader
         eyebrow="Production · Material Dispatch"
         title={tab === 'calendar' ? 'Dispatch Calendar' : tab === 'dispatch' ? 'Dispatch register' : 'Orders & Material Dispatches'}
-        sub="Required quantities vs dispatched quantities are tracked live — status turns Completed automatically when all pieces are dispatched."
+        sub="Required vs dispatched quantities are tracked live across pcs, pairs, meters, and sets — click Edit to update details or add the delivery date later, and click Dispatch to record sent quantities."
         actions={
           <>
             <button type="button" className={btnGhost} onClick={exportFiltered}>
@@ -170,7 +296,7 @@ export default function Orders({ tab, setTab, go }) {
               </button>
             )}
             {writable && (
-              <button type="button" className={btnPrimary} onClick={() => setShowOrder(true)}>
+              <button type="button" className={btnPrimary} onClick={openCreateOrder}>
                 <Plus size={15} /> Create Order
               </button>
             )}
@@ -202,9 +328,30 @@ export default function Orders({ tab, setTab, go }) {
       </div>
 
       <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
-        <StatCard label="Required quantity" value={totals.required.toLocaleString('en-IN')} hint="Pieces across all orders" icon={Shirt} accent="clay" index={1} />
-        <StatCard label="Dispatched" value={totals.done.toLocaleString('en-IN')} hint={`${db.dispatches.length} dispatch record(s)`} icon={Truck} accent="sage" index={2} />
-        <StatCard label="Pending quantity" value={totals.pending.toLocaleString('en-IN')} hint="Remaining to dispatch" icon={PackageCheck} accent="gold" index={3} />
+        <StatCard
+          label="Required quantity"
+          value={totals.required.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+          hint={hasMixedUnits ? 'Combined across mixed units' : `Total ${commonUnit} across all orders`}
+          icon={Shirt}
+          accent="clay"
+          index={1}
+        />
+        <StatCard
+          label="Dispatched"
+          value={totals.done.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+          hint={`${db.dispatches.length} dispatch record(s)`}
+          icon={Truck}
+          accent="sage"
+          index={2}
+        />
+        <StatCard
+          label="Pending quantity"
+          value={totals.pending.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+          hint={hasMixedUnits ? 'Remaining across mixed units' : `Remaining ${commonUnit} to dispatch`}
+          icon={PackageCheck}
+          accent="gold"
+          index={3}
+        />
         <StatCard label="Completed orders" value={`${totals.completed} / ${enriched.length}`} hint={currentUser ? `Signed in as ${currentUser.name}` : ''} icon={PackageCheck} accent="blue" index={4} />
       </section>
 
@@ -248,6 +395,20 @@ export default function Orders({ tab, setTab, go }) {
               </div>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-5 py-2.5 text-[11.5px] text-slate-600 sm:px-6">
+              <span>
+                <strong className="font-semibold text-slate-800">Required</strong> = ordered qty ·{' '}
+                <strong className="font-semibold text-emerald-700">Dispatched</strong> = sent so far ·{' '}
+                <strong className="font-semibold text-amber-700">Pending</strong> = remaining
+              </span>
+              {writable && (
+                <span>
+                  Click <strong className="font-semibold text-slate-800">Edit</strong> to update details/delivery date, or{' '}
+                  <strong className="font-semibold text-orange-700">Dispatch</strong> to record sent qty.
+                </span>
+              )}
+            </div>
+
             {filteredOrders.length ? (
               <>
                 <div className="divide-y divide-slate-200 md:hidden">
@@ -268,7 +429,9 @@ export default function Orders({ tab, setTab, go }) {
                               <div className="font-mono text-[11px] font-bold text-orange-600">{o.id} · {o.modelNo}</div>
                               <div className="truncate text-[13px] font-semibold text-slate-900">{o.customer || o.item || '—'}</div>
                               <div className="truncate text-[11px] text-slate-500">
-                                {fmtDate(o.orderDate)}{o.location ? ` · ${o.location}` : ''}
+                                {fmtDate(o.orderDate)}
+                                {o.deliveryDate ? ` · Due ${fmtDate(o.deliveryDate)}` : ' · Delivery TBD'}
+                                {o.location ? ` · ${o.location}` : ''}
                               </div>
                             </div>
                           </div>
@@ -277,9 +440,9 @@ export default function Orders({ tab, setTab, go }) {
 
                         <div className="mt-3 flex items-center justify-between gap-2 text-[11.5px]">
                           <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono tabular-nums">
-                            <span>Req: <strong>{o.requiredQty}</strong></span>
-                            <span className="text-emerald-700">Sent: <strong>{o.done}</strong></span>
-                            <span className="text-amber-700">Pend: <strong>{o.pending}</strong></span>
+                            <span>Req: <strong>{fmtQty(o.requiredQty, o.unit)}</strong></span>
+                            <span className="text-emerald-700">Sent: <strong>{fmtQty(o.done, o.unit)}</strong></span>
+                            <span className="text-amber-700">Pend: <strong>{fmtQty(o.pending, o.unit)}</strong></span>
                           </div>
                           <span className="font-mono text-[11px] font-bold text-slate-600 tabular-nums">{pct}%</span>
                         </div>
@@ -296,8 +459,17 @@ export default function Orders({ tab, setTab, go }) {
                               Model
                             </button>
                           )}
+                          {writable && (
+                            <button type="button" className={btnSmall} onClick={() => openEditOrder(o)}>
+                              <Pencil size={12} /> Edit
+                            </button>
+                          )}
                           {writable && o.pending > 0 && (
-                            <button type="button" className={btnSmall} onClick={() => openDispatch(o.id)}>
+                            <button
+                              type="button"
+                              className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-orange-200 bg-orange-50 px-2.5 text-[11.5px] font-semibold text-orange-700 transition hover:bg-orange-100"
+                              onClick={() => openDispatch(o.id)}
+                            >
                               <Truck size={12} /> Dispatch
                             </button>
                           )}
@@ -323,20 +495,20 @@ export default function Orders({ tab, setTab, go }) {
                       <th scope="col">Order</th>
                       <th scope="col">Model</th>
                       <th scope="col">Customer</th>
-                      <th scope="col">Order date</th>
+                      <th scope="col">Dates</th>
                       <th scope="col">Required</th>
                       <th scope="col">Dispatched</th>
                       <th scope="col">Pending</th>
-                      <th scope="col" className="min-w-[160px]">Progress</th>
+                      <th scope="col" className="min-w-[140px]">Progress</th>
                       <th scope="col">Status</th>
-                      <th scope="col" className="!text-right">Action</th>
+                      <th scope="col" className="sticky right-0 z-10 bg-slate-50 !text-right shadow-[-8px_0_12px_-10px_rgba(15,23,42,0.12)]">Action</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredOrders.map((o) => {
                       const pct = o.requiredQty ? Math.round((o.done / o.requiredQty) * 100) : 0
                       return (
-                        <tr key={o.id}>
+                        <tr key={o.id} className="group">
                           <td>
                             <span className="font-mono text-[11.5px] font-bold text-orange-600">{o.id}</span>
                             {o.notes && <span className="mt-0.5 block max-w-[160px] truncate text-[11px] text-slate-500">{o.notes}</span>}
@@ -360,13 +532,18 @@ export default function Orders({ tab, setTab, go }) {
                             <div className="whitespace-nowrap text-[12.5px] font-semibold text-slate-900">{o.customer || '—'}</div>
                             {o.location && <div className="text-[11px] text-slate-500">{o.location}</div>}
                           </td>
-                          <td className="whitespace-nowrap text-[12px] text-slate-600">{fmtDate(o.orderDate)}</td>
-                          <td className="font-mono text-[12px] font-medium tabular-nums">{o.requiredQty}</td>
-                          <td className="font-mono text-[12px] font-bold text-emerald-600 tabular-nums">{o.done}</td>
-                          <td className="font-mono text-[12px] font-bold text-amber-700 tabular-nums">{o.pending}</td>
+                          <td className="whitespace-nowrap text-[12px] text-slate-600">
+                            <div>{fmtDate(o.orderDate)}</div>
+                            <div className={`text-[10.5px] ${o.deliveryDate ? 'text-slate-500' : 'text-amber-700'}`}>
+                              {o.deliveryDate ? `Due ${fmtDate(o.deliveryDate)}` : 'Delivery TBD'}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap font-mono text-[12px] font-medium tabular-nums">{fmtQty(o.requiredQty, o.unit)}</td>
+                          <td className="whitespace-nowrap font-mono text-[12px] font-bold text-emerald-600 tabular-nums">{fmtQty(o.done, o.unit)}</td>
+                          <td className="whitespace-nowrap font-mono text-[12px] font-bold text-amber-700 tabular-nums">{fmtQty(o.pending, o.unit)}</td>
                           <td>
                             <div className="flex items-center gap-2">
-                              <div className="h-2 w-[110px] overflow-hidden rounded-full bg-slate-200">
+                              <div className="h-2 w-[90px] overflow-hidden rounded-full bg-slate-200">
                                 <div
                                   className={`h-full rounded-full transition-all duration-300 ${o.status === 'Completed' ? 'bg-emerald-500' : 'bg-orange-500'}`}
                                   style={{ width: `${Math.min(100, pct)}%` }}
@@ -380,16 +557,31 @@ export default function Orders({ tab, setTab, go }) {
                               {o.status}
                             </Badge>
                           </td>
-                          <td>
+                          <td className="sticky right-0 bg-white shadow-[-8px_0_12px_-10px_rgba(15,23,42,0.12)] group-hover:bg-slate-50">
                             <div className="flex justify-end gap-1.5">
-                              {o.model && (
-                                <button type="button" className={btnSmall} onClick={() => go('model-detail', { modelNo: o.modelNo })}>
-                                  Model
+                              {writable && (
+                                <button
+                                  type="button"
+                                  className={btnSmall}
+                                  title="Edit order details, unit, quantity, or delivery date"
+                                  onClick={() => openEditOrder(o)}
+                                >
+                                  <Pencil size={12} /> Edit
                                 </button>
                               )}
                               {writable && o.pending > 0 && (
-                                <button type="button" className={btnSmall} onClick={() => openDispatch(o.id)}>
+                                <button
+                                  type="button"
+                                  title="Record sent / remaining quantity"
+                                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-orange-200 bg-orange-50 px-2.5 text-[11.5px] font-semibold text-orange-700 transition hover:bg-orange-100"
+                                  onClick={() => openDispatch(o.id)}
+                                >
                                   <Truck size={12} /> Dispatch
+                                </button>
+                              )}
+                              {o.model && (
+                                <button type="button" className={btnSmall} onClick={() => go('model-detail', { modelNo: o.modelNo })}>
+                                  Model
                                 </button>
                               )}
                               {writable && (
@@ -436,7 +628,7 @@ export default function Orders({ tab, setTab, go }) {
             sub="Create your first order, or import a workbook with the “also create production orders” option in Excel Manager."
             action={
               writable && (
-                <button type="button" className={btnPrimary} onClick={() => setShowOrder(true)}>
+                <button type="button" className={btnPrimary} onClick={openCreateOrder}>
                   <Plus size={14} /> New order
                 </button>
               )
@@ -471,7 +663,7 @@ export default function Orders({ tab, setTab, go }) {
                   <article key={d.id} className="p-4">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-[12px] font-bold text-orange-600">{d.orderId}</span>
-                      <Badge tone="sage" dot>{d.qty} pcs</Badge>
+                      <Badge tone="sage" dot>{fmtQty(d.qty, orderUnit(d.order))}</Badge>
                     </div>
                     <div className="mt-1 text-[13px] font-semibold text-slate-900">
                       <span className="font-mono">{d.order?.modelNo || '—'}</span>
@@ -507,7 +699,7 @@ export default function Orders({ tab, setTab, go }) {
                       </td>
                       <td>
                         <Badge tone="sage" dot>
-                          {d.qty} pcs
+                          {fmtQty(d.qty, orderUnit(d.order))}
                         </Badge>
                       </td>
                       <td className="font-medium text-slate-800">{d.by || '—'}</td>
@@ -530,25 +722,47 @@ export default function Orders({ tab, setTab, go }) {
 
       {showOrder && (
         <Modal
-          title="Create production order"
-          sub="Select a model by number or AI Image Search to auto-populate details. Required quantity drives dispatch tracking."
-          onClose={() => setShowOrder(false)}
+          title={editingOrderId ? `Edit order ${editingOrderId}` : 'Create production order'}
+          sub={
+            editingOrderId
+              ? 'Update quantity, unit, customer, notes, or add the delivery date once confirmed with the factory.'
+              : 'Select a model by number or AI Image Search to auto-populate details. Delivery date can be added later.'
+          }
+          onClose={closeOrderModal}
         >
-          <form onSubmit={submitOrder} className="grid gap-4 sm:grid-cols-2">
+          <form noValidate onSubmit={submitOrder} className="grid gap-4 sm:grid-cols-2">
             <Field label="Model selection (Auto-fill & AI Photo Search) *" className="sm:col-span-2">
               <ModelSelector
                 value={oForm.modelNo}
-                onChange={(val) => setOForm((p) => ({ ...p, modelNo: val }))}
+                onChange={(val) => {
+                  setOForm((p) => ({ ...p, modelNo: val }))
+                  if (oError) setOError('')
+                }}
+                onSelectModel={(m) => {
+                  if (!m) return
+                  setOError('')
+                  setOForm((p) => {
+                    const keepCustomItem = p.item.trim() && p.item.trim() !== autoFilledItemRef.current
+                    const nextItem = keepCustomItem ? p.item : (m.name || p.item)
+                    if (!keepCustomItem) autoFilledItemRef.current = m.name || ''
+                    return { ...p, modelNo: m.modelNo, item: nextItem }
+                  })
+                }}
                 onSelectContext={(ctx) => {
                   const m = ctx?.model
                   setOModelPreview(ctx || null)
                   if (m) {
-                    setOForm((p) => ({
-                      ...p,
-                      modelNo: m.modelNo,
-                      item: m.name || p.item,
-                      customer: p.customer || ctx.orders?.[0]?.customer || '',
-                    }))
+                    setOForm((p) => {
+                      const keepCustomItem = p.item.trim() && p.item.trim() !== autoFilledItemRef.current
+                      const nextItem = keepCustomItem ? p.item : (m.name || p.item)
+                      if (!keepCustomItem) autoFilledItemRef.current = m.name || ''
+                      return {
+                        ...p,
+                        modelNo: m.modelNo,
+                        item: nextItem,
+                        customer: p.customer || ctx.orders?.[0]?.customer || '',
+                      }
+                    })
                   }
                 }}
                 placeholder="Type model no, name, or click AI Photo…"
@@ -572,42 +786,116 @@ export default function Orders({ tab, setTab, go }) {
                 </div>
               </div>
             )}
-            <Field label="Item / Design Name">
-              <input className={inputCls} value={oForm.item} onChange={(e) => setOForm({ ...oForm, item: e.target.value })} placeholder="Auto-filled from model" />
-            </Field>
-            <Field label="Required quantity (pcs) *">
+            <Field label="Item / Design Name" className="sm:col-span-2">
               <input
-                required
-                type="number"
-                min="1"
                 className={inputCls}
-                value={oForm.requiredQty}
-                onChange={(e) => setOForm({ ...oForm, requiredQty: e.target.value })}
+                value={oForm.item}
+                onChange={(e) => {
+                  setOForm((p) => ({ ...p, item: e.target.value }))
+                }}
+                placeholder="Auto-filled from model if left blank"
               />
             </Field>
+            <Field
+              label="Required quantity *"
+              hint={editingOrder && editingOrder.done > 0 ? `Already dispatched: ${fmtQty(editingOrder.done, editingOrder.unit)}` : undefined}
+            >
+              <input
+                type="text"
+                inputMode="decimal"
+                className={inputCls}
+                placeholder="e.g. 100 or 12.5"
+                value={oForm.requiredQty}
+                onChange={(e) => {
+                  setOForm((p) => ({ ...p, requiredQty: e.target.value }))
+                  if (oError) setOError('')
+                }}
+              />
+            </Field>
+            <Field label="Unit *">
+              <select
+                className={inputCls}
+                value={oForm.unit}
+                onChange={(e) => setOForm((p) => ({ ...p, unit: e.target.value }))}
+              >
+                {ORDER_UNITS.map((u) => (
+                  <option key={u} value={u}>
+                    {UNIT_LABELS[u] || u}
+                  </option>
+                ))}
+              </select>
+            </Field>
             <Field label="Customer / party">
-              <input className={inputCls} value={oForm.customer} onChange={(e) => setOForm({ ...oForm, customer: e.target.value })} />
+              <input className={inputCls} value={oForm.customer} onChange={(e) => setOForm((p) => ({ ...p, customer: e.target.value }))} />
             </Field>
             <Field label="Location">
-              <input className={inputCls} value={oForm.location} onChange={(e) => setOForm({ ...oForm, location: e.target.value })} />
+              <input className={inputCls} value={oForm.location} onChange={(e) => setOForm((p) => ({ ...p, location: e.target.value }))} />
             </Field>
             <Field label="Order date">
-              <input type="date" className={inputCls} value={oForm.orderDate} onChange={(e) => setOForm({ ...oForm, orderDate: e.target.value })} />
+              <input type="date" className={inputCls} value={oForm.orderDate} onChange={(e) => setOForm((p) => ({ ...p, orderDate: e.target.value }))} />
             </Field>
-            <Field label="Material dispatch date">
-              <input type="date" className={inputCls} value={oForm.dispatchDate} onChange={(e) => setOForm({ ...oForm, dispatchDate: e.target.value })} />
+            <Field label="Material dispatch date (optional)">
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="date"
+                  className={inputCls}
+                  value={oForm.dispatchDate}
+                  onChange={(e) => setOForm((p) => ({ ...p, dispatchDate: e.target.value }))}
+                />
+                {oForm.dispatchDate && (
+                  <button
+                    type="button"
+                    aria-label="Clear material dispatch date"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 text-slate-400 hover:bg-slate-50 hover:text-slate-700"
+                    onClick={() => setOForm((p) => ({ ...p, dispatchDate: '' }))}
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
             </Field>
-            <Field label="Est. / Conf. delivery date">
-              <input type="date" className={inputCls} value={oForm.deliveryDate} onChange={(e) => setOForm({ ...oForm, deliveryDate: e.target.value })} />
+            <Field label="Est. / Conf. delivery date (optional)" hint="Can be added later via Edit after consulting the factory.">
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="date"
+                  className={inputCls}
+                  value={oForm.deliveryDate}
+                  onChange={(e) => setOForm((p) => ({ ...p, deliveryDate: e.target.value }))}
+                />
+                {oForm.deliveryDate && (
+                  <button
+                    type="button"
+                    aria-label="Clear delivery date"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 text-slate-400 hover:bg-slate-50 hover:text-slate-700"
+                    onClick={() => setOForm((p) => ({ ...p, deliveryDate: '' }))}
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
             </Field>
             <Field label="Notes">
-              <input className={inputCls} value={oForm.notes} onChange={(e) => setOForm({ ...oForm, notes: e.target.value })} />
+              <input className={inputCls} value={oForm.notes} onChange={(e) => setOForm((p) => ({ ...p, notes: e.target.value }))} />
             </Field>
+            {oError && (
+              <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[12px] font-medium text-rose-700 sm:col-span-2">
+                {oError}
+              </p>
+            )}
             <div className="flex flex-wrap justify-end gap-2 pt-2 sm:col-span-2">
-              <button type="button" className={btnGhost} onClick={() => setShowOrder(false)}>
+              <button type="button" disabled={submittingOrder} className={btnGhost} onClick={closeOrderModal}>
                 Cancel
               </button>
-              <button type="submit" className={btnPrimary}>Create order</button>
+              <button type="submit" disabled={submittingOrder} className={btnPrimary}>
+                {submittingOrder && <Loader2 size={14} className="animate-spin" />}
+                {submittingOrder
+                  ? editingOrderId
+                    ? 'Saving…'
+                    : 'Creating…'
+                  : editingOrderId
+                    ? 'Save changes'
+                    : 'Create order'}
+              </button>
             </div>
           </form>
         </Modal>
@@ -618,15 +906,14 @@ export default function Orders({ tab, setTab, go }) {
           title="Record material dispatch"
           sub={
             activeDispatchOrder
-              ? `${activeDispatchOrder.id} · ${activeDispatchOrder.modelNo} · ${activeDispatchOrder.pending} pcs pending`
+              ? `${activeDispatchOrder.id} · ${activeDispatchOrder.modelNo} · ${fmtQty(activeDispatchOrder.pending, activeDispatchOrder.unit)} pending`
               : 'Choose the order being dispatched against.'
           }
-          onClose={() => setDispatchFor(null)}
+          onClose={() => { if (!submittingDispatch) setDispatchFor(null) }}
         >
-          <form onSubmit={submitDispatch} className="grid gap-4 sm:grid-cols-2">
+          <form noValidate onSubmit={submitDispatch} className="grid gap-4 sm:grid-cols-2">
             <Field label="Order *" className="sm:col-span-2">
               <select
-                required
                 autoFocus
                 className={inputCls}
                 value={dForm.orderId}
@@ -640,7 +927,7 @@ export default function Orders({ tab, setTab, go }) {
                   .filter((o) => o.pending > 0)
                   .map((o) => (
                     <option key={o.id} value={o.id}>
-                      {o.id} · {o.modelNo} ({o.customer || o.item}) — {o.pending} pcs pending
+                      {o.id} · {o.modelNo} ({o.customer || o.item}) — {fmtQty(o.pending, o.unit)} pending
                     </option>
                   ))}
               </select>
@@ -651,7 +938,7 @@ export default function Orders({ tab, setTab, go }) {
                 <div className="flex items-center justify-between text-slate-600">
                   <span>Order progress</span>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                    {activeDispatchOrder.done} / {activeDispatchOrder.requiredQty} pcs dispatched
+                    {fmtQty(activeDispatchOrder.done, activeDispatchOrder.unit)} / {fmtQty(activeDispatchOrder.requiredQty, activeDispatchOrder.unit)} dispatched
                   </span>
                 </div>
                 <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-200">
@@ -665,13 +952,14 @@ export default function Orders({ tab, setTab, go }) {
               </div>
             )}
 
-            <Field label={`Quantity dispatched (pcs)${activeDispatchOrder ? ` — max ${activeDispatchOrder.pending}` : ''}`}>
+            <Field
+              label={`Quantity dispatched (${activeDispatchOrder?.unit || 'units'})${activeDispatchOrder ? ` — max ${activeDispatchOrder.pending}` : ''}`}
+            >
               <input
-                required
-                type="number"
-                min="1"
-                max={activeDispatchOrder?.pending}
+                type="text"
+                inputMode="decimal"
                 className={inputCls}
+                placeholder="e.g. 25"
                 value={dForm.qty}
                 onChange={(e) => {
                   setDForm({ ...dForm, qty: e.target.value })
@@ -691,11 +979,12 @@ export default function Orders({ tab, setTab, go }) {
               </p>
             )}
             <div className="flex flex-wrap justify-end gap-2 pt-2 sm:col-span-2">
-              <button type="button" className={btnGhost} onClick={() => setDispatchFor(null)}>
+              <button type="button" disabled={submittingDispatch} className={btnGhost} onClick={() => setDispatchFor(null)}>
                 Cancel
               </button>
-              <button type="submit" className={btnPrimary}>
-                <Truck size={14} /> Record dispatch
+              <button type="submit" disabled={submittingDispatch} className={btnPrimary}>
+                {submittingDispatch ? <Loader2 size={14} className="animate-spin" /> : <Truck size={14} />}
+                {submittingDispatch ? 'Recording…' : 'Record dispatch'}
               </button>
             </div>
           </form>

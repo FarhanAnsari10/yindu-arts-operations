@@ -197,7 +197,7 @@ export default function DispatchCalendar({ go, setTab }) {
                           {d.note ? ` · ${d.note}` : ''}
                         </span>
                       </span>
-                      <Badge tone="clay">{d.qty} pcs</Badge>
+                      <Badge tone="clay">{d.qty} {o?.unit || 'pcs'}</Badge>
                     </button>
                   </li>
                 )
@@ -223,7 +223,7 @@ export default function DispatchCalendar({ go, setTab }) {
                       {o.id} · {o.modelNo}
                     </button>
                     <span className="text-slate-600">
-                      {o.requiredQty} pcs · {o.customer || ''}
+                      {o.requiredQty} {o.unit || 'pcs'} · {o.customer || ''}
                     </span>
                   </li>
                 ))}

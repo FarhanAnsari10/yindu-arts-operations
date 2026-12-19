@@ -97,13 +97,14 @@ export default function Reports() {
                     o.customer,
                     o.orderDate,
                     o.requiredQty,
+                    o.unit || 'pcs',
                     dispatchedQty(o.id, db.dispatches),
                     Math.max(0, o.requiredQty - dispatchedQty(o.id, db.dispatches)),
                     orderStatus(o, db.dispatches),
                   ]),
                   'Orders',
                   'yindu-orders-report.xlsx',
-                  ['Order', 'Model No', 'Item', 'Customer', 'Order Date', 'Required', 'Dispatched', 'Pending', 'Status'],
+                  ['Order', 'Model No', 'Item', 'Customer', 'Order Date', 'Required', 'Unit', 'Dispatched', 'Pending', 'Status'],
                 )
               }
             >
@@ -151,12 +152,13 @@ export default function Reports() {
                     o.customer,
                     o.orderDate,
                     o.requiredQty,
+                    o.unit || 'pcs',
                     dispatchedQty(o.id, db.dispatches),
                     orderStatus(o, db.dispatches),
                   ]),
                   'Orders & Dispatches',
                   'yindu-report-orders-dispatches.xlsx',
-                  ['Order', 'Model No', 'Item', 'Customer', 'Order Date', 'Required', 'Dispatched', 'Status'],
+                  ['Order', 'Model No', 'Item', 'Customer', 'Order Date', 'Required', 'Unit', 'Dispatched', 'Status'],
                 ),
             },
             {

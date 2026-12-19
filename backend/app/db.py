@@ -205,6 +205,7 @@ class Order(Base):
     customer = Column(Text, default="", index=True)
     location = Column(Text, default="")
     required_qty = Column(Float, default=0.0, nullable=False)
+    unit = Column(Text, default="pcs", nullable=False)
     order_date = Column(Text, default="", index=True)
     dispatch_date = Column(Text, default="", index=True)
     delivery_date = Column(Text, default="", index=True)
@@ -519,6 +520,7 @@ def init_db():
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_batch_id ON excel_records (batch_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_customer ON excel_records (customer)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_status ON excel_records (status)"))
+            conn.execute(text("ALTER TABLE orders ADD COLUMN IF NOT EXISTS unit TEXT DEFAULT 'pcs'"))
         else:
             model_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(models)")).fetchall()}
             if "ai_metadata_json" not in model_cols:
@@ -580,6 +582,9 @@ def init_db():
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_batch_id ON excel_records (batch_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_customer ON excel_records (customer)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_status ON excel_records (status)"))
+            order_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(orders)")).fetchall()}
+            if "unit" not in order_cols:
+                conn.execute(text("ALTER TABLE orders ADD COLUMN unit TEXT DEFAULT 'pcs' NOT NULL"))
 
     if IS_POSTGRES and Vector is not None:
         try:

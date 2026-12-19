@@ -79,6 +79,9 @@ export const PERMISSIONS = {
 export const can = (user, perm) =>
   !!user && ((Array.isArray(user.permissions) ? user.permissions : PERMISSIONS[user.role]) || []).includes(perm)
 
+export const ORDER_UNITS = ['pcs', 'pairs', 'meters', 'sets']
+export const orderUnit = (order) => order?.unit || 'pcs'
+
 export const dispatchedQty = (orderId, dispatches) => dispatches.filter((d) => d.orderId === orderId).reduce((s, d) => s + Number(d.qty || 0), 0)
 export function orderStatus(order, dispatches) {
   const done = dispatchedQty(order.id, dispatches)
@@ -123,6 +126,7 @@ function normalizeApiOrder(o) {
     customer: o.customer || '',
     location: o.location || '',
     requiredQty: Number(o.required_qty || 0),
+    unit: o.unit || 'pcs',
     orderDate: o.order_date || '',
     dispatchDate: o.dispatch_date || '',
     deliveryDate: o.delivery_date || '',
@@ -721,6 +725,7 @@ export function StoreProvider({ children }) {
     },
 
     async addOrder(fields) {
+      const unit = fields.unit || 'pcs'
       if (backend.status === 'online') {
         const res = await apiCreateOrder({
           model_no: fields.modelNo,
@@ -728,6 +733,7 @@ export function StoreProvider({ children }) {
           customer: fields.customer || '',
           location: fields.location || '',
           required_qty: Number(fields.requiredQty || 0),
+          unit,
           order_date: fields.orderDate || todayISO(),
           dispatch_date: fields.dispatchDate || '',
           delivery_date: fields.deliveryDate || '',
@@ -736,7 +742,7 @@ export function StoreProvider({ children }) {
         const created = normalizeApiOrder(res.order)
         patch((d) => {
           d.orders.unshift(created)
-          log(d, currentUser, 'Order created', `${created.id} · ${created.modelNo} · ${created.requiredQty} pcs`)
+          log(d, currentUser, 'Order created', `${created.id} · ${created.modelNo} · ${created.requiredQty} ${created.unit}`)
         }, 'Order created')
         return created
       }
@@ -745,28 +751,46 @@ export function StoreProvider({ children }) {
         const model = d.models.find((m) => m.modelNo === fields.modelNo)
         const seq = 2092 + d.orders.length
         order = {
-          id: `OD-${seq}`, modelNo: fields.modelNo, item: model?.name || fields.item || fields.modelNo,
-          customer: fields.customer, location: fields.location || '', requiredQty: Number(fields.requiredQty || 0),
+          id: `OD-${seq}`, modelNo: fields.modelNo, item: fields.item?.trim() || model?.name || fields.modelNo,
+          customer: fields.customer, location: fields.location || '', requiredQty: Number(fields.requiredQty || 0), unit,
           orderDate: fields.orderDate || todayISO(), dispatchDate: fields.dispatchDate || '', deliveryDate: fields.deliveryDate || '', notes: fields.notes || '',
         }
         d.orders.unshift(order)
-        log(d, currentUser, 'Order created', `${order.id} · ${order.modelNo} · ${order.requiredQty} pcs`)
+        log(d, currentUser, 'Order created', `${order.id} · ${order.modelNo} · ${order.requiredQty} ${order.unit}`)
       }, 'Order created')
       return order
     },
     async updateOrder(id, fields) {
+      const payload = {}
+      const keyMap = {
+        modelNo: 'model_no',
+        item: 'item',
+        customer: 'customer',
+        location: 'location',
+        requiredQty: 'required_qty',
+        unit: 'unit',
+        orderDate: 'order_date',
+        dispatchDate: 'dispatch_date',
+        deliveryDate: 'delivery_date',
+        notes: 'notes',
+      }
+      for (const [k, v] of Object.entries(fields || {})) {
+        if (v === undefined) continue
+        const apiKey = keyMap[k] || k
+        payload[apiKey] = apiKey === 'required_qty' ? Number(v) : v
+      }
       if (backend.status === 'online') {
-        const res = await apiUpdateOrder(id, fields)
+        const res = await apiUpdateOrder(id, payload)
         const updated = normalizeApiOrder(res.order)
         patch((d) => {
           d.orders = d.orders.map((o) => (o.id === id || o.apiId === updated.apiId ? updated : o))
-          log(d, currentUser, 'Order updated', `${updated.id}`)
+          log(d, currentUser, 'Order updated', `${updated.id} · ${updated.modelNo} · ${updated.requiredQty} ${updated.unit}`)
         }, 'Order updated')
         return updated
       }
       patch((d) => {
         const o = d.orders.find((x) => x.id === id)
-        if (o) Object.assign(o, fields)
+        if (o) Object.assign(o, fields, fields.requiredQty !== undefined ? { requiredQty: Number(fields.requiredQty) } : {})
       }, 'Order updated')
       return null
     },
@@ -783,10 +807,11 @@ export function StoreProvider({ children }) {
     },
     async addDispatch(orderId, qty, date, note) {
       const order = db.orders.find((o) => o.id === orderId)
+      const u = orderUnit(order)
       const already = dispatchedQty(orderId, db.dispatches)
       const remaining = Number(order?.requiredQty || 0) - already
       if (!order || Number(qty) <= 0) return 'Enter a quantity greater than zero.'
-      if (Number(qty) > remaining) return `Only ${remaining} pcs pending on ${orderId} — dispatch cannot exceed required quantity.`
+      if (Number(qty) > remaining + 1e-6) return `Only ${Number(remaining.toFixed(4))} ${u} pending on ${orderId} — dispatch cannot exceed required quantity.`
       if (backend.status === 'online' && order.fromBackend) {
         try {
           const res = await apiCreateDispatch({
@@ -798,7 +823,7 @@ export function StoreProvider({ children }) {
           const created = normalizeApiDispatch(res.dispatch)
           patch((d) => {
             d.dispatches.unshift(created)
-            log(d, currentUser, 'Dispatch recorded', `${orderId} · ${order.modelNo} · ${qty} pcs`)
+            log(d, currentUser, 'Dispatch recorded', `${orderId} · ${order.modelNo} · ${qty} ${u}`)
           }, `Dispatch recorded for ${orderId}`)
           return ''
         } catch (err) {
@@ -807,7 +832,7 @@ export function StoreProvider({ children }) {
       }
       patch((d) => {
         d.dispatches.unshift({ id: uid('d'), orderId, qty: Number(qty), date: date || todayISO(), by: currentUser?.name || '', note: note || '' })
-        log(d, currentUser, 'Dispatch recorded', `${orderId} · ${order.modelNo} · ${qty} pcs`)
+        log(d, currentUser, 'Dispatch recorded', `${orderId} · ${order.modelNo} · ${qty} ${u}`)
       }, `Dispatch recorded for ${orderId}`)
       return ''
     },

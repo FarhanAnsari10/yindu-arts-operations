@@ -581,7 +581,7 @@ function Shell() {
                     <span className="font-mono text-orange-600">{o.id}</span> · {o.modelNo}
                   </span>
                   <span className="block truncate text-[11px] text-slate-500">
-                    {o.customer || o.item} · {o.requiredQty} pcs
+                    {o.customer || o.item} · {o.requiredQty} {o.unit || 'pcs'}
                   </span>
                 </span>
                 <ChevronRight size={14} className="text-slate-400" />

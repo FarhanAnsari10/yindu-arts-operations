@@ -17,7 +17,7 @@ from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Re
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import func, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 try:
@@ -656,7 +656,17 @@ def list_models(
     elif sort_key == "cost_asc":
         query = query.order_by(Model.cost.asc(), Model.model_no.asc())
     else:
-        query = query.order_by(Model.model_no.asc())
+        q_clean = (q or "").strip().lower()
+        if q_clean:
+            rank = case(
+                (func.lower(Model.model_no) == q_clean, 0),
+                (func.lower(Model.model_no).like(f"{q_clean}%"), 1),
+                (func.lower(Model.model_no).like(f"%{q_clean}%"), 2),
+                else_=3,
+            )
+            query = query.order_by(rank.asc(), func.length(Model.model_no).asc(), Model.model_no.asc())
+        else:
+            query = query.order_by(func.length(Model.model_no).asc(), Model.model_no.asc())
 
     models = query.offset(offset).limit(limit).all()
     grouped = photos_for_models(db, models)

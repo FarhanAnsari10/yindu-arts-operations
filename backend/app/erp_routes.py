@@ -1607,6 +1607,34 @@ def list_material_movements(
 # ---------------------------------------------------------------------------
 
 
+ORDER_UNIT_ALIASES = {
+    "pc": "pcs",
+    "pcs": "pcs",
+    "piece": "pcs",
+    "pieces": "pcs",
+    "pair": "pairs",
+    "pairs": "pairs",
+    "pr": "pairs",
+    "prs": "pairs",
+    "m": "meters",
+    "mtr": "meters",
+    "mtrs": "meters",
+    "meter": "meters",
+    "meters": "meters",
+    "metre": "meters",
+    "metres": "meters",
+    "set": "sets",
+    "sets": "sets",
+}
+
+
+def _norm_order_unit(raw: Any) -> str:
+    cleaned = str(raw or "").strip().lower()
+    if not cleaned:
+        return "pcs"
+    return ORDER_UNIT_ALIASES.get(cleaned, cleaned[:24])
+
+
 def _order_dict(row: Order) -> dict[str, Any]:
     return {
         "id": row.id,
@@ -1617,6 +1645,7 @@ def _order_dict(row: Order) -> dict[str, Any]:
         "customer": row.customer or "",
         "location": row.location or "",
         "required_qty": row.required_qty,
+        "unit": getattr(row, "unit", "pcs") or "pcs",
         "order_date": row.order_date or "",
         "dispatch_date": row.dispatch_date or "",
         "delivery_date": row.delivery_date or "",
@@ -1696,9 +1725,10 @@ def create_order(
         raise HTTPException(status_code=422, detail="model_no is required")
     model = _find_model(db, model_no)
     canonical_no = model.model_no if model else model_no
-    req_qty = max(1.0, _safe_float(payload.get("required_qty"), 0.0))
+    req_qty = _safe_float(payload.get("required_qty"), 0.0)
     if req_qty <= 0:
         raise HTTPException(status_code=422, detail="required_qty must be positive")
+    unit = _norm_order_unit(payload.get("unit"))
 
     order = Order(
         order_code=_next_code(db, Order, Order.order_code, "OD-", 2092),
@@ -1708,6 +1738,7 @@ def create_order(
         customer=str(payload.get("customer") or "").strip(),
         location=str(payload.get("location") or "").strip(),
         required_qty=req_qty,
+        unit=unit,
         order_date=_norm_date(payload.get("order_date")) or _utcnow().date().isoformat(),
         dispatch_date=_norm_date(payload.get("dispatch_date")),
         delivery_date=_norm_date(payload.get("delivery_date")),
@@ -1716,7 +1747,7 @@ def create_order(
         created_by_name=actor.name,
     )
     db.add(order)
-    write_audit_log(db, actor, "Order created", f"{order.order_code} · {order.model_no} · {order.required_qty:g} pcs", request.client.host if request.client else "")
+    write_audit_log(db, actor, "Order created", f"{order.order_code} · {order.model_no} · {order.required_qty:g} {order.unit}", request.client.host if request.client else "")
     db.commit()
     db.refresh(order)
     return {"order": _order_dict(order)}
@@ -1725,6 +1756,7 @@ def create_order(
 @router.patch("/orders/{order_ref}")
 def update_order(
     order_ref: str,
+    request: Request,
     payload: dict[str, Any] = Body(...),
     actor: User = Depends(require_perm("orders:write")),
     db: Session = Depends(get_db),
@@ -1739,12 +1771,22 @@ def update_order(
         m = _find_model(db, str(payload["model_no"]))
         order.model_id = m.id if m else None
         order.model_no = m.model_no if m else str(payload["model_no"]).strip()
+    if "unit" in payload and payload["unit"] is not None:
+        order.unit = _norm_order_unit(payload["unit"])
     if "required_qty" in payload:
-        order.required_qty = max(1.0, _safe_float(payload["required_qty"], order.required_qty))
+        new_qty = _safe_float(payload["required_qty"], -1.0)
+        if new_qty <= 0:
+            raise HTTPException(status_code=422, detail="required_qty must be positive")
+        already = float(db.query(func.coalesce(func.sum(Dispatch.qty), 0.0)).filter(Dispatch.order_id == order.id).scalar() or 0.0)
+        if new_qty + 1e-6 < already:
+            unit_lbl = getattr(order, "unit", "pcs") or "pcs"
+            raise HTTPException(status_code=400, detail=f"Required quantity cannot be less than already dispatched ({already:g} {unit_lbl}).")
+        order.required_qty = new_qty
     for dfield in ("order_date", "dispatch_date", "delivery_date"):
         if dfield in payload:
             setattr(order, dfield, _norm_date(payload[dfield]))
     order.updated_at = _utcnow()
+    write_audit_log(db, actor, "Order updated", f"{order.order_code} · {order.model_no} · {order.required_qty:g} {getattr(order, 'unit', 'pcs') or 'pcs'}", request.client.host if request.client else "")
     db.commit()
     db.refresh(order)
     return {"order": _order_dict(order)}
@@ -1784,8 +1826,9 @@ def create_dispatch(
         raise HTTPException(status_code=422, detail="Enter a quantity greater than zero")
     already = float(db.query(func.coalesce(func.sum(Dispatch.qty), 0.0)).filter(Dispatch.order_id == order.id).scalar() or 0.0)
     remaining = float(order.required_qty or 0.0) - already
+    unit_lbl = getattr(order, "unit", "pcs") or "pcs"
     if qty > remaining + 1e-6:
-        raise HTTPException(status_code=400, detail=f"Only {remaining:g} pcs pending on {order.order_code} — dispatch cannot exceed required quantity.")
+        raise HTTPException(status_code=400, detail=f"Only {remaining:g} {unit_lbl} pending on {order.order_code} — dispatch cannot exceed required quantity.")
 
     ddate = _norm_date(payload.get("dispatch_date") or payload.get("date")) or _utcnow().date().isoformat()
     disp = Dispatch(
@@ -1800,7 +1843,7 @@ def create_dispatch(
     db.add(disp)
     if not order.dispatch_date:
         order.dispatch_date = ddate
-    write_audit_log(db, actor, "Dispatch recorded", f"{order.order_code} · {order.model_no} · {qty:g} pcs", request.client.host if request.client else "")
+    write_audit_log(db, actor, "Dispatch recorded", f"{order.order_code} · {order.model_no} · {qty:g} {unit_lbl}", request.client.host if request.client else "")
     db.commit()
     db.refresh(disp)
     return {"dispatch": _dispatch_dict(disp)}

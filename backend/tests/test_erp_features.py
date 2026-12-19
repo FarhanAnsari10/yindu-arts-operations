@@ -725,6 +725,84 @@ class ErpFeaturesTests(unittest.TestCase):
         if data["results"]:
             self.assertIn("costing_summary", data["results"][0])
 
+    def test_12_order_units_optional_delivery_edit_and_model_search_ranking(self) -> None:
+        # 1) Create order with custom item name, unit='meters', decimal qty, and empty delivery_date
+        r_create = self.client.post(
+            "/api/orders",
+            headers=self.owner_headers,
+            json={
+                "model_no": "M-RENAMED-99",
+                "item": "embroidery motifs",
+                "customer": "jack",
+                "location": "jamal",
+                "required_qty": 12.5,
+                "unit": "meters",
+                "order_date": "2026-12-19",
+                "delivery_date": "",
+                "notes": "pahle jaise banna hai",
+            },
+        )
+        self.assertEqual(r_create.status_code, 201, r_create.text)
+        order = r_create.json()["order"]
+        self.assertEqual(order["item"], "embroidery motifs")
+        self.assertEqual(order["unit"], "meters")
+        self.assertEqual(order["required_qty"], 12.5)
+        self.assertEqual(order["delivery_date"], "")
+
+        # 2) Dispatch 5 meters, verify over-dispatch message uses 'meters'
+        r_d_ok = self.client.post(
+            "/api/dispatches",
+            headers=self.owner_headers,
+            json={"order_code": order["order_code"], "qty": 5, "dispatch_date": "2026-12-20"},
+        )
+        self.assertEqual(r_d_ok.status_code, 201, r_d_ok.text)
+        r_d_over = self.client.post(
+            "/api/dispatches",
+            headers=self.owner_headers,
+            json={"order_code": order["order_code"], "qty": 10, "dispatch_date": "2026-12-20"},
+        )
+        self.assertEqual(r_d_over.status_code, 400)
+        self.assertIn("meters", r_d_over.json()["detail"])
+
+        # 3) Reject reducing required_qty below dispatched (5), then edit delivery_date & unit='sets'
+        r_bad_qty = self.client.patch(
+            f"/api/orders/{order['order_code']}",
+            headers=self.owner_headers,
+            json={"required_qty": 3},
+        )
+        self.assertEqual(r_bad_qty.status_code, 400)
+
+        r_edit = self.client.patch(
+            f"/api/orders/{order['order_code']}",
+            headers=self.owner_headers,
+            json={"delivery_date": "2026-12-28", "unit": "sets", "required_qty": 15},
+        )
+        self.assertEqual(r_edit.status_code, 200, r_edit.text)
+        updated = r_edit.json()["order"]
+        self.assertEqual(updated["delivery_date"], "2026-12-28")
+        self.assertEqual(updated["unit"], "sets")
+        self.assertEqual(updated["required_qty"], 15.0)
+
+        # 4) Reject zero/negative required_qty instead of silently clamping to 1
+        r_zero = self.client.post(
+            "/api/orders",
+            headers=self.owner_headers,
+            json={"model_no": "M-RENAMED-99", "required_qty": 0},
+        )
+        self.assertEqual(r_zero.status_code, 422)
+
+        # 5) Smart model search ranking: exact '400' ranks before '4001' and '1400'
+        for mno in ("1400", "4001", "400"):
+            self.client.post(
+                "/api/models",
+                headers=self.owner_headers,
+                data={"model_no": mno, "name": f"Model {mno}"},
+            )
+        r_q = self.client.get("/api/models?q=400&limit=10", headers=self.emp_headers)
+        self.assertEqual(r_q.status_code, 200, r_q.text)
+        nos = [it["model_no"] for it in r_q.json()["items"]]
+        self.assertEqual(nos[:3], ["400", "4001", "1400"])
+
 
 if __name__ == "__main__":
     unittest.main()
