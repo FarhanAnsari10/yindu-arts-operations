@@ -473,6 +473,7 @@ async def create_model(
         )
         db.commit()
         db.refresh(model)
+        invalidate_photo_matrix_cache()
     except HTTPException:
         db.rollback()
         for photo in saved:
@@ -903,6 +904,7 @@ def delete_model(
     db.delete(model)
     write_audit_log(db, actor, "Model deleted", f"{canonical_no} · {model.name}", request.client.host if request.client else "")
     db.commit()
+    invalidate_photo_matrix_cache()
     try:
         rag.delete_model_vectors(canonical_no, STORAGE_ROOT)
     except Exception:
@@ -924,6 +926,7 @@ def delete_model_photo(
     db.delete(photo)
     model.updated_at = datetime.now(timezone.utc)
     db.commit()
+    invalidate_photo_matrix_cache()
     rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
     if EMBED_ON_UPLOAD:
         try:
@@ -961,6 +964,7 @@ async def replace_model_photo(
     db.delete(old_photo)
     model.updated_at = datetime.now(timezone.utc)
     db.commit()
+    invalidate_photo_matrix_cache()
     rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
     if EMBED_ON_UPLOAD:
         try:
@@ -1031,6 +1035,7 @@ async def add_model_photos(
                 client_items.append((model, ph, cvec))
         model.updated_at = datetime.now(timezone.utc)
         db.commit()
+        invalidate_photo_matrix_cache()
     except HTTPException:
         db.rollback()
         for photo in saved:
@@ -1181,21 +1186,40 @@ def index_photos(
         except Exception as exc:
             errors.append({"photo_id": photo.id, "error": str(exc)})
     db.commit()
+    invalidate_photo_matrix_cache()
     return {"indexed": indexed, "skipped": skipped, "errors": errors, "ai": ai.engine_info()}
 
 
 _search_matrix_lock = threading.Lock()
-_search_matrix_cache: dict[str, Any] = {"sig": None, "matrix": None, "photo_ids": [], "model_ids": []}
+_search_matrix_cache: dict[str, Any] = {"sig": None, "matrix": None, "photo_ids": [], "model_ids": [], "checked_at": 0.0}
+_SEARCH_MATRIX_TTL = float(os.getenv("RAG_CACHE_TTL_SECONDS", "20"))
+
+
+def invalidate_photo_matrix_cache() -> None:
+    with _search_matrix_lock:
+        _search_matrix_cache["checked_at"] = 0.0
+        _search_matrix_cache["sig"] = None
 
 
 def _get_cached_photo_matrix(db: Session):
-    """Cached L2-normalized NumPy matrix for fast cosine search across up to 100k photos on SQLite."""
+    """Cached L2-normalized NumPy matrix for fast cosine search across up to 100k photos."""
+    import time
     import numpy as np
+
+    now_mono = time.monotonic()
+    with _search_matrix_lock:
+        if (
+            _search_matrix_cache["matrix"] is not None
+            and _search_matrix_cache["sig"] is not None
+            and (now_mono - float(_search_matrix_cache.get("checked_at") or 0.0)) < _SEARCH_MATRIX_TTL
+        ):
+            return _search_matrix_cache["matrix"], _search_matrix_cache["photo_ids"], _search_matrix_cache["model_ids"]
 
     count, max_id = db.query(func.count(Photo.id), func.coalesce(func.max(Photo.id), 0)).filter(Photo.embedding_json != "").one()
     sig = (int(count or 0), int(max_id or 0), VECTOR_DIM)
     with _search_matrix_lock:
         if _search_matrix_cache["sig"] == sig and _search_matrix_cache["matrix"] is not None:
+            _search_matrix_cache["checked_at"] = now_mono
             return _search_matrix_cache["matrix"], _search_matrix_cache["photo_ids"], _search_matrix_cache["model_ids"]
 
     rows = db.query(Photo.id, Photo.model_id, Photo.embedding_json).filter(Photo.embedding_json != "").order_by(Photo.id.asc()).all()
@@ -1222,6 +1246,7 @@ def _get_cached_photo_matrix(db: Session):
         _search_matrix_cache["matrix"] = mat
         _search_matrix_cache["photo_ids"] = pids
         _search_matrix_cache["model_ids"] = mids
+        _search_matrix_cache["checked_at"] = now_mono
     return mat, pids, mids
 
 

@@ -69,10 +69,12 @@ _cache_lock = threading.Lock()
 _openclip_bundle = None
 _gemini_emb_singleton = None
 _genai_client_singleton = None
-_docstore_cache: dict[str, Any] = {"path": None, "mtime_ns": -1, "store": None}
+_docstore_cache: dict[str, Any] = {"path": None, "mtime_ns": -1, "store": None, "checked_at": 0.0}
 _pg_docstore_version = 0
 _vs_cache: dict[tuple[str, str], Any] = {}
 _hot_matrix_cache: dict[str, dict[str, Any]] = {}
+_sha256_cache: dict[str, Any] = {"checked_at": 0.0, "version": 0, "map": {}}
+_CACHE_TTL_SECONDS = float(os.getenv("RAG_CACHE_TTL_SECONDS", "20"))
 _openclip_text_cache: OrderedDict[str, list[float]] = OrderedDict()
 _gemini_text_cache: OrderedDict[str, list[float]] = OrderedDict()
 _img_vec_cache: OrderedDict[str, dict[str, list[float]]] = OrderedDict()
@@ -684,6 +686,16 @@ def _load_parent_store():
         from sqlalchemy import func
         from .db import RagParentDoc, SessionLocal
 
+        now_mono = time.monotonic()
+        with _cache_lock:
+            if (
+                _docstore_cache["store"] is not None
+                and _docstore_cache["path"] == "pgvector"
+                and _docstore_cache["mtime_ns"] != -1
+                and (now_mono - float(_docstore_cache.get("checked_at") or 0.0)) < _CACHE_TTL_SECONDS
+            ):
+                return _docstore_cache["store"]
+
         store = InMemoryStore()
         db = SessionLocal()
         sig: tuple[int, int, int] = (0, 0, _pg_docstore_version)
@@ -696,6 +708,7 @@ def _load_parent_store():
                     and _docstore_cache["path"] == "pgvector"
                     and _docstore_cache["mtime_ns"] == sig
                 ):
+                    _docstore_cache["checked_at"] = now_mono
                     return _docstore_cache["store"]
             rows = db.query(RagParentDoc).all()
             pairs = []
@@ -712,7 +725,7 @@ def _load_parent_store():
         finally:
             db.close()
         with _cache_lock:
-            _docstore_cache.update({"path": "pgvector", "mtime_ns": sig, "store": store})
+            _docstore_cache.update({"path": "pgvector", "mtime_ns": sig, "store": store, "checked_at": now_mono})
         return store
 
     path = _docstore_path()
@@ -775,7 +788,9 @@ def _save_parent_store(store, doc_ids: Sequence[str] | None = None) -> None:
             db.close()
         with _cache_lock:
             _pg_docstore_version += 1
-            _docstore_cache.update({"path": "pgvector", "mtime_ns": _pg_docstore_version, "store": store})
+            # Force re-sync of (count, max_id, version) tuple while keeping store readable
+            _docstore_cache.update({"path": "pgvector", "mtime_ns": -1, "store": store, "checked_at": 0.0})
+            _sha256_cache["checked_at"] = 0.0
         return
 
     path = _docstore_path()
@@ -804,6 +819,8 @@ def _delete_parent_doc_pgvector(model_no: str) -> None:
     with _cache_lock:
         _pg_docstore_version += 1
         _docstore_cache["mtime_ns"] = -1
+        _docstore_cache["checked_at"] = 0.0
+        _sha256_cache["checked_at"] = 0.0
 
 
 def _chroma_dir(kind: str) -> Path:
@@ -959,6 +976,11 @@ def _get_hot_matrix(kind: str, embedding_fn, *, store_type: str | None = None) -
         from .db import RagVector, SessionLocal
 
         cache_key = f"pgvector:{kind}"
+        now_mono = time.monotonic()
+        with _cache_lock:
+            cached = _hot_matrix_cache.get(cache_key)
+            if cached is not None and (now_mono - float(cached.get("checked_at") or 0.0)) < _CACHE_TTL_SECONDS:
+                return cached
         db = SessionLocal()
         try:
             count_val, max_id = db.query(func.count(RagVector.id), func.max(RagVector.id)).filter(RagVector.kind == kind).one()
@@ -967,9 +989,10 @@ def _get_hot_matrix(kind: str, embedding_fn, *, store_type: str | None = None) -
             with _cache_lock:
                 cached = _hot_matrix_cache.get(cache_key)
                 if cached is not None and cached.get("sig") == sig:
+                    cached["checked_at"] = now_mono
                     return cached
             if count == 0:
-                entry = {"count": 0, "sig": sig, "matrix": None, "metadatas": []}
+                entry = {"count": 0, "sig": sig, "matrix": None, "metadatas": [], "checked_at": now_mono}
                 with _cache_lock:
                     _hot_matrix_cache[cache_key] = entry
                 return entry
@@ -1023,7 +1046,7 @@ def _get_hot_matrix(kind: str, embedding_fn, *, store_type: str | None = None) -
         norms = np.linalg.norm(mat, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
         mat = mat / norms
-        entry = {"count": len(embs), "sig": sig, "matrix": mat, "metadatas": metas}
+        entry = {"count": len(embs), "sig": sig, "matrix": mat, "metadatas": metas, "checked_at": now_mono}
         with _cache_lock:
             _hot_matrix_cache[cache_key] = entry
         return entry
@@ -2425,26 +2448,37 @@ def search_multivector(
     exact_hash_ids: set[str] = set()
     if image_bytes and not crop_box:
         try:
-            from .db import Model as _Model, Photo as _Photo, SessionLocal as _SessionLocal
-
             img_digest = hashlib.sha256(image_bytes).hexdigest()
-            _hdb = _SessionLocal()
-            try:
-                h_rows = (
-                    _hdb.query(_Model.model_no, _Photo.id)
-                    .join(_Photo, _Photo.model_id == _Model.id)
-                    .filter(_Photo.image_sha256 == img_digest)
-                    .all()
-                )
-                for m_no, ph_id in h_rows:
-                    if m_no:
-                        exact_hash_ids.add(str(m_no))
-                        if exclude_query_image:
-                            excluded_doc_ids.add(str(m_no))
-                    if ph_id is not None and exclude_query_image:
-                        excluded_photo_ids.add(int(ph_id))
-            finally:
-                _hdb.close()
+            now_mono = time.monotonic()
+            with _cache_lock:
+                sha_fresh = bool(_sha256_cache["map"]) and (now_mono - float(_sha256_cache.get("checked_at") or 0.0)) < _CACHE_TTL_SECONDS
+                sha_map = _sha256_cache["map"] if sha_fresh else None
+            if sha_map is None:
+                from .db import Model as _Model, Photo as _Photo, SessionLocal as _SessionLocal
+
+                fresh_map: dict[str, list[tuple[str, int]]] = {}
+                _hdb = _SessionLocal()
+                try:
+                    h_rows = (
+                        _hdb.query(_Photo.image_sha256, _Model.model_no, _Photo.id)
+                        .join(_Photo, _Photo.model_id == _Model.id)
+                        .filter(_Photo.image_sha256 != "")
+                        .all()
+                    )
+                    for digest_val, m_no, ph_id in h_rows:
+                        if digest_val and m_no:
+                            fresh_map.setdefault(str(digest_val), []).append((str(m_no), int(ph_id)))
+                finally:
+                    _hdb.close()
+                with _cache_lock:
+                    _sha256_cache["map"] = fresh_map
+                    _sha256_cache["checked_at"] = now_mono
+                sha_map = fresh_map
+            for m_no, ph_id in sha_map.get(img_digest, ()):
+                exact_hash_ids.add(m_no)
+                if exclude_query_image:
+                    excluded_doc_ids.add(m_no)
+                    excluded_photo_ids.add(ph_id)
         except Exception:
             exact_hash_ids = set()
 
@@ -2491,7 +2525,11 @@ def search_multivector(
 
     need_openclip = chosen_mode in {"hybrid", "openclip"} and _openclip_available() and bool(pil_query_img is not None or query_analysis.get("visual_query"))
     need_dinov2 = chosen_mode in {"hybrid", "dinov2", "openclip"} and bool(pil_query_img is not None or query_dinov2_vecs)
-    need_meta_branch = chosen_mode in {"hybrid", "multivector_llm"}
+    # Only run Gemini Vision metadata extraction when semantic/LLM mode is explicitly requested.
+    # For fast visual searches (exact / balanced), DINOv2 + OpenCLIP already dominate accuracy and run in <50ms.
+    need_meta_branch = chosen_mode == "multivector_llm" or (
+        chosen_mode == "hybrid" and (chosen_preset == "semantic" or bool(query_text.strip()))
+    )
 
     # Only include Gemini metadata collection in hybrid fusion once at least 25% of models have rich AI tags,
     # otherwise a handful of enriched models (like Model 800 alone) unfairly win RRF Rank #1 on every query.

@@ -319,10 +319,12 @@ export async function embedQueryDinov2Views(src, timeoutMs = 35000, multiView = 
         const norm = Math.sqrt(raw.reduce((s, v) => s + v * v, 0)) || 1
         return raw.map((v) => Math.round((v / norm) * 1e6) / 1e6)
       }
-      const primaryCanvas = await imageToCanvas(src, false, 256, 1.0)
+      const primaryCanvas = await imageToCanvas(src, false, 224, 1.0)
       const primary = await runCanvas(primaryCanvas)
       if (!primary) return null
       const views = [primary]
+      // Fast 2-view mode (native 224x224): cut browser CPU time in half vs 4 sequential passes
+      // while still trimming uniform screenshot/backdrop borders or handling wide crops.
       if (multiView && primaryCanvas) {
         const trimmedCanvas = trimUniformBorderCanvas(primaryCanvas)
         if (trimmedCanvas) {
@@ -331,20 +333,10 @@ export async function embedQueryDinov2Views(src, timeoutMs = 35000, multiView = 
         } else {
           const aspect = Math.max(primaryCanvas.width, primaryCanvas.height) / Math.max(1, Math.min(primaryCanvas.width, primaryCanvas.height))
           if (aspect > 1.45 && Math.min(primaryCanvas.width, primaryCanvas.height) >= 96) {
-            const centerCanvas = await imageToCanvas(src, false, 256, 0.72)
+            const centerCanvas = await imageToCanvas(src, false, 224, 0.72)
             const center = await runCanvas(centerCanvas).catch(() => null)
             if (center) views.push(center)
           }
-          const paddedCanvas = padBorderCanvas(primaryCanvas, 0.18)
-          if (paddedCanvas) {
-            const paddedVec = await runCanvas(paddedCanvas).catch(() => null)
-            if (paddedVec) views.push(paddedVec)
-          }
-        }
-        if (views.length < 4) {
-          const flipCanvas = await imageToCanvas(src, true, 256, 1.0)
-          const flipped = await runCanvas(flipCanvas).catch(() => null)
-          if (flipped) views.push(flipped)
         }
       }
       if (_dinov2QueryCache.size >= 16) {

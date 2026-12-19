@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Camera, Check, ImagePlus, Loader2, Search, Sparkles, X } from 'lucide-react'
 import { apiFetchModelsPage, apiGetModelContext, apiRagSearch, fetchImageBlobCached } from '../lib/api.js'
-import { embedQueryDinov2Views, filesToDataURLs } from '../lib/clip.js'
+import { embedQueryDinov2Views, filesToDataURLs, preloadQueryDinov2 } from '../lib/clip.js'
 import { fmtINR, useStore } from '../lib/store.jsx'
 import { Badge, Modal, btnGhost, btnPrimary, btnSmall } from './ui.jsx'
 
@@ -37,6 +37,11 @@ export function AiImageSearchModal({
     if (!open) return
     setResults(null)
     setTimingMs(null)
+    // Pre-warm browser DINOv2 model in the background when server vision isn't enabled
+    const serverVision = backend?.rag?.server_vision_available !== false && backend?.ai?.server_vision_available !== false
+    if (isOnline && !serverVision) {
+      preloadQueryDinov2()
+    }
     if (tab !== 'library') return
     let alive = true
     const timer = setTimeout(async () => {
@@ -125,12 +130,14 @@ export function AiImageSearchModal({
             dinov2Vecs = null
           }
         }
+        const hasHint = Boolean(qText.trim())
         const res = await apiRagSearch({
           file: file || undefined,
           imageUrl: file ? undefined : src,
           query: qText.trim(),
           mode: 'hybrid',
-          preset: 'balanced',
+          preset: hasHint ? 'balanced' : 'exact',
+          smartQuery: hasHint,
           rerank: false,
           sourceModelNo: modelNo || '',
           topK: 16,

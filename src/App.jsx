@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Component, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -457,6 +457,22 @@ function Shell() {
     return { models, orders, pages }
   }, [globalQuery, db.models, db.orders, allNavItems])
 
+  const goBackRef = useRef(() => {})
+  const runWithDirtyCheckRef = useRef((_label, fn) => fn?.())
+  goBackRef.current = goBack
+  runWithDirtyCheckRef.current = runWithDirtyCheck
+
+  const navContextValue = useMemo(
+    () => ({
+      goBack: () => goBackRef.current(),
+      canGoBack,
+      previousLabel,
+      registerDirty,
+      confirmLeave: (fn) => runWithDirtyCheckRef.current('', fn),
+    }),
+    [canGoBack, previousLabel, registerDirty],
+  )
+
   if (!authReady) {
     return (
       <div className="flex min-h-dvh items-center justify-center bg-[var(--bg-canvas)] px-4">
@@ -607,17 +623,6 @@ function Shell() {
         </button>
       )}
     </div>
-  )
-
-  const navContextValue = useMemo(
-    () => ({
-      goBack,
-      canGoBack,
-      previousLabel,
-      registerDirty,
-      confirmLeave: (fn) => runWithDirtyCheck('', fn),
-    }),
-    [canGoBack, previousLabel, registerDirty], // eslint-disable-line react-hooks/exhaustive-deps
   )
 
   return (
@@ -1368,10 +1373,38 @@ function Shell() {
   )
 }
 
+class AppErrorBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { error: null }
+  }
+  static getDerivedStateFromError(error) {
+    return { error }
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="flex min-h-dvh items-center justify-center bg-[var(--bg-canvas)] p-6">
+          <div className="panel max-w-md space-y-3 p-6 text-center">
+            <h1 className="font-display text-[20px] text-slate-900">Something went wrong</h1>
+            <p className="text-[12.5px] text-slate-600">{String(this.state.error?.message || 'An unexpected UI error occurred.')}</p>
+            <button type="button" className={btnPrimary} onClick={() => window.location.reload()}>
+              Reload Page
+            </button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
 export default function App() {
   return (
-    <StoreProvider>
-      <Shell />
-    </StoreProvider>
+    <AppErrorBoundary>
+      <StoreProvider>
+        <Shell />
+      </StoreProvider>
+    </AppErrorBoundary>
   )
 }
