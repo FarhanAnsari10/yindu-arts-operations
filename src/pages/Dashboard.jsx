@@ -394,11 +394,11 @@ export default function Dashboard({ go }) {
             </div>
           </div>
           <div className="flex gap-2">
-            <button type="button" className="flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12px] font-semibold text-orange-600 transition hover:bg-orange-50" onClick={() => go('dispatch')}>
-              Dispatch register <ChevronRight size={14} />
+            <button type="button" className="flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12px] font-semibold text-orange-600 transition hover:bg-orange-50" onClick={() => go('samples')}>
+              Sample Dispatched <ChevronRight size={14} />
             </button>
-            <button type="button" className="flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12px] font-semibold text-orange-600 transition hover:bg-orange-50" onClick={() => go('calendar')}>
-              Calendar <ChevronRight size={14} />
+            <button type="button" className="flex h-8 items-center gap-1 rounded-lg px-2.5 text-[12px] font-semibold text-orange-600 transition hover:bg-orange-50" onClick={() => go('order-tracing')}>
+              Order Tracing <ChevronRight size={14} />
             </button>
           </div>
         </div>
@@ -412,7 +412,7 @@ export default function Dashboard({ go }) {
                 .map((d) => {
                   const o = db.orders.find((x) => x.id === d.orderId)
                   return (
-                    <div key={d.id} className="cursor-pointer p-4 transition hover:bg-slate-50" onClick={() => go('dispatch')}>
+                    <div key={d.id} className="cursor-pointer p-4 transition hover:bg-slate-50" onClick={() => go('orders', { tab: 'dispatch' })}>
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono text-[12px] font-semibold text-orange-600">{d.orderId}</span>
                         <Badge tone="sage" dot>{d.qty} pcs</Badge>
@@ -447,7 +447,7 @@ export default function Dashboard({ go }) {
                     .map((d) => {
                       const o = db.orders.find((x) => x.id === d.orderId)
                       return (
-                        <tr key={d.id} className="cursor-pointer" onClick={() => go('dispatch')}>
+                        <tr key={d.id} className="cursor-pointer" onClick={() => go('orders', { tab: 'dispatch' })}>
                           <td className="whitespace-nowrap text-[12.5px] text-slate-600">{fmtDateTime(d.date)}</td>
                           <td className="font-mono text-[12px] font-semibold text-orange-600">{d.orderId}</td>
                           <td>

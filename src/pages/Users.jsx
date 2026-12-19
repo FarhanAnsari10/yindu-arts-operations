@@ -21,11 +21,35 @@ import { apiFetchAuditLogs } from '../lib/api.js'
 import { PERMISSIONS, fmtDateTime, useStore } from '../lib/store.jsx'
 import { Badge, Field, Modal, PageHeader, avatarCls, btnDanger, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 
-const ROLE_TONE = { owner: 'clay', admin: 'blue', employee: 'sage' }
+const ROLE_TONE = {
+  owner: 'clay',
+  admin: 'blue',
+  sample_head: 'gold',
+  order_manager: 'rose',
+  accounts_head: 'blue',
+  client_dispatch: 'sage',
+  employee: 'stone',
+}
+const ROLE_OPTIONS = [
+  ['owner', 'Owner & Admin'],
+  ['admin', 'Admin'],
+  ['sample_head', 'Sample Department Head'],
+  ['order_manager', 'Order Management'],
+  ['accounts_head', 'Accounts Head'],
+  ['client_dispatch', 'Client Dispatch'],
+  ['employee', 'Employee'],
+]
 const PERM_LABELS = {
   'catalogue:write': 'Add & edit models and photos',
   'catalogue:delete': 'Delete models from library',
-  'orders:write': 'Create orders & record dispatches',
+  'orders:write': 'Place & update orders',
+  'orders:followup': 'Add & update order follow-ups',
+  'dispatch:write': 'Record client dispatches & update status',
+  'samples:write': 'Manage sample dispatches, returns & images',
+  'pricing:read': 'View Pricing Management',
+  'pricing:write': 'Add, edit & delete pricing entries',
+  'costing_papers:read': 'View model costing papers',
+  'costing_papers:write': 'Upload, edit & replace costing papers',
   'excel:import': 'Import Excel workbooks',
   'allocations:approve': 'Approve or reject material requests (never own)',
   'users:manage': 'Manage team members, roles & audit logs',
@@ -347,7 +371,7 @@ export default function UsersPage({ go }) {
                   <td className="sticky left-0 z-10 bg-white">
                     <span className="font-medium text-slate-900">{PERM_LABELS[p]}</span>
                   </td>
-                  {['owner', 'admin', 'employee'].map((r) => (
+                  {['owner', 'admin', 'sample_head', 'order_manager', 'accounts_head', 'client_dispatch', 'employee'].map((r) => (
                     <td key={r}>
                       {PERMISSIONS[r].includes(p) ? (
                         <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-emerald-50 text-emerald-600" aria-label="Permitted">
@@ -509,9 +533,9 @@ export default function UsersPage({ go }) {
             </Field>
             <Field label="Role">
               <select className={inputCls} value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
-                <option value="employee">Employee</option>
-                <option value="admin">Admin</option>
-                <option value="owner">Owner</option>
+                {ROLE_OPTIONS.map(([val, lbl]) => (
+                  <option key={val} value={val}>{lbl}</option>
+                ))}
               </select>
             </Field>
             <Field label="Temporary password *" className="sm:col-span-2">
@@ -575,9 +599,9 @@ export default function UsersPage({ go }) {
           <form onSubmit={saveEdit} method="POST" className="grid gap-4 sm:grid-cols-2">
             <Field label="Role">
               <select autoFocus className={inputCls} value={edit.role} onChange={(e) => setEdit({ ...edit, role: e.target.value })}>
-                <option value="employee">Employee</option>
-                <option value="admin">Admin</option>
-                <option value="owner">Owner</option>
+                {ROLE_OPTIONS.map(([val, lbl]) => (
+                  <option key={val} value={val}>{lbl}</option>
+                ))}
               </select>
             </Field>
             <Field label="Designation">

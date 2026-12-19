@@ -206,12 +206,118 @@ class Order(Base):
     location = Column(Text, default="")
     required_qty = Column(Float, default=0.0, nullable=False)
     unit = Column(Text, default="pcs", nullable=False)
+    factory_name = Column(Text, default="", index=True)
+    order_rate = Column(Float, default=0.0, nullable=False)
+    total_value = Column(Float, default=0.0, nullable=False)
     order_date = Column(Text, default="", index=True)
     dispatch_date = Column(Text, default="", index=True)
+    expected_completion_date = Column(Text, default="", index=True)
     delivery_date = Column(Text, default="", index=True)
+    order_placed_by = Column(Text, default="")
+    assigned_employee = Column(Text, default="", index=True)
+    status = Column(Text, default="Order Placed", nullable=False, index=True)
     notes = Column(Text, default="")
+    version = Column(Integer, default=1, nullable=False)
     created_by_uid = Column(Text, default="")
     created_by_name = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class OrderFollowUp(Base):
+    __tablename__ = "order_follow_ups"
+    id = Column(Integer, primary_key=True)
+    order_id = Column(Integer, ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)
+    order_code = Column(Text, default="", index=True)
+    model_no = Column(Text, default="", index=True)
+    follow_up_date = Column(Text, default="", index=True)
+    employee_name = Column(Text, default="", index=True)
+    contact = Column(Text, default="")
+    details = Column(Text, default="")
+    current_progress = Column(Text, default="")
+    pending_work = Column(Text, default="")
+    next_follow_up_date = Column(Text, default="", index=True)
+    remarks = Column(Text, default="")
+    created_by_uid = Column(Text, default="")
+    created_by_name = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class SampleDispatch(Base):
+    __tablename__ = "sample_dispatches"
+    id = Column(Integer, primary_key=True)
+    sample_code = Column(Text, unique=True, nullable=False, index=True)
+    model_id = Column(Integer, ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True)
+    model_no = Column(Text, default="", index=True)
+    model_image_url = Column(Text, default="")
+    factory_name = Column(Text, default="", index=True)
+    sample_sent_by = Column(Text, default="")
+    sample_sending_date = Column(Text, default="", index=True)
+    sent_sample_image_path = Column(Text, default="")
+    sent_sample_image_url = Column(Text, default="")
+    sample_returning_date = Column(Text, default="", index=True)
+    receiving_factory_name = Column(Text, default="")
+    sample_received_by = Column(Text, default="")
+    remark_1 = Column(Text, default="")
+    remark_2 = Column(Text, default="")
+    extra_cols_json = Column(Text, default="{}", nullable=False)
+    history_json = Column(Text, default="[]", nullable=False)
+    version = Column(Integer, default=1, nullable=False)
+    created_by_uid = Column(Text, default="")
+    created_by_name = Column(Text, default="")
+    updated_by_name = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class PricingRecord(Base):
+    __tablename__ = "pricing_records"
+    id = Column(Integer, primary_key=True)
+    pricing_code = Column(Text, unique=True, nullable=False, index=True)
+    model_id = Column(Integer, ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True)
+    model_no = Column(Text, default="", index=True)
+    product_image_url = Column(Text, default="")
+    rate = Column(Float, default=0.0, nullable=False)
+    quantity = Column(Float, default=1.0, nullable=False)
+    total_amount = Column(Float, default=0.0, nullable=False)
+    factory_name = Column(Text, default="", index=True)
+    work_type = Column(Text, default="", index=True)
+    price_date = Column(Text, default="", index=True)
+    unit = Column(Text, default="Per Piece", nullable=False)
+    custom_unit = Column(Text, default="")
+    remarks = Column(Text, default="")
+    extra_cols_json = Column(Text, default="{}", nullable=False)
+    history_json = Column(Text, default="[]", nullable=False)
+    version = Column(Integer, default=1, nullable=False)
+    created_by_uid = Column(Text, default="")
+    created_by_name = Column(Text, default="")
+    updated_by_name = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class CustomFieldConfig(Base):
+    __tablename__ = "custom_field_configs"
+    id = Column(Integer, primary_key=True)
+    module_key = Column(Text, unique=True, nullable=False, index=True)  # sample_dispatches | pricing_records
+    columns_json = Column(Text, default="[]", nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class CostingPaper(Base):
+    __tablename__ = "costing_papers"
+    id = Column(Integer, primary_key=True)
+    paper_code = Column(Text, unique=True, nullable=False, index=True)
+    model_id = Column(Integer, ForeignKey("models.id", ondelete="CASCADE"), nullable=False, index=True)
+    model_no = Column(Text, default="", index=True)
+    title = Column(Text, nullable=False)
+    notes = Column(Text, default="")
+    pages_json = Column(Text, default="[]", nullable=False)
+    version = Column(Integer, default=1, nullable=False)
+    version_history_json = Column(Text, default="[]", nullable=False)
+    uploaded_by_uid = Column(Text, default="")
+    uploaded_by_name = Column(Text, default="")
     created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
@@ -565,6 +671,14 @@ def init_db():
             ("monthly_order_sheets", "is_archived", "BOOLEAN DEFAULT FALSE"),
             ("monthly_order_rows", "version", "INTEGER DEFAULT 1"),
             ("orders", "unit", "TEXT DEFAULT 'pcs'"),
+            ("orders", "factory_name", "TEXT DEFAULT ''"),
+            ("orders", "order_rate", "DOUBLE PRECISION DEFAULT 0"),
+            ("orders", "total_value", "DOUBLE PRECISION DEFAULT 0"),
+            ("orders", "expected_completion_date", "TEXT DEFAULT ''"),
+            ("orders", "order_placed_by", "TEXT DEFAULT ''"),
+            ("orders", "assigned_employee", "TEXT DEFAULT ''"),
+            ("orders", "status", "TEXT DEFAULT 'Order Placed'"),
+            ("orders", "version", "INTEGER DEFAULT 1"),
         ]
         for col_name in excel_extra_cols:
             default_val = "'{}'" if col_name == "dates_json" else "''"
@@ -587,6 +701,9 @@ def init_db():
             ("ix_excel_records_batch_id", "CREATE INDEX IF NOT EXISTS ix_excel_records_batch_id ON excel_records (batch_id)"),
             ("ix_excel_records_customer", "CREATE INDEX IF NOT EXISTS ix_excel_records_customer ON excel_records (customer)"),
             ("ix_excel_records_status", "CREATE INDEX IF NOT EXISTS ix_excel_records_status ON excel_records (status)"),
+            ("ix_orders_factory_name", "CREATE INDEX IF NOT EXISTS ix_orders_factory_name ON orders (factory_name)"),
+            ("ix_orders_assigned_employee", "CREATE INDEX IF NOT EXISTS ix_orders_assigned_employee ON orders (assigned_employee)"),
+            ("ix_orders_status", "CREATE INDEX IF NOT EXISTS ix_orders_status ON orders (status)"),
         ]
         for idx_name, idx_sql in pg_index_migrations:
             if idx_name not in pg_indexes:
@@ -671,6 +788,21 @@ def init_db():
             order_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(orders)")).fetchall()}
             if "unit" not in order_cols:
                 conn.execute(text("ALTER TABLE orders ADD COLUMN unit TEXT DEFAULT 'pcs' NOT NULL"))
+            for oname, odef in (
+                ("factory_name", "TEXT DEFAULT ''"),
+                ("order_rate", "REAL DEFAULT 0 NOT NULL"),
+                ("total_value", "REAL DEFAULT 0 NOT NULL"),
+                ("expected_completion_date", "TEXT DEFAULT ''"),
+                ("order_placed_by", "TEXT DEFAULT ''"),
+                ("assigned_employee", "TEXT DEFAULT ''"),
+                ("status", "TEXT DEFAULT 'Order Placed' NOT NULL"),
+                ("version", "INTEGER DEFAULT 1 NOT NULL"),
+            ):
+                if oname not in order_cols:
+                    conn.execute(text(f"ALTER TABLE orders ADD COLUMN {oname} {odef}"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_factory_name ON orders (factory_name)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_assigned_employee ON orders (assigned_employee)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_status ON orders (status)"))
 
     seed_default_users()
     seed_default_materials()
@@ -837,17 +969,44 @@ def seed_default_users():
     default_pw = os.getenv("BOOTSTRAP_DEFAULT_PASSWORD", "Yindu@2026")
     db = SessionLocal()
     try:
-        if db.query(User.id).first() is not None:
-            return
         pw_hash = hash_password(default_pw)
-        initial_users = [
-            ("u-owner", "afzal", "Afzal", "AF", "owner", "Owner", "owner"),
-            ("u-admin", "vikram", "Vikram Shah", "VS", "admin", "Admin / Operations", "blue"),
-            ("u-anita", "anita", "Anita Verma", "AV", "employee", "Embroidery artisan", "rose"),
-            ("u-karan", "karan", "Karan Patel", "KP", "employee", "Mirror-work artisan", "blue"),
-            ("u-meena", "meena", "Meena Nair", "MN", "employee", "Applique artisan", "sage"),
+        if db.query(User.id).first() is None:
+            initial_users = [
+                ("u-owner", "afzal", "Afzal", "AF", "owner", "Owner & Super Admin", "owner"),
+                ("u-admin", "vikram", "Vikram Shah", "VS", "admin", "Admin / Operations", "blue"),
+                ("u-anita", "anita", "Anita Verma", "AV", "employee", "Embroidery artisan", "rose"),
+                ("u-karan", "karan", "Karan Patel", "KP", "employee", "Mirror-work artisan", "blue"),
+                ("u-meena", "meena", "Meena Nair", "MN", "employee", "Applique artisan", "sage"),
+            ]
+            for uid, username, name, initials, role, designation, tint in initial_users:
+                db.add(
+                    User(
+                        uid=uid,
+                        username=username,
+                        name=name,
+                        initials=initials,
+                        role=role,
+                        designation=designation,
+                        tint=tint,
+                        password_hash=pw_hash,
+                        must_change_password=True,
+                        active=True,
+                    )
+                )
+            db.flush()
+
+        # Ensure requested department heads exist without altering existing accounts or Afzal's owner role/password
+        required_staff = [
+            ("u-arshad", "arshad", "Arshad", "AR", "sample_head", "Sample Department Head", "gold"),
+            ("u-aarti", "aarti", "Aarti Madam", "AM", "order_manager", "Order Management", "rose"),
+            ("u-sikandar", "sikandar", "Sikandar", "SK", "accounts_head", "Accounts Head", "blue"),
+            ("u-simran", "simran", "Simran", "SM", "client_dispatch", "Client Dispatch", "sage"),
         ]
-        for uid, username, name, initials, role, designation, tint in initial_users:
+        existing_usernames = {u[0].lower() for u in db.query(User.username).all()}
+        existing_uids = {u[0] for u in db.query(User.uid).all()}
+        for uid, username, name, initials, role, designation, tint in required_staff:
+            if username.lower() in existing_usernames or uid in existing_uids:
+                continue
             db.add(
                 User(
                     uid=uid,

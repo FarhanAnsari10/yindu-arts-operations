@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Camera, ImagePlus, Loader2, QrCode, Save, Sparkles, X } from 'lucide-react'
 import { CATEGORIES, makeQrId, nextModelNo } from '../lib/seed.js'
 import { filesToDataURLs } from '../lib/clip.js'
-import { apiExtractImageMetadata, apiFetchWorkCategories, apiSaveModelWorkCategories } from '../lib/api.js'
+import { apiExtractImageMetadata, apiFetchWorkCategories, apiSaveModelWorkCategories, apiUploadCostingPaper } from '../lib/api.js'
 import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { todayISO, useStore } from '../lib/store.jsx'
 import { WorkCategoryCostingEditor, WorkCategoryManagerModal } from '../components/WorkCategoryCosting.jsx'
+import CostingPapersSection from '../components/CostingPapersSection.jsx'
 import { Badge, Field, PageHeader, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 import { QrImage } from './Catalogue.jsx'
 
@@ -30,6 +31,7 @@ export default function AddModel({ go }) {
   const [extracting, setExtracting] = useState(false)
   const [aiMeta, setAiMeta] = useState(null)
   const [workItems, setWorkItems] = useState([])
+  const [pendingPapers, setPendingPapers] = useState([])
   const [catTree, setCatTree] = useState([])
   const [catManagerOpen, setCatManagerOpen] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -39,7 +41,7 @@ export default function AddModel({ go }) {
   const cameraRef = useRef(null)
 
   const isDirty = Boolean(
-    form.modelNo.trim() || form.name.trim() || form.maker.trim() || form.material.trim() || form.description.trim() || photos.length || workItems.length,
+    form.modelNo.trim() || form.name.trim() || form.maker.trim() || form.material.trim() || form.description.trim() || photos.length || workItems.length || pendingPapers.length,
   )
   useUnsavedChanges(isDirty && !saving, 'Add New Model')
 
@@ -129,6 +131,17 @@ export default function AddModel({ go }) {
             false,
           )
         } catch { /* non-fatal */ }
+      }
+      if (created.fromBackend && pendingPapers.length > 0) {
+        for (const p of pendingPapers) {
+          try {
+            await apiUploadCostingPaper(created.modelNo, {
+              title: p.title || '',
+              notes: p.notes || '',
+              files: p.files || [],
+            })
+          } catch { /* non-fatal */ }
+        }
       }
       try { sessionStorage.removeItem(DRAFT_KEY) } catch { /* ignore */ }
       showToast(
@@ -372,6 +385,14 @@ export default function AddModel({ go }) {
                 />
               </div>
             )}
+
+            <div className="mt-5 border-t border-slate-200 pt-4">
+              <CostingPapersSection
+                mode="pending"
+                pendingPapers={pendingPapers}
+                onPendingChange={setPendingPapers}
+              />
+            </div>
 
             {error && (
               <p role="alert" className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[12px] font-medium text-rose-700">

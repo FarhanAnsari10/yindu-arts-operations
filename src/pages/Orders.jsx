@@ -1,7 +1,6 @@
 import { useMemo, useRef, useState } from 'react'
-import { CalendarDays, Download, Loader2, PackageCheck, Pencil, Plus, RotateCcw, Search, Shirt, Trash2, Truck, X } from 'lucide-react'
+import { ClipboardList, Download, Loader2, PackageCheck, Pencil, Plus, RotateCcw, Search, Shirt, Trash2, Truck, X } from 'lucide-react'
 import { exportRowsToExcel } from '../lib/excel.js'
-import DispatchCalendar from './DispatchCalendar.jsx'
 import { ORDER_UNITS, dispatchedQty, fmtDate, fmtINR, orderStatus, orderUnit, todayISO, useStore } from '../lib/store.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls, statusTone } from '../components/ui.jsx'
@@ -283,7 +282,7 @@ export default function Orders({ tab, setTab, go }) {
     <>
       <PageHeader
         eyebrow="Production · Material Dispatch"
-        title={tab === 'calendar' ? 'Dispatch Calendar' : tab === 'dispatch' ? 'Dispatch register' : 'Orders & Material Dispatches'}
+        title={tab === 'dispatch' ? 'Client Dispatch Register' : 'Orders & Client Dispatches'}
         sub="Required vs dispatched quantities are tracked live across pcs, pairs, meters, and sets — click Edit to update details or add the delivery date later, and click Dispatch to record sent quantities."
         actions={
           <>
@@ -304,11 +303,10 @@ export default function Orders({ tab, setTab, go }) {
         }
       />
 
-      <div className="mb-6 flex w-full flex-wrap gap-1 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm sm:inline-flex sm:w-auto" role="tablist" aria-label="Orders or dispatch">
+      <div className="mb-6 flex w-full flex-wrap items-center gap-1 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-sm sm:inline-flex sm:w-auto" role="tablist" aria-label="Orders or dispatch">
         {[
           ['orders', `Orders (${enriched.length})`, Shirt],
-          ['dispatch', `Material Dispatches (${db.dispatches.length})`, Truck],
-          ['calendar', 'Dispatch Calendar', CalendarDays],
+          ['dispatch', `Client Dispatches (${db.dispatches.length})`, Truck],
         ].map(([k, label, Icon]) => (
           <button
             key={k}
@@ -325,6 +323,13 @@ export default function Orders({ tab, setTab, go }) {
             <Icon size={14} /> {label}
           </button>
         ))}
+        <button
+          type="button"
+          onClick={() => go('order-tracing')}
+          className="inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[12px] font-semibold text-orange-700 transition hover:bg-orange-50"
+        >
+          <ClipboardList size={14} /> Order Tracing &amp; Follow-Up →
+        </button>
       </div>
 
       <section className="mb-6 grid grid-cols-1 gap-3.5 min-[360px]:grid-cols-2 xl:grid-cols-4 xl:gap-4">
@@ -355,9 +360,7 @@ export default function Orders({ tab, setTab, go }) {
         <StatCard label="Completed orders" value={`${totals.completed} / ${enriched.length}`} hint={currentUser ? `Signed in as ${currentUser.name}` : ''} icon={PackageCheck} accent="blue" index={4} />
       </section>
 
-      {tab === 'calendar' ? (
-        <DispatchCalendar go={go} setTab={setTab} />
-      ) : tab === 'orders' ? (
+      {tab === 'orders' ? (
         enriched.length ? (
           <section className="panel overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 sm:px-6">

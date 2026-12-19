@@ -9,9 +9,11 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardList,
   Download,
   FileSpreadsheet,
   Grid2X2,
+  IndianRupee,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -23,6 +25,7 @@ import {
   QrCode,
   ScanLine,
   Search,
+  Send,
   Settings2,
   Share,
   ShieldCheck,
@@ -53,7 +56,9 @@ import AddModel from './pages/AddModel.jsx'
 import ModelDetail from './pages/ModelDetail.jsx'
 import QrScanner from './pages/QrScanner.jsx'
 import DateSearch from './pages/DateSearch.jsx'
-import Costing from './pages/Costing.jsx'
+import SampleDispatched from './pages/SampleDispatched.jsx'
+import OrderTracing from './pages/OrderTracing.jsx'
+import PricingManagement from './pages/PricingManagement.jsx'
 
 const avatarCls = (tint = 'sage') => `avatar avatar-${tint}`
 const SHORTCUT_PAGES = new Set([
@@ -61,14 +66,14 @@ const SHORTCUT_PAGES = new Set([
   'catalogue',
   'add-model',
   'similarity',
-  'costing',
+  'pricing',
   'qr',
   'qr-scan',
   'excel',
   'date-search',
   'orders',
-  'dispatch',
-  'calendar',
+  'samples',
+  'order-tracing',
   'allocations',
   'reports',
   'users',
@@ -77,7 +82,7 @@ const SHORTCUT_PAGES = new Set([
 ])
 
 function Shell() {
-  const { db, backend, authReady, catalogueMeta, costings, excelCount, currentUser, logout, toast, setToast, showToast, isOwner, can } = useStore()
+  const { db, backend, authReady, catalogueMeta, excelCount, currentUser, logout, toast, setToast, showToast, isOwner, can } = useStore()
   const { installed, canPrompt, ios, android, promptInstall } = usePwaInstall()
   const [page, setPage] = useState('dashboard')
   const [orderTab, setOrderTab] = useState('orders')
@@ -103,7 +108,9 @@ function Shell() {
   const [detailEdit, setDetailEdit] = useState(false)
   const [similarityFrom, setSimilarityFrom] = useState('')
   const [similarityQuery, setSimilarityQuery] = useState('')
-  const [costingModelNo, setCostingModelNo] = useState('')
+  const [pricingModelNo, setPricingModelNo] = useState('')
+  const [samplesModelNo, setSamplesModelNo] = useState('')
+  const [tracingModelNo, setTracingModelNo] = useState('')
   const [dateSearchFilter, setDateSearchFilter] = useState(null)
   const [historyStack, setHistoryStack] = useState([])
   const [pendingNav, setPendingNav] = useState(null)
@@ -128,14 +135,14 @@ function Shell() {
     'add-model': 'Add New Model',
     'model-detail': 'Model Details',
     similarity: 'AI Visual Search',
-    costing: 'Costing Calculator',
+    pricing: 'Pricing Management',
     qr: 'QR Labels',
     'qr-scan': 'QR Scanner',
     excel: 'Excel Manager',
     'date-search': 'Search & Export',
     orders: 'Orders',
-    dispatch: 'Dispatch',
-    calendar: 'Dispatch Calendar',
+    samples: 'Sample Dispatched Details',
+    'order-tracing': 'Order Tracing & Follow-Up',
     allocations: 'Material Management',
     reports: 'Reports & Logs',
     users: 'Users & Permissions',
@@ -151,15 +158,16 @@ function Shell() {
     detailEdit,
     similarityFrom,
     similarityQuery,
-    costingModelNo,
+    pricingModelNo,
+    samplesModelNo,
+    tracingModelNo,
     dateSearchFilter,
   })
 
   const labelForSnapshot = (snap) => {
     if (!snap) return 'Overview'
     if (snap.page === 'orders') {
-      if (snap.orderTab === 'dispatch') return 'Dispatch'
-      if (snap.orderTab === 'calendar') return 'Dispatch Calendar'
+      if (snap.orderTab === 'dispatch') return 'Client Dispatches'
       return 'Orders'
     }
     if (snap.page === 'model-detail' && snap.detailModelNo) return snap.detailModelNo
@@ -174,7 +182,9 @@ function Shell() {
     setDetailEdit(Boolean(snap.detailEdit))
     setSimilarityFrom(snap.similarityFrom || '')
     setSimilarityQuery(snap.similarityQuery || '')
-    setCostingModelNo(snap.costingModelNo || '')
+    setPricingModelNo(snap.pricingModelNo || '')
+    setSamplesModelNo(snap.samplesModelNo || '')
+    setTracingModelNo(snap.tracingModelNo || '')
     setDateSearchFilter(snap.dateSearchFilter || null)
     setMenuOpen(false)
     setUserMenu(false)
@@ -193,7 +203,8 @@ function Shell() {
         window.history.pushState({ yinduSnap: true, idx: Date.now() }, '', window.location.href)
       } catch { /* ignore history restrictions */ }
     }
-    const requestedModelNo = target === 'costing' ? params.openModelNo : (params.openModelNo ?? params.modelNo)
+    const keepModelNoTarget = target === 'pricing' || target === 'samples' || target === 'order-tracing'
+    const requestedModelNo = keepModelNoTarget ? params.openModelNo : (params.openModelNo ?? params.modelNo)
     if (requestedModelNo !== undefined && requestedModelNo !== null && requestedModelNo !== '') {
       setDetailModelNo(String(requestedModelNo))
       setDetailModel(params.model || null)
@@ -207,23 +218,32 @@ function Shell() {
       window.scrollTo({ top: 0, behavior: 'instant' })
       return
     }
-    if (target === 'costing') {
-      setCostingModelNo(params.modelNo || '')
+    if (target === 'pricing') {
+      setPricingModelNo(params.modelNo || '')
+    }
+    if (target === 'samples') {
+      setSamplesModelNo(params.modelNo || '')
+    }
+    if (target === 'order-tracing') {
+      setTracingModelNo(params.modelNo || '')
     }
     if (params.fromModelNo) setSimilarityFrom(params.fromModelNo)
     if (params.initialQuery !== undefined) setSimilarityQuery(params.initialQuery)
     if (target === 'date-search') {
       setDateSearchFilter(params.filter || (params.sourceFile || params.batchId ? { sourceFile: params.sourceFile || '', batchId: params.batchId || '' } : null))
     }
-    if (target === 'dispatch') {
-      setOrderTab('dispatch')
+    if (target === 'orders') {
+      setOrderTab(params.tab === 'dispatch' ? 'dispatch' : 'orders')
       setPage('orders')
+    } else if (target === 'dispatch') {
+      setSamplesModelNo(params.modelNo || '')
+      setPage('samples')
     } else if (target === 'calendar') {
-      setOrderTab('calendar')
-      setPage('orders')
-    } else if (target === 'orders') {
-      setOrderTab(params.tab || 'orders')
-      setPage('orders')
+      setTracingModelNo(params.modelNo || '')
+      setPage('order-tracing')
+    } else if (target === 'costing') {
+      setPricingModelNo(params.modelNo || '')
+      setPage('pricing')
     } else {
       setPage(target)
     }
@@ -247,13 +267,12 @@ function Shell() {
   }
 
   const go = (target, params = {}) => {
-    const requestedModelNo = target === 'costing' ? params.openModelNo : (params.openModelNo ?? params.modelNo)
+    const keepModelNoTarget = target === 'pricing' || target === 'samples' || target === 'order-tracing'
+    const requestedModelNo = keepModelNoTarget ? params.openModelNo : (params.openModelNo ?? params.modelNo)
     const isSamePage =
       !requestedModelNo &&
       target === page &&
-      !(target === 'orders' && params.tab && params.tab !== orderTab) &&
-      !(target === 'dispatch' && orderTab !== 'dispatch') &&
-      !(target === 'calendar' && orderTab !== 'calendar')
+      !(target === 'orders' && params.tab && params.tab !== orderTab)
     if (params.skipGuard || isSamePage) {
       applyGo(target, params, Boolean(params.skipHistory || isSamePage))
       return
@@ -333,15 +352,7 @@ function Shell() {
       const sp = new URLSearchParams(window.location.search)
       const requested = sp.get('page')
       if (requested && SHORTCUT_PAGES.has(requested)) {
-        if (requested === 'dispatch') {
-          setOrderTab('dispatch')
-          setPage('orders')
-        } else if (requested === 'calendar') {
-          setOrderTab('calendar')
-          setPage('orders')
-        } else {
-          setPage(requested)
-        }
+        setPage(requested)
       }
     }
     parseDeepLink()
@@ -409,10 +420,12 @@ function Shell() {
         items: [
           { id: 'excel', label: 'Excel Manager', icon: FileSpreadsheet, count: excelCount, keywords: 'import workbook xlsx spreadsheet csv bulk monthly order status' },
           { id: 'date-search', label: 'Search & Export', icon: Search, keywords: 'retrieve date range filter excel records export' },
-          { id: 'orders', label: 'Order Management', icon: Shirt, count: db.orders.length, keywords: 'orders production customer quantity' },
-          { id: 'costing', label: 'Costing Calculator', icon: Calculator, count: costings.length || undefined, keywords: 'costing calculator per piece hour labour quote margin' },
-          { id: 'dispatch', label: 'Dispatch Management', icon: Truck, keywords: 'dispatches shipping sent delivery' },
-          { id: 'calendar', label: 'Dispatch Calendar', icon: CalendarDays, keywords: 'schedule dates monthly' },
+          { id: 'orders', label: 'Order Management', icon: Shirt, count: db.orders.length, keywords: 'orders production customer quantity client dispatch' },
+          { id: 'samples', label: 'Sample Dispatched Details', icon: Send, keywords: 'sample dispatched returning factory arshad sent received' },
+          { id: 'order-tracing', label: 'Order Tracing & Follow-Up', icon: ClipboardList, keywords: 'order tracing follow up status progress factory client aarti simran' },
+          ...(can('pricing:read')
+            ? [{ id: 'pricing', label: 'Pricing Management', icon: IndianRupee, keywords: 'pricing rate factory unit piece metre set kg sikandar' }]
+            : []),
           {
             id: 'allocations',
             label: 'Material Management',
@@ -433,7 +446,7 @@ function Shell() {
         ],
       },
     ],
-    [modelTotalCount, excelCount, db.orders.length, costings.length, pendingAllocations, isOwner, currentUser?.must_change_password],
+    [modelTotalCount, excelCount, db.orders.length, pendingAllocations, isOwner, currentUser?.must_change_password, can],
   )
 
   const allNavItems = useMemo(() => navGroups.flatMap((g) => g.items), [navGroups])
@@ -488,23 +501,16 @@ function Shell() {
 
   const isActive = (id) =>
     page === id ||
-    (page === 'model-detail' && id === 'catalogue') ||
-    (page === 'orders' &&
-      ['orders', 'dispatch', 'calendar'].includes(id) &&
-      ((id === 'orders' && orderTab === 'orders') ||
-        (id === 'dispatch' && orderTab === 'dispatch') ||
-        (id === 'calendar' && orderTab === 'calendar')))
+    (page === 'model-detail' && id === 'catalogue')
 
   const currentLabel =
     page === 'model-detail'
       ? 'Model Detail & QR'
       : page === 'orders'
-        ? orderTab === 'calendar'
-          ? 'Dispatch Calendar'
-          : orderTab === 'dispatch'
-            ? 'Dispatch Management'
-            : 'Order Management'
-        : allNavItems.find((i) => i.id === page)?.label || 'Overview'
+        ? orderTab === 'dispatch'
+          ? 'Client Dispatch Register'
+          : 'Order Management'
+        : PAGE_LABELS[page] || allNavItems.find((i) => i.id === page)?.label || 'Overview'
 
   const submitGlobalSearch = (v) => {
     const next = typeof v === 'string' ? v : globalQuery
@@ -1178,7 +1184,9 @@ function Shell() {
             {page === 'excel' && <ExcelImport go={go} />}
             {page === 'date-search' && <DateSearch go={go} initialFilter={dateSearchFilter} />}
             {page === 'orders' && <Orders go={go} tab={orderTab} setTab={setOrderTab} />}
-            {page === 'costing' && <Costing go={go} initialModelNo={costingModelNo} />}
+            {page === 'samples' && <SampleDispatched go={go} initialModelNo={samplesModelNo} />}
+            {page === 'order-tracing' && <OrderTracing go={go} initialModelNo={tracingModelNo} />}
+            {page === 'pricing' && <PricingManagement go={go} initialModelNo={pricingModelNo} />}
             {page === 'allocations' && <Allocations />}
             {page === 'qr' && <QrLabels />}
             {page === 'qr-scan' && <QrScanner go={go} />}

@@ -31,6 +31,7 @@ from .db import (
     IS_POSTGRES,
     VECTOR_DIM,
     AuditLog,
+    CostingPaper,
     CostingRecord,
     CostingWorkItem,
     ExcelRecord,
@@ -41,13 +42,17 @@ from .db import (
     ModelWorkCategory,
     MonthlyOrderRow,
     Order,
+    OrderFollowUp,
     Photo,
+    PricingRecord,
+    SampleDispatch,
     User,
     Vector,
     get_db,
     init_db,
 )
 from .erp_routes import configure_erp_routes, router as erp_router
+from .final_routes import configure_final_routes, router as final_router
 from .excel_catalogue import parse_catalogue_xlsx
 from .security import sanitize_excel_cell
 from .storage import (
@@ -75,6 +80,7 @@ STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
 (STORAGE_ROOT / "photos").mkdir(parents=True, exist_ok=True)
 configure_auth(STORAGE_ROOT)
 configure_erp_routes(STORAGE_ROOT)
+configure_final_routes(STORAGE_ROOT)
 
 _raw_origins = os.getenv("CORS_ORIGINS", "")
 CORS_ORIGINS = [
@@ -138,6 +144,7 @@ async def security_headers_middleware(request: Request, call_next):
 
 app.include_router(auth_router)
 app.include_router(erp_router)
+app.include_router(final_router)
 
 
 @app.get("/storage/{file_path:path}")
@@ -841,6 +848,18 @@ def update_model(
         )
         db.query(MonthlyOrderRow).filter(or_(MonthlyOrderRow.model_id == model.id, func.lower(MonthlyOrderRow.model_no) == old_no.lower())).update(
             {MonthlyOrderRow.model_id: model.id, MonthlyOrderRow.model_no: new_no}, synchronize_session=False
+        )
+        db.query(OrderFollowUp).filter(func.lower(OrderFollowUp.model_no) == old_no.lower()).update(
+            {OrderFollowUp.model_no: new_no}, synchronize_session=False
+        )
+        db.query(SampleDispatch).filter(or_(SampleDispatch.model_id == model.id, func.lower(SampleDispatch.model_no) == old_no.lower())).update(
+            {SampleDispatch.model_id: model.id, SampleDispatch.model_no: new_no}, synchronize_session=False
+        )
+        db.query(PricingRecord).filter(or_(PricingRecord.model_id == model.id, func.lower(PricingRecord.model_no) == old_no.lower())).update(
+            {PricingRecord.model_id: model.id, PricingRecord.model_no: new_no}, synchronize_session=False
+        )
+        db.query(CostingPaper).filter(or_(CostingPaper.model_id == model.id, func.lower(CostingPaper.model_no) == old_no.lower())).update(
+            {CostingPaper.model_id: model.id, CostingPaper.model_no: new_no}, synchronize_session=False
         )
 
     expected_version = payload.get("expected_version")

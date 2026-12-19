@@ -72,9 +72,30 @@ export const fmtINR = (n) => `₹${Number(n || 0).toLocaleString('en-IN')}`
 
 // Role permissions (enforced in UI now; must be re-enforced in FastAPI backend — see docs/BACKEND.md)
 export const PERMISSIONS = {
-  owner: ['catalogue:write', 'catalogue:delete', 'orders:write', 'dispatch:write', 'excel:import', 'allocations:approve', 'users:manage', 'settings:manage', 'reports:export'],
-  admin: ['catalogue:write', 'orders:write', 'dispatch:write', 'excel:import', 'reports:export'],
-  employee: ['catalogue:write'],
+  owner: [
+    'catalogue:write', 'catalogue:delete', 'orders:write', 'orders:followup', 'dispatch:write',
+    'samples:write', 'pricing:read', 'pricing:write', 'costing_papers:read', 'costing_papers:write',
+    'excel:import', 'allocations:approve', 'users:manage', 'settings:manage', 'reports:export',
+  ],
+  admin: [
+    'catalogue:write', 'orders:write', 'orders:followup', 'dispatch:write',
+    'samples:write', 'pricing:read', 'pricing:write', 'costing_papers:read', 'costing_papers:write',
+    'excel:import', 'reports:export',
+  ],
+  sample_head: ['catalogue:write', 'samples:write', 'orders:followup', 'costing_papers:read'],
+  order_manager: ['catalogue:write', 'orders:write', 'orders:followup', 'costing_papers:read', 'reports:export'],
+  accounts_head: ['pricing:read', 'pricing:write', 'costing_papers:read', 'costing_papers:write', 'reports:export'],
+  client_dispatch: ['dispatch:write', 'orders:followup'],
+  employee: ['catalogue:write', 'costing_papers:read'],
+}
+export const ROLE_LABELS = {
+  owner: 'Owner & Admin',
+  admin: 'Admin',
+  sample_head: 'Sample Dept Head',
+  order_manager: 'Order Management',
+  accounts_head: 'Accounts Head',
+  client_dispatch: 'Client Dispatch',
+  employee: 'Employee',
 }
 export const can = (user, perm) =>
   !!user && ((Array.isArray(user.permissions) ? user.permissions : PERMISSIONS[user.role]) || []).includes(perm)

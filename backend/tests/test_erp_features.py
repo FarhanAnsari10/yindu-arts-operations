@@ -803,6 +803,349 @@ class ErpFeaturesTests(unittest.TestCase):
         nos = [it["model_no"] for it in r_q.json()["items"]]
         self.assertEqual(nos[:3], ["400", "4001", "1400"])
 
+    def _login_as(self, username: str) -> dict[str, str]:
+        return self._login(username)
+
+    def test_13_employee_roles_and_owner_protection(self) -> None:
+        # Ensure all 5 named employee accounts exist with expected roles
+        r_users = self.client.get("/api/users", headers=self.owner_headers)
+        self.assertEqual(r_users.status_code, 200, r_users.text)
+        by_user = {u["username"]: u for u in r_users.json()["items"]}
+        for uname, expected_role in (
+            ("afzal", "owner"),
+            ("arshad", "sample_head"),
+            ("aarti", "order_manager"),
+            ("sikandar", "accounts_head"),
+            ("simran", "client_dispatch"),
+        ):
+            self.assertIn(uname, by_user, f"Missing seeded account {uname}")
+            self.assertEqual(by_user[uname]["role"], expected_role)
+
+        # Nobody can downgrade/delete Afzal (owner)
+        afzal_id = by_user["afzal"]["id"]
+        r_bad = self.client.patch(
+            f"/api/users/{afzal_id}",
+            headers=self.owner_headers,
+            json={"role": "employee"},
+        )
+        self.assertIn(r_bad.status_code, (400, 403), r_bad.text)
+
+    def test_14_sample_dispatches_crud_image_custom_cols_and_history(self) -> None:
+        arshad_hdr = self._login_as("arshad")
+        sikandar_hdr = self._login_as("sikandar")
+
+        # Save custom columns (allowed for arshad / sample_head, denied for sikandar / accounts_head)
+        self.assertEqual(
+            self.client.put(
+                "/api/custom-fields/sample_dispatches",
+                headers=sikandar_hdr,
+                json={"columns": [{"label": "Rack Bin", "type": "text"}]},
+            ).status_code,
+            403,
+        )
+        r_cf = self.client.put(
+            "/api/custom-fields/sample_dispatches",
+            headers=arshad_hdr,
+            json={"columns": [{"label": "Rack Bin", "type": "text"}, {"label": "Weight (g)", "type": "number"}]},
+        )
+        self.assertEqual(r_cf.status_code, 200, r_cf.text)
+        self.assertEqual(len(r_cf.json()["columns"]), 2)
+
+        # Create sample dispatch
+        r_s = self.client.post(
+            "/api/sample-dispatches",
+            headers=arshad_hdr,
+            json={
+                "model_no": "400",
+                "factory_name": "Jaipur Zari Works",
+                "sample_sent_by": "Arshad",
+                "sample_sending_date": "2026-12-19",
+                "remark_1": "Handle carefully",
+                "extra_cols": {"rack_bin": "B-12", "weight_g": 240},
+            },
+        )
+        self.assertEqual(r_s.status_code, 201, r_s.text)
+        smp = r_s.json()["sample"]
+        self.assertEqual(smp["model_no"], "400")
+        self.assertEqual(smp["extra_cols"]["rack_bin"], "B-12")
+        self.assertEqual(len(smp["history"]), 1)
+
+        # Upload sent sample image & serve it back
+        r_img = self.client.post(
+            f"/api/sample-dispatches/{smp['id']}/image",
+            headers=arshad_hdr,
+            files={"file": ("sample.png", _png_bytes((20, 120, 200)), "image/png")},
+        )
+        self.assertEqual(r_img.status_code, 200, r_img.text)
+        img_url = r_img.json()["sample"]["sent_sample_image_url"]
+        self.assertTrue(img_url.startswith("/api/sample-dispatches/file/"))
+        r_get_img = self.client.get(img_url, headers=arshad_hdr)
+        self.assertEqual(r_get_img.status_code, 200)
+
+        # Update return date & receiving factory -> appends history
+        r_up = self.client.patch(
+            f"/api/sample-dispatches/{smp['id']}",
+            headers=arshad_hdr,
+            json={
+                "sample_returning_date": "2026-12-22",
+                "receiving_factory_name": "Yindu Main Unit",
+                "sample_received_by": "Afzal",
+                "remark_2": "Returned intact",
+            },
+        )
+        self.assertEqual(r_up.status_code, 200, r_up.text)
+        self.assertEqual(r_up.json()["sample"]["sample_returning_date"], "2026-12-22")
+        self.assertGreaterEqual(len(r_up.json()["sample"]["history"]), 3)
+
+        # Delete
+        self.assertEqual(
+            self.client.delete(f"/api/sample-dispatches/{smp['id']}", headers=arshad_hdr).status_code,
+            200,
+        )
+
+    def test_15_order_tracing_statuses_follow_ups_and_client_dispatch(self) -> None:
+        aarti_hdr = self._login_as("aarti")
+        arshad_hdr = self._login_as("arshad")
+        simran_hdr = self._login_as("simran")
+
+        # Verify all 14 order statuses exist
+        r_st = self.client.get("/api/order-statuses", headers=aarti_hdr)
+        self.assertEqual(r_st.status_code, 200)
+        statuses = r_st.json()["statuses"]
+        self.assertEqual(len(statuses), 14)
+        for s in (
+            "Order Placed", "Order Confirmed", "In Production", "Production Pending",
+            "Awaiting Material", "Sample Pending", "Sample Approved", "Ready for Dispatch",
+            "Partially Dispatched", "Dispatched to Client", "Delivered", "Completed",
+            "On Hold", "Cancelled",
+        ):
+            self.assertIn(s, statuses)
+
+        # Aarti creates order with factory, rate, completion date, assigned employee
+        r_o = self.client.post(
+            "/api/orders",
+            headers=aarti_hdr,
+            json={
+                "model_no": "400",
+                "customer": "Royal Couture",
+                "factory_name": "Surat Craft Unit",
+                "required_qty": 20,
+                "unit": "pcs",
+                "order_rate": 150,
+                "order_date": "2026-12-19",
+                "expected_completion_date": "2026-12-26",
+                "delivery_date": "2026-12-28",
+                "assigned_employee": "Aarti",
+                "status": "In Production",
+                "notes": "Urgent wedding order",
+            },
+        )
+        self.assertEqual(r_o.status_code, 201, r_o.text)
+        order = r_o.json()["order"]
+        self.assertEqual(order["total_value"], 3000.0)
+        self.assertEqual(order["status"], "In Production")
+
+        # Multiple follow-ups from Aarti & Arshad preserved (never overwritten)
+        r_fu1 = self.client.post(
+            f"/api/orders/{order['order_code']}/follow-ups",
+            headers=aarti_hdr,
+            json={
+                "follow_up_date": "2026-12-20",
+                "contact": "Ramesh +91-999",
+                "details": "Embroidery frames started",
+                "current_progress": "25%",
+                "pending_work": "15 pcs left",
+                "next_follow_up_date": "2026-12-22",
+            },
+        )
+        self.assertEqual(r_fu1.status_code, 201, r_fu1.text)
+
+        r_fu2 = self.client.post(
+            f"/api/orders/{order['order_code']}/follow-ups",
+            headers=arshad_hdr,
+            json={
+                "follow_up_date": "2026-12-22",
+                "contact": "Ramesh +91-999",
+                "details": "Sample approved by client",
+                "current_progress": "60%",
+                "pending_work": "Finishing",
+                "status": "Sample Approved",
+            },
+        )
+        self.assertEqual(r_fu2.status_code, 201, r_fu2.text)
+        self.assertEqual(r_fu2.json()["order_status"], "Sample Approved")
+
+        # Simran records partial dispatch -> status becomes Partially Dispatched
+        r_d1 = self.client.post(
+            "/api/dispatches",
+            headers=simran_hdr,
+            json={"order_code": order["order_code"], "qty": 8, "dispatch_date": "2026-12-25", "note": "First lot"},
+        )
+        self.assertEqual(r_d1.status_code, 201, r_d1.text)
+
+        r_tr = self.client.get(f"/api/order-tracing?order_code={order['order_code']}", headers=simran_hdr)
+        self.assertEqual(r_tr.status_code, 200)
+        item = r_tr.json()["items"][0]
+        self.assertEqual(item["follow_up_count"], 2)
+        self.assertEqual(item["dispatched_qty"], 8.0)
+        self.assertEqual(item["remaining_qty"], 12.0)
+        self.assertEqual(item["status"], "Partially Dispatched")
+
+        # Simran dispatches remaining 12 -> status becomes Dispatched to Client
+        r_d2 = self.client.post(
+            "/api/dispatches",
+            headers=simran_hdr,
+            json={"order_code": order["order_code"], "qty": 12, "dispatch_date": "2026-12-27", "note": "Final lot"},
+        )
+        self.assertEqual(r_d2.status_code, 201, r_d2.text)
+        r_tr2 = self.client.get(f"/api/order-tracing?order_code={order['order_code']}", headers=simran_hdr)
+        self.assertEqual(r_tr2.json()["items"][0]["status"], "Dispatched to Client")
+
+    def test_16_pricing_management_units_auto_total_and_history(self) -> None:
+        sikandar_hdr = self._login_as("sikandar")
+        arshad_hdr = self._login_as("arshad")
+
+        # Sample head cannot access Pricing Management
+        self.assertEqual(self.client.get("/api/pricing", headers=arshad_hdr).status_code, 403)
+
+        r_list0 = self.client.get("/api/pricing", headers=sikandar_hdr)
+        self.assertEqual(r_list0.status_code, 200)
+        units = r_list0.json()["units"]
+        self.assertEqual(len(units), 10)
+        for u in (
+            "Per Piece", "Per Metre", "Per Pair", "Per Set", "Per Kilogram",
+            "Per Gram", "Per Roll", "Per Yard", "Per Dozen", "Custom Units",
+        ):
+            self.assertIn(u, units)
+
+        # Custom pricing column
+        r_cf = self.client.put(
+            "/api/custom-fields/pricing_records",
+            headers=sikandar_hdr,
+            json={"columns": [{"label": "GST %", "type": "number"}]},
+        )
+        self.assertEqual(r_cf.status_code, 200)
+
+        # Create pricing entry with auto total (rate * qty)
+        r_p = self.client.post(
+            "/api/pricing",
+            headers=sikandar_hdr,
+            json={
+                "model_no": "400",
+                "rate": 125.5,
+                "quantity": 10,
+                "factory_name": "Jaipur Zari Works",
+                "work_type": "3D Floral Work",
+                "price_date": "2026-12-19",
+                "unit": "Per Metre",
+                "remarks": "Initial quote",
+                "extra_cols": {"gst": 5},
+            },
+        )
+        self.assertEqual(r_p.status_code, 201, r_p.text)
+        prc = r_p.json()["pricing"]
+        self.assertEqual(prc["total_amount"], 1255.0)
+        self.assertEqual(len(prc["history"]), 1)
+
+        # Update price -> recalculates total & records history
+        r_up = self.client.patch(
+            f"/api/pricing/{prc['id']}",
+            headers=sikandar_hdr,
+            json={"rate": 140, "quantity": 12, "unit": "Custom Units", "custom_unit": "Per Panel"},
+        )
+        self.assertEqual(r_up.status_code, 200, r_up.text)
+        up = r_up.json()["pricing"]
+        self.assertEqual(up["total_amount"], 1680.0)
+        self.assertEqual(up["effective_unit"], "Per Panel")
+        self.assertEqual(len(up["history"]), 2)
+        self.assertEqual(up["history"][1]["prev_rate"], 125.5)
+
+        self.assertEqual(
+            self.client.delete(f"/api/pricing/{prc['id']}", headers=sikandar_hdr).status_code,
+            200,
+        )
+
+    def test_17_costing_papers_multipage_versions_and_cascade_rename(self) -> None:
+        sikandar_hdr = self._login_as("sikandar")
+        simran_hdr = self._login_as("simran")
+
+        # Client dispatch cannot view costing papers
+        self.assertEqual(
+            self.client.get("/api/models/400/costing-papers", headers=simran_hdr).status_code,
+            403,
+        )
+
+        # Multi-page upload (PDF + PNG)
+        r_up = self.client.post(
+            "/api/models/400/costing-papers",
+            headers=sikandar_hdr,
+            data={"title": "Main Costing Sheet", "notes": "2-page initial"},
+            files=[
+                ("files", ("sheet1.pdf", b"%PDF-1.4\n%fake\n", "application/pdf")),
+                ("files", ("sheet2.png", _png_bytes((200, 100, 50)), "image/png")),
+            ],
+        )
+        self.assertEqual(r_up.status_code, 201, r_up.text)
+        paper = r_up.json()["paper"]
+        self.assertEqual(paper["page_count"], 2)
+        self.assertEqual(paper["version"], 1)
+
+        # Add page -> v2 keeps v1 in version_history
+        r_add = self.client.post(
+            f"/api/costing-papers/{paper['id']}/pages",
+            headers=sikandar_hdr,
+            files=[("files", ("sheet3.jpg", _png_bytes((50, 180, 90)), "image/jpeg"))],
+        )
+        self.assertEqual(r_add.status_code, 200, r_add.text)
+        self.assertEqual(r_add.json()["paper"]["page_count"], 3)
+        self.assertEqual(r_add.json()["paper"]["version"], 2)
+        self.assertEqual(len(r_add.json()["paper"]["version_history"]), 1)
+
+        # Replace -> v3 keeps v1 and v2
+        r_rep = self.client.put(
+            f"/api/costing-papers/{paper['id']}",
+            headers=sikandar_hdr,
+            data={"title": "Revised Costing Sheet"},
+            files=[("files", ("final.pdf", b"%PDF-1.4\n%revised\n", "application/pdf"))],
+        )
+        self.assertEqual(r_rep.status_code, 200, r_rep.text)
+        rep = r_rep.json()["paper"]
+        self.assertEqual(rep["page_count"], 1)
+        self.assertEqual(rep["version"], 3)
+        self.assertEqual(len(rep["version_history"]), 2)
+
+        # Serve current file & previous v1 file
+        self.assertEqual(
+            self.client.get(f"/api/costing-papers/{paper['id']}/file/0?download=true", headers=sikandar_hdr).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get(f"/api/costing-papers/{paper['id']}/file/0?version=1", headers=sikandar_hdr).status_code,
+            200,
+        )
+        # Unauthorized role blocked from serving file
+        self.assertEqual(
+            self.client.get(f"/api/costing-papers/{paper['id']}/file/0", headers=simran_hdr).status_code,
+            403,
+        )
+
+        # Rename model '400' -> '400-FINAL' and verify costing paper model_no cascades
+        r_ren = self.client.patch(
+            "/api/models/400",
+            headers=self.owner_headers,
+            json={"model_no": "400-FINAL"},
+        )
+        self.assertEqual(r_ren.status_code, 200, r_ren.text)
+        r_after = self.client.get("/api/models/400-FINAL/costing-papers", headers=sikandar_hdr)
+        self.assertEqual(r_after.status_code, 200, r_after.text)
+        self.assertEqual(r_after.json()["items"][0]["model_no"], "400-FINAL")
+
+        # Cleanup
+        self.assertEqual(
+            self.client.delete(f"/api/costing-papers/{paper['id']}", headers=sikandar_hdr).status_code,
+            200,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

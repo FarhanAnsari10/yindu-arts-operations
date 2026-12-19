@@ -1636,6 +1636,9 @@ def _norm_order_unit(raw: Any) -> str:
 
 
 def _order_dict(row: Order) -> dict[str, Any]:
+    qty = float(row.required_qty or 0.0)
+    rate = float(getattr(row, "order_rate", 0.0) or 0.0)
+    total_val = float(getattr(row, "total_value", 0.0) or 0.0) or round(qty * rate, 2)
     return {
         "id": row.id,
         "order_code": row.order_code,
@@ -1644,12 +1647,20 @@ def _order_dict(row: Order) -> dict[str, Any]:
         "item": row.item or "",
         "customer": row.customer or "",
         "location": row.location or "",
-        "required_qty": row.required_qty,
+        "factory_name": getattr(row, "factory_name", "") or "",
+        "required_qty": qty,
         "unit": getattr(row, "unit", "pcs") or "pcs",
+        "order_rate": rate,
+        "total_value": total_val,
         "order_date": row.order_date or "",
         "dispatch_date": row.dispatch_date or "",
+        "expected_completion_date": getattr(row, "expected_completion_date", "") or "",
         "delivery_date": row.delivery_date or "",
+        "order_placed_by": getattr(row, "order_placed_by", "") or row.created_by_name or "",
+        "assigned_employee": getattr(row, "assigned_employee", "") or "",
+        "status": getattr(row, "status", "Order Placed") or "Order Placed",
         "notes": row.notes or "",
+        "version": int(getattr(row, "version", 1) or 1),
         "created_by_uid": row.created_by_uid or "",
         "created_by_name": row.created_by_name or "",
         "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -1729,20 +1740,31 @@ def create_order(
     if req_qty <= 0:
         raise HTTPException(status_code=422, detail="required_qty must be positive")
     unit = _norm_order_unit(payload.get("unit"))
+    order_rate = max(0.0, _safe_float(payload.get("order_rate"), 0.0))
+    total_value = round(req_qty * order_rate, 2)
+    status = str(payload.get("status") or "Order Placed").strip() or "Order Placed"
 
     order = Order(
-        order_code=_next_code(db, Order, Order.order_code, "OD-", 2092),
+        order_code=str(payload.get("order_code") or "").strip() or _next_code(db, Order, Order.order_code, "OD-", 2092),
         model_id=model.id if model else None,
         model_no=canonical_no,
         item=str(payload.get("item") or (model.name if model else canonical_no)).strip(),
         customer=str(payload.get("customer") or "").strip(),
         location=str(payload.get("location") or "").strip(),
+        factory_name=str(payload.get("factory_name") or "").strip(),
         required_qty=req_qty,
         unit=unit,
+        order_rate=order_rate,
+        total_value=total_value,
         order_date=_norm_date(payload.get("order_date")) or _utcnow().date().isoformat(),
         dispatch_date=_norm_date(payload.get("dispatch_date")),
+        expected_completion_date=_norm_date(payload.get("expected_completion_date")),
         delivery_date=_norm_date(payload.get("delivery_date")),
+        order_placed_by=str(payload.get("order_placed_by") or actor.name or "").strip(),
+        assigned_employee=str(payload.get("assigned_employee") or "").strip(),
+        status=status,
         notes=str(payload.get("notes") or "").strip(),
+        version=1,
         created_by_uid=actor.uid,
         created_by_name=actor.name,
     )
@@ -1758,13 +1780,15 @@ def update_order(
     order_ref: str,
     request: Request,
     payload: dict[str, Any] = Body(...),
-    actor: User = Depends(require_perm("orders:write")),
+    actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    if not (has_permission(actor.role, "orders:write") or has_permission(actor.role, "orders:followup") or has_permission(actor.role, "dispatch:write")):
+        raise HTTPException(status_code=403, detail="Not permitted to update orders")
     order = db.query(Order).filter(or_(Order.order_code == order_ref, Order.id == (int(order_ref) if order_ref.isdigit() else -1))).first()
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found")
-    for field in ("item", "customer", "location", "notes"):
+    for field in ("item", "customer", "location", "factory_name", "order_placed_by", "assigned_employee", "status", "notes"):
         if field in payload and payload[field] is not None:
             setattr(order, field, str(payload[field]).strip())
     if "model_no" in payload and payload["model_no"]:
@@ -1782,9 +1806,13 @@ def update_order(
             unit_lbl = getattr(order, "unit", "pcs") or "pcs"
             raise HTTPException(status_code=400, detail=f"Required quantity cannot be less than already dispatched ({already:g} {unit_lbl}).")
         order.required_qty = new_qty
-    for dfield in ("order_date", "dispatch_date", "delivery_date"):
+    if "order_rate" in payload:
+        order.order_rate = max(0.0, _safe_float(payload["order_rate"], getattr(order, "order_rate", 0.0)))
+    order.total_value = round(float(order.required_qty or 0.0) * float(getattr(order, "order_rate", 0.0) or 0.0), 2)
+    for dfield in ("order_date", "dispatch_date", "expected_completion_date", "delivery_date"):
         if dfield in payload:
             setattr(order, dfield, _norm_date(payload[dfield]))
+    order.version = int(getattr(order, "version", 1) or 1) + 1
     order.updated_at = _utcnow()
     write_audit_log(db, actor, "Order updated", f"{order.order_code} · {order.model_no} · {order.required_qty:g} {getattr(order, 'unit', 'pcs') or 'pcs'}", request.client.host if request.client else "")
     db.commit()
@@ -1843,6 +1871,14 @@ def create_dispatch(
     db.add(disp)
     if not order.dispatch_date:
         order.dispatch_date = ddate
+    new_total_sent = already + qty
+    if str(payload.get("status") or "").strip():
+        order.status = str(payload["status"]).strip()
+    elif new_total_sent + 1e-6 >= float(order.required_qty or 0.0):
+        order.status = "Dispatched to Client"
+    elif new_total_sent > 0:
+        order.status = "Partially Dispatched"
+    order.updated_at = _utcnow()
     write_audit_log(db, actor, "Dispatch recorded", f"{order.order_code} · {order.model_no} · {qty:g} {unit_lbl}", request.client.host if request.client else "")
     db.commit()
     db.refresh(disp)
@@ -1925,6 +1961,29 @@ def get_model_context(
     )
 
     from .main import model_dict  # safe circular import inside function
+    from .db import CostingPaper, PricingRecord, SampleDispatch
+    from .final_routes import _paper_dict, _pricing_dict, _sample_dict
+
+    sample_rows = (
+        db.query(SampleDispatch)
+        .filter(or_(SampleDispatch.model_id == model.id, func.lower(SampleDispatch.model_no) == model.model_no.lower()))
+        .order_by(SampleDispatch.id.desc())
+        .limit(20)
+        .all()
+    )
+    pricing_rows = (
+        db.query(PricingRecord)
+        .filter(or_(PricingRecord.model_id == model.id, func.lower(PricingRecord.model_no) == model.model_no.lower()))
+        .order_by(PricingRecord.price_date.desc(), PricingRecord.id.desc())
+        .limit(30)
+        .all()
+    )
+    paper_rows = (
+        db.query(CostingPaper)
+        .filter(or_(CostingPaper.model_id == model.id, func.lower(CostingPaper.model_no) == model.model_no.lower()))
+        .order_by(CostingPaper.id.desc())
+        .all()
+    )
 
     latest_order = orders[0] if orders else None
     latest_dispatch = dispatches_rows[0] if dispatches_rows else None
@@ -1937,6 +1996,9 @@ def get_model_context(
         "latest_costing": latest_costing_dict,
         "costings": costing_dicts,
         "work_categories": work_categories,
+        "sample_dispatches": [_sample_dict(s, db) for s in sample_rows],
+        "pricing_records": [_pricing_dict(p, db) for p in pricing_rows],
+        "costing_papers": [_paper_dict(cp) for cp in paper_rows],
         "material_requirements": mat_reqs,
         "materials_summary": {
             "count": len(mat_reqs),

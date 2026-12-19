@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Calculator, Camera, ChevronLeft, ChevronRight, Download, Expand, History, ImagePlus, Layers, Loader2, PackageCheck, Pencil, Printer, QrCode, RefreshCw, Search, Trash2, X } from 'lucide-react'
+import { ArrowLeft, Camera, ChevronLeft, ChevronRight, Download, Expand, History, ImagePlus, IndianRupee, Layers, Loader2, PackageCheck, Pencil, Printer, QrCode, RefreshCw, Search, Trash2, X } from 'lucide-react'
 import { CATEGORIES } from '../lib/seed.js'
 import { apiFetchModelHistory, apiFetchWorkCategories, apiGetModel, apiGetModelContext, apiSaveModelWorkCategories } from '../lib/api.js'
 import { filesToDataURLs } from '../lib/clip.js'
 import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { dispatchedQty, fmtDate, fmtDateTime, fmtINR, orderStatus, useStore } from '../lib/store.jsx'
 import { WorkCategoryCostingEditor, WorkCategoryManagerModal, fmtMoney } from '../components/WorkCategoryCosting.jsx'
+import CostingPapersSection from '../components/CostingPapersSection.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, btnDanger, btnGhost, btnPrimary, btnSmall, inputCls, statusTone } from '../components/ui.jsx'
 import { QrImage, downloadQr, qrPayload } from './Catalogue.jsx'
 
@@ -270,8 +271,8 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
           <button type="button" className={btnGhost} onClick={() => go('similarity', { fromModelNo: model.modelNo })}>
             <Search size={14} /> Find Visually Similar
           </button>
-          <button type="button" className={btnGhost} onClick={() => go('costing', { modelNo: model.modelNo })}>
-            <Calculator size={14} /> Open Costing
+          <button type="button" className={btnGhost} onClick={() => go('pricing', { modelNo: model.modelNo })}>
+            <IndianRupee size={14} /> Pricing
           </button>
           {can('catalogue:write') && (
             <>
@@ -398,10 +399,10 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
                 <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="flex items-center gap-1.5 text-[13px] font-bold text-slate-900">
-                      <Calculator size={14} className="text-orange-600" /> Costing History ({modelCostings.length})
+                      <IndianRupee size={14} className="text-orange-600" /> Costing History ({modelCostings.length})
                     </h3>
-                    <button type="button" className={btnSmall} onClick={() => go('costing', { modelNo: model.modelNo })}>
-                      Calculator →
+                    <button type="button" className={btnSmall} onClick={() => go('pricing', { modelNo: model.modelNo })}>
+                      Pricing →
                     </button>
                   </div>
                   {modelCostings.length ? (
@@ -487,6 +488,10 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
             {model.description && (
               <p className="mt-5 border-t border-slate-200 pt-4 text-[13.5px] leading-relaxed text-slate-600">{model.description}</p>
             )}
+
+            <div className="mt-6 border-t border-slate-200 pt-5">
+              <CostingPapersSection mode="existing" modelNo={model.modelNo} />
+            </div>
 
             <div className="mt-6 border-t border-slate-200 pt-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -696,6 +701,9 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
               />
             </div>
           )}
+          <div className="sm:col-span-2 border-t border-slate-200 pt-4">
+            <CostingPapersSection mode="existing" modelNo={model.modelNo} />
+          </div>
           <div className="sm:col-span-2 border-t border-slate-200 pt-4">
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
               <div>

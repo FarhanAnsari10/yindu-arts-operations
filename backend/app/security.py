@@ -41,7 +41,13 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "catalogue:write",
             "catalogue:delete",
             "orders:write",
+            "orders:followup",
             "dispatch:write",
+            "samples:write",
+            "pricing:read",
+            "pricing:write",
+            "costing_papers:read",
+            "costing_papers:write",
             "excel:import",
             "allocations:approve",
             "users:manage",
@@ -53,12 +59,50 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         {
             "catalogue:write",
             "orders:write",
+            "orders:followup",
             "dispatch:write",
+            "samples:write",
+            "pricing:read",
+            "pricing:write",
+            "costing_papers:read",
+            "costing_papers:write",
             "excel:import",
             "reports:export",
         }
     ),
-    "employee": frozenset({"catalogue:write"}),
+    "sample_head": frozenset(
+        {
+            "catalogue:write",
+            "samples:write",
+            "orders:followup",
+            "costing_papers:read",
+        }
+    ),
+    "order_manager": frozenset(
+        {
+            "catalogue:write",
+            "orders:write",
+            "orders:followup",
+            "costing_papers:read",
+            "reports:export",
+        }
+    ),
+    "accounts_head": frozenset(
+        {
+            "pricing:read",
+            "pricing:write",
+            "costing_papers:read",
+            "costing_papers:write",
+            "reports:export",
+        }
+    ),
+    "client_dispatch": frozenset(
+        {
+            "dispatch:write",
+            "orders:followup",
+        }
+    ),
+    "employee": frozenset({"catalogue:write", "costing_papers:read"}),
 }
 
 VALID_ROLES = frozenset(ROLE_PERMISSIONS.keys())

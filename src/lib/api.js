@@ -1101,3 +1101,244 @@ export async function apiPhotoEmbedStatus() {
 export async function apiTriggerEmbedMissing(limit = 500) {
   return request(`/api/photos/embed-missing?limit=${limit}`, { method: 'POST' })
 }
+
+// ---------------------------------------------------------------------------
+// Custom Fields Config (Sample Dispatched & Pricing Management)
+// ---------------------------------------------------------------------------
+
+export async function apiGetCustomFields(moduleKey) {
+  return request(`/api/custom-fields/${encodeURIComponent(moduleKey)}`)
+}
+
+export async function apiSaveCustomFields(moduleKey, columns) {
+  return request(`/api/custom-fields/${encodeURIComponent(moduleKey)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ columns }),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Sample Dispatched Details API
+// ---------------------------------------------------------------------------
+
+export async function apiFetchSamples(params = {}) {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    factory_name: params.factoryName,
+    from: params.from,
+    to: params.to,
+    limit: params.limit || 500,
+    offset: params.offset || 0,
+  })
+  const res = await request(`/api/sample-dispatches${qs}`)
+  return {
+    ...res,
+    items: (res.items || []).map((s) => ({
+      ...s,
+      model_image_url: s.model_image_url ? resolveMediaUrl(s.model_image_url) : '',
+      sent_sample_image_url: s.sent_sample_image_url ? resolveMediaUrl(s.sent_sample_image_url) : '',
+    })),
+  }
+}
+
+export async function apiCreateSample(payload) {
+  const res = await request('/api/sample-dispatches', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (res?.sample) {
+    res.sample.model_image_url = resolveMediaUrl(res.sample.model_image_url)
+    res.sample.sent_sample_image_url = resolveMediaUrl(res.sample.sent_sample_image_url)
+  }
+  return res
+}
+
+export async function apiUpdateSample(id, payload) {
+  const res = await request(`/api/sample-dispatches/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (res?.sample) {
+    res.sample.model_image_url = resolveMediaUrl(res.sample.model_image_url)
+    res.sample.sent_sample_image_url = resolveMediaUrl(res.sample.sent_sample_image_url)
+  }
+  return res
+}
+
+export async function apiUploadSampleImage(id, file) {
+  const fd = new FormData()
+  fd.append('file', file)
+  const res = await request(`/api/sample-dispatches/${encodeURIComponent(id)}/image`, {
+    method: 'POST',
+    body: fd,
+  })
+  if (res?.sample) {
+    res.sample.model_image_url = resolveMediaUrl(res.sample.model_image_url)
+    res.sample.sent_sample_image_url = resolveMediaUrl(res.sample.sent_sample_image_url)
+  }
+  return res
+}
+
+export async function apiDeleteSample(id) {
+  return request(`/api/sample-dispatches/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+// ---------------------------------------------------------------------------
+// Order Tracing & Follow-Ups API
+// ---------------------------------------------------------------------------
+
+export async function apiFetchOrderTracing(params = {}) {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    order_code: params.orderCode,
+    factory_name: params.factoryName,
+    customer: params.customer,
+    employee: params.employee,
+    status: params.status,
+    from: params.from,
+    to: params.to,
+  })
+  const res = await request(`/api/order-tracing${qs}`)
+  return {
+    ...res,
+    items: (res.items || []).map((o) => ({
+      ...o,
+      model_image_url: o.model_image_url ? resolveMediaUrl(o.model_image_url) : '',
+    })),
+  }
+}
+
+export async function apiCreateFollowUp(orderRef, payload) {
+  return request(`/api/orders/${encodeURIComponent(orderRef)}/follow-ups`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiUpdateFollowUp(id, payload) {
+  return request(`/api/follow-ups/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiDeleteFollowUp(id) {
+  return request(`/api/follow-ups/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+// ---------------------------------------------------------------------------
+// Pricing Management API
+// ---------------------------------------------------------------------------
+
+export async function apiFetchPricing(params = {}) {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    factory_name: params.factoryName,
+    work_type: params.workType,
+    unit: params.unit,
+    from: params.from,
+    to: params.to,
+  })
+  const res = await request(`/api/pricing${qs}`)
+  return {
+    ...res,
+    items: (res.items || []).map((p) => ({
+      ...p,
+      product_image_url: p.product_image_url ? resolveMediaUrl(p.product_image_url) : '',
+    })),
+  }
+}
+
+export async function apiCreatePricing(payload) {
+  const res = await request('/api/pricing', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (res?.pricing?.product_image_url) res.pricing.product_image_url = resolveMediaUrl(res.pricing.product_image_url)
+  return res
+}
+
+export async function apiUpdatePricing(id, payload) {
+  const res = await request(`/api/pricing/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (res?.pricing?.product_image_url) res.pricing.product_image_url = resolveMediaUrl(res.pricing.product_image_url)
+  return res
+}
+
+export async function apiDeletePricing(id) {
+  return request(`/api/pricing/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+// ---------------------------------------------------------------------------
+// Model Costing Papers API (embedded in Add Model / Edit Model)
+// ---------------------------------------------------------------------------
+
+export async function apiFetchCostingPapers(modelNo) {
+  const res = await request(`/api/models/${encodeURIComponent(modelNo)}/costing-papers`)
+  return {
+    ...res,
+    items: (res.items || []).map((cp) => ({
+      ...cp,
+      pages: (cp.pages || []).map((p) => ({ ...p, url: resolveMediaUrl(p.url) })),
+      version_history: (cp.version_history || []).map((v) => ({
+        ...v,
+        pages: (v.pages || []).map((p) => ({ ...p, url: resolveMediaUrl(p.url) })),
+      })),
+    })),
+  }
+}
+
+export async function apiUploadCostingPaper(modelNo, { title = '', notes = '', files = [] }) {
+  const fd = new FormData()
+  if (title) fd.append('title', title)
+  if (notes) fd.append('notes', notes)
+  for (const f of files) fd.append('files', f)
+  return request(`/api/models/${encodeURIComponent(modelNo)}/costing-papers`, {
+    method: 'POST',
+    body: fd,
+  })
+}
+
+export async function apiAddCostingPaperPages(paperId, files = []) {
+  const fd = new FormData()
+  for (const f of files) fd.append('files', f)
+  return request(`/api/costing-papers/${encodeURIComponent(paperId)}/pages`, {
+    method: 'POST',
+    body: fd,
+  })
+}
+
+export async function apiReplaceCostingPaper(paperId, { title = '', notes = '', files = [] }) {
+  const fd = new FormData()
+  if (title) fd.append('title', title)
+  if (notes) fd.append('notes', notes)
+  for (const f of files) fd.append('files', f)
+  return request(`/api/costing-papers/${encodeURIComponent(paperId)}`, {
+    method: 'PUT',
+    body: fd,
+  })
+}
+
+export async function apiUpdateCostingPaperMeta(paperId, payload) {
+  return request(`/api/costing-papers/${encodeURIComponent(paperId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiDeleteCostingPaper(paperId) {
+  return request(`/api/costing-papers/${encodeURIComponent(paperId)}`, { method: 'DELETE' })
+}
