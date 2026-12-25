@@ -50,6 +50,9 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "costing_papers:write",
             "excel:import",
             "allocations:approve",
+            "recycle_bin:read",
+            "recycle_bin:restore",
+            "recycle_bin:delete_permanent",
             "users:manage",
             "settings:manage",
             "reports:export",
@@ -67,6 +70,8 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "costing_papers:read",
             "costing_papers:write",
             "excel:import",
+            "recycle_bin:read",
+            "recycle_bin:restore",
             "reports:export",
         }
     ),

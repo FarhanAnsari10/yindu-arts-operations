@@ -53,6 +53,7 @@ import {
 } from '../lib/api.js'
 import { CATEGORIES } from '../lib/seed.js'
 import { fmtINR, useStore } from '../lib/store.jsx'
+import { apiDownloadSimilarityExcel } from '../lib/api.js'
 import { exportRowsToExcel } from '../lib/excel.js'
 import { Badge, EmptyState, Field, Modal, PageHeader, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 
@@ -1225,25 +1226,44 @@ export default function Similarity({ go, fromModelNo, initialQuery = '' }) {
                 <button
                   type="button"
                   className={btnSmall}
-                  onClick={() =>
-                    exportRowsToExcel(
-                      results.map((r, i) => ({
-                        Rank: i + 1,
-                        'Model No': r.model.modelNo,
-                        'Design Name': r.model.name,
-                        Category: r.model.aiMetadata?.category || r.model.category,
-                        Maker: r.model.maker,
-                        Cost: r.model.cost,
-                        'Match %': r.pct,
-                        'AI Match Reason': r.matchReason || '',
-                        Photo: r.src,
-                      })),
-                      'AI Similarity Results',
-                      'yindu-similarity-results.xlsx',
-                    )
-                  }
+                  onClick={async () => {
+                    try {
+                      if (backend?.status === 'online') {
+                        await apiDownloadSimilarityExcel(
+                          results.map((r, i) => ({
+                            rank: i + 1,
+                            model_no: r.model.modelNo,
+                            name: r.model.name,
+                            category: r.model.aiMetadata?.category || r.model.category,
+                            maker: r.model.maker,
+                            cost: r.model.cost,
+                            match_pct: r.pct,
+                            match_reason: r.matchReason || '',
+                          })),
+                        )
+                        showToast('Exported AI search results with embedded images')
+                        return
+                      }
+                      exportRowsToExcel(
+                        results.map((r, i) => ({
+                          Rank: i + 1,
+                          'Model No': r.model.modelNo,
+                          'Design Name': r.model.name,
+                          Category: r.model.aiMetadata?.category || r.model.category,
+                          Maker: r.model.maker,
+                          Cost: r.model.cost,
+                          'Match %': r.pct,
+                          'AI Match Reason': r.matchReason || '',
+                        })),
+                        'AI Similarity Results',
+                        'yindu-similarity-results.xlsx',
+                      )
+                    } catch (err) {
+                      showToast(err?.message || 'Could not export similarity results.')
+                    }
+                  }}
                 >
-                  <Download size={13} /> Export
+                  <Download size={13} /> Export (with Images)
                 </button>
               )}
               {results && (

@@ -31,12 +31,22 @@ from .db import (
     ModelWorkCategory,
     MonthlyOrderRow,
     MonthlyOrderSheet,
+    MonthlyRowSentEntry,
     Order,
+    OrderFollowUp,
     Photo,
     User,
     WorkCategory,
     get_db,
 )
+from .excel_export import (
+    build_workbook_bytes,
+    format_qty_clean,
+    format_remarks_history_lines,
+    format_sent_entry_line,
+)
+from .recycle_bin import move_to_recycle_bin
+from .remarks_routes import entity_ids_matching_remark, get_remarks_map, record_remark_note
 from .security import has_permission, sanitize_excel_cell
 from .storage import open_stored_image, storage_url
 
@@ -59,21 +69,25 @@ MONTH_NAMES = [
 ]
 
 STANDARD_MONTHLY_COLUMNS = [
-    {"key": "model_no", "label": "Model Number", "type": "text"},
-    {"key": "image_url", "label": "Model Image", "type": "image"},
-    {"key": "quantity", "label": "Quantity / Requirement", "type": "text"},
-    {"key": "order_date", "label": "Order Date", "type": "date"},
-    {"key": "material_dispatch_date", "label": "Material Dispatch Date", "type": "date"},
-    {"key": "received_designs", "label": "Received Designs", "type": "text"},
-    {"key": "sent_pieces", "label": "Sent Pieces / Quantity and Date", "type": "text"},
-    {"key": "delivery_date", "label": "Estimated / Confirmed Delivery Date", "type": "date"},
-    {"key": "delivery_status", "label": "Delivery Type", "type": "text"},
-    {"key": "factory_pax", "label": "Factory / Name / Pax", "type": "text"},
-    {"key": "costing_by", "label": "Costing By", "type": "text"},
-    {"key": "remarks", "label": "Remarks", "type": "text"},
+    {"key": "entry_date", "label": "Entry Date", "type": "date", "is_standard": True},
+    {"key": "model_no", "label": "Model Number", "type": "text", "is_standard": True},
+    {"key": "image_url", "label": "Model Image", "type": "image", "is_standard": True},
+    {"key": "quantity", "label": "Quantity / Requirement", "type": "text", "is_standard": True},
+    {"key": "order_date", "label": "Order Date", "type": "date", "is_standard": True},
+    {"key": "material_dispatch_date", "label": "Material Dispatch Date", "type": "date", "is_standard": True},
+    {"key": "received_designs", "label": "Received Designs", "type": "text", "is_standard": True},
+    {"key": "sent_pieces", "label": "Sent PCS", "type": "sent_pcs", "is_standard": True},
+    {"key": "delivery_date", "label": "Estimated / Confirmed Delivery Date", "type": "date", "is_standard": True},
+    {"key": "delivery_status", "label": "Delivery Type", "type": "select", "is_standard": True},
+    {"key": "factory_pax", "label": "Factory / Name / Pax", "type": "text", "is_standard": True},
+    {"key": "costing_by", "label": "Costing By", "type": "text", "is_standard": True},
+    {"key": "remarks", "label": "Remarks", "type": "remarks", "is_standard": True},
 ]
 
+STANDARD_COLUMN_KEYS = {c["key"] for c in STANDARD_MONTHLY_COLUMNS}
+
 MONTHLY_IMPORT_ALIASES: dict[str, set[str]] = {
+    "entry_date": {"entry date", "record date", "daily date", "date"},
     "model_no": {"model number", "model no", "model", "design no", "design number", "item no", "sku", "code"},
     "quantity": {"quantity requirement", "quantity", "requirement", "qty", "req qty", "required qty", "pcs", "pieces"},
     "order_date": {"order date", "order dt", "date of order", "booking date", "ordered date"},
@@ -699,6 +713,8 @@ def create_costing(
         f"{row.costing_code} · {canonical_model_no or 'No model'} · Total ₹{calc['total_cost']} ({status}, {len(calc['work_items'])} work item(s))",
         request.client.host if request.client else "",
     )
+    if row.notes:
+        record_remark_note(db, "costing", row.id, row.notes, actor, remark_type="general", entity_label=f"{row.costing_code} · {canonical_model_no}")
     db.commit()
     db.refresh(row)
     return {"costing": _costings_with_items(db, [row])[0]}
@@ -744,7 +760,10 @@ def update_costing(
     if "status" in payload and payload["status"] in {"Estimated", "Confirmed"}:
         row.status = str(payload["status"])
     if "notes" in payload and payload["notes"] is not None:
-        row.notes = str(payload["notes"]).strip()
+        new_n = str(payload["notes"]).strip()
+        if new_n and new_n != (row.notes or "").strip():
+            record_remark_note(db, "costing", row.id, new_n, actor, remark_type="update", entity_label=f"{row.costing_code} · {row.model_no}")
+        row.notes = new_n
     if "costing_by" in payload and payload["costing_by"] is not None:
         row.costing_by = str(payload["costing_by"]).strip()
 
@@ -810,11 +829,132 @@ def delete_costing(
     if row is None:
         raise HTTPException(status_code=404, detail="Costing record not found")
     code = row.costing_code
+    wis = db.query(CostingWorkItem).filter(CostingWorkItem.costing_id == costing_id).all()
+    bin_item = move_to_recycle_bin(
+        db,
+        item_type="costing",
+        original_id=str(row.id),
+        item_name=f"{code} · {row.title or row.model_no or 'Costing'}",
+        section="Costing",
+        original_location="Costing History",
+        image_preview_url=_primary_photo_url_for_model(db, row.model_id),
+        snapshot={
+            "costing": {
+                "costing_code": row.costing_code,
+                "model_no": row.model_no or "",
+                "order_id": row.order_id,
+                "order_code": row.order_code or "",
+                "title": row.title or "",
+                "status": row.status or "Estimated",
+                "method": row.method or "per_hour",
+                "quantity": float(row.quantity or 1.0),
+                "rate_per_piece": float(row.rate_per_piece or 0.0),
+                "hours": float(row.hours or 0.0),
+                "minutes": float(getattr(row, "minutes", 0.0) or 0.0),
+                "hourly_rate": float(row.hourly_rate or 0.0),
+                "per_minute_rate": float(getattr(row, "per_minute_rate", 0.0) or 0.0),
+                "labour_hours": float(row.labour_hours or 0.0),
+                "labour_minutes": float(getattr(row, "labour_minutes", 0.0) or 0.0),
+                "labour_hourly_rate": float(row.labour_hourly_rate or 0.0),
+                "labour_cost": float(getattr(row, "labour_cost", 0.0) or 0.0),
+                "material_cost": float(row.material_cost or 0.0),
+                "additional_labour_cost": float(row.additional_labour_cost or 0.0),
+                "additional_charges": float(getattr(row, "additional_charges", 0.0) or 0.0),
+                "operational_cost": float(row.operational_cost or 0.0),
+                "custom_charges_json": row.custom_charges_json or "[]",
+                "work_items_json": getattr(row, "work_items_json", "[]") or "[]",
+                "adjustment_amount": float(row.adjustment_amount or 0.0),
+                "subtotal_cost": float(getattr(row, "subtotal_cost", 0.0) or 0.0),
+                "total_cost": float(row.total_cost or 0.0),
+                "cost_per_piece": float(row.cost_per_piece or 0.0),
+                "notes": row.notes or "",
+                "costing_by": row.costing_by or "",
+                "version": int(getattr(row, "version", 1) or 1),
+                "created_by_uid": row.created_by_uid or "",
+                "created_by_name": row.created_by_name or "",
+            },
+            "work_items": [_costing_work_item_dict(w) for w in wis],
+        },
+        actor=actor,
+    )
     db.query(CostingWorkItem).filter(CostingWorkItem.costing_id == costing_id).delete(synchronize_session=False)
     db.delete(row)
-    write_audit_log(db, actor, "Costing deleted", code, request.client.host if request.client else "")
+    write_audit_log(db, actor, "Costing moved to Recycle Bin", code, request.client.host if request.client else "")
     db.commit()
-    return {"deleted": costing_id}
+    return {"deleted": costing_id, "recycle_bin_id": bin_item.id}
+
+
+@router.get("/costings/export", dependencies=[Depends(require_perm("reports:export"))])
+def export_costings_excel(
+    model_no: str | None = Query(None),
+    order_code: str | None = Query(None),
+    status: str | None = Query(None),
+    method: str | None = Query(None),
+    q: str | None = Query(None),
+    from_date: str | None = Query(None, alias="from"),
+    to_date: str | None = Query(None, alias="to"),
+    include_images: bool = Query(True),
+    actor: User = Depends(require_perm("reports:export")),
+    db: Session = Depends(get_db),
+) -> Response:
+    data = list_costings(model_no, order_code, status, method, q, from_date, to_date, 1000, 0, actor, db)
+    items = data.get("items") or []
+    mids = [it["model_id"] for it in items if it.get("model_id")]
+    photos_by_mid: dict[int, list[Photo]] = {}
+    if include_images and mids:
+        for p in db.query(Photo).filter(Photo.model_id.in_(list(set(mids)))).order_by(Photo.sort_order.asc(), Photo.id.asc()).all():
+            photos_by_mid.setdefault(p.model_id, []).append(p)
+    max_imgs = max((len(v) for v in photos_by_mid.values()), default=1) if include_images else 0
+    if include_images and max_imgs == 0:
+        max_imgs = 1
+    remarks_map = get_remarks_map(db, "costing", [it["id"] for it in items])
+    columns: list[dict[str, Any]] = [
+        {"key": "costing_code", "label": "Code", "type": "text"},
+        {"key": "model_no", "label": "Model No", "type": "text"},
+        *(
+            [{"key": f"__img_{i}", "label": "Model Image" if max_imgs == 1 else f"Image {i}", "type": "image"} for i in range(1, max_imgs + 1)]
+            if include_images
+            else []
+        ),
+        {"key": "order_code", "label": "Order", "type": "text"},
+        {"key": "title", "label": "Title", "type": "text"},
+        {"key": "method", "label": "Method", "type": "text"},
+        {"key": "status", "label": "Status", "type": "text"},
+        {"key": "hours", "label": "Hours", "type": "number"},
+        {"key": "minutes", "label": "Minutes", "type": "number"},
+        {"key": "hourly_rate", "label": "Hourly Rate", "type": "currency"},
+        {"key": "labour_cost", "label": "Labour Cost", "type": "currency"},
+        {"key": "material_cost", "label": "Material Cost", "type": "currency"},
+        {"key": "additional_charges", "label": "Add. Charges", "type": "currency"},
+        {"key": "work_items_text", "label": "Work Items", "type": "multiline"},
+        {"key": "quantity", "label": "Qty", "type": "number"},
+        {"key": "rate_per_piece", "label": "Rate / Pc", "type": "currency"},
+        {"key": "total_cost", "label": "Total Cost", "type": "currency"},
+        {"key": "cost_per_piece", "label": "Cost / Piece", "type": "currency"},
+        {"key": "costing_by", "label": "Costing By", "type": "text"},
+        {"key": "notes", "label": "Remarks", "type": "multiline"},
+        {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
+        {"key": "updated_date", "label": "Updated", "type": "date"},
+    ]
+    rows_out = []
+    for it in items:
+        phs = photos_by_mid.get(it.get("model_id"), []) if it.get("model_id") else []
+        rdict: dict[str, Any] = {
+            **it,
+            "work_items_text": "\n".join(f"{w.get('work_type') or w.get('subcategory')}: ₹{w.get('total_cost')}" for w in (it.get("work_items") or [])),
+            "remarks_history": format_remarks_history_lines(remarks_map.get(str(it["id"]), [])),
+            "updated_date": str(it.get("updated_at") or "")[:10],
+        }
+        if include_images:
+            for i in range(1, max_imgs + 1):
+                rdict[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else ""
+        rows_out.append(rdict)
+    xlsx = build_workbook_bytes("Costings", columns, rows_out, _get_storage_root(), thumb_px=80)
+    return Response(
+        content=xlsx,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=yindu-costing-history.xlsx"},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1129,6 +1269,7 @@ def _material_dict(item: MaterialItem, pending_qty: float = 0.0) -> dict[str, An
         "pending_requested_qty": round(pending_qty, 3),
         "status": _material_status(float(item.stock_qty or 0.0), float(item.reorder_level or 0.0)),
         "notes": item.notes or "",
+        "remarks": getattr(item, "remarks", "") or item.notes or "",
         "created_at": item.created_at.isoformat() if item.created_at else None,
         "updated_at": item.updated_at.isoformat() if item.updated_at else None,
     }
@@ -1175,6 +1316,7 @@ def _allocation_dict(row: MaterialAllocation, mat: MaterialItem | None = None) -
         "shortage_qty": shortage,
         "availability_status": avail_status,
         "note": row.note or "",
+        "remarks": getattr(row, "remarks", "") or row.note or "",
         "status": row.status,
         "requested_by_uid": row.requested_by_uid or "",
         "requested_by_name": row.requested_by_name or "",
@@ -1214,13 +1356,17 @@ def list_materials(
     query = db.query(MaterialItem)
     if q:
         pat = f"%{q.strip()}%"
-        query = query.filter(
-            or_(
-                MaterialItem.name.ilike(pat),
-                MaterialItem.code.ilike(pat),
-                MaterialItem.category.ilike(pat),
-            )
-        )
+        remark_mat_ids = [int(x) for x in entity_ids_matching_remark(db, "material", q) if x.isdigit()]
+        conds = [
+            MaterialItem.name.ilike(pat),
+            MaterialItem.code.ilike(pat),
+            MaterialItem.category.ilike(pat),
+            MaterialItem.notes.ilike(pat),
+            MaterialItem.remarks.ilike(pat),
+        ]
+        if remark_mat_ids:
+            conds.append(MaterialItem.id.in_(remark_mat_ids))
+        query = query.filter(or_(*conds))
     items = query.order_by(MaterialItem.name.asc()).all()
     pending_rows = (
         db.query(MaterialAllocation.material_id, func.sum(MaterialAllocation.required_qty))
@@ -1260,9 +1406,12 @@ def create_material(
         reorder_level=max(0.0, _safe_float(payload.get("reorder_level"), 0.0)),
         unit_cost=max(0.0, _safe_float(payload.get("unit_cost"), 0.0)),
         notes=str(payload.get("notes") or "").strip(),
+        remarks=str(payload.get("remarks") or payload.get("notes") or "").strip(),
     )
     db.add(item)
     db.flush()
+    if item.remarks:
+        record_remark_note(db, "material", item.id, item.remarks, actor, remark_type="general", entity_label=f"{item.code} · {item.name}")
     if stock_qty > 0:
         db.add(
             MaterialMovement(
@@ -1301,9 +1450,12 @@ def update_material(
             if dup:
                 raise HTTPException(status_code=409, detail=f"Material '{new_name}' already exists")
             item.name = new_name
-    for f in ("category", "unit", "notes"):
+    for f in ("category", "unit", "notes", "remarks"):
         if f in payload and payload[f] is not None:
-            setattr(item, f, str(payload[f]).strip())
+            new_v = str(payload[f]).strip()
+            if f in ("remarks", "notes") and new_v and new_v != (getattr(item, f, "") or "").strip():
+                record_remark_note(db, "material", item.id, new_v, actor, remark_type="update", entity_label=f"{item.code} · {item.name}")
+            setattr(item, f, new_v)
     if "reorder_level" in payload:
         item.reorder_level = max(0.0, _safe_float(payload["reorder_level"], item.reorder_level))
     if "unit_cost" in payload:
@@ -1475,7 +1627,8 @@ def create_allocation(
 
     now_iso = _utcnow().isoformat()
     note = str(payload.get("note") or "").strip()
-    history = [{"event": "Submitted", "at": now_iso, "byName": actor.name, "note": note}]
+    remarks_val = str(payload.get("remarks") or note).strip()
+    history = [{"event": "Submitted", "at": now_iso, "byName": actor.name, "note": note or remarks_val}]
 
     row = MaterialAllocation(
         request_code=_next_code(db, MaterialAllocation, MaterialAllocation.request_code, "AL-", 1041),
@@ -1487,12 +1640,16 @@ def create_allocation(
         unit=unit,
         qty_label=qty_label,
         note=note,
+        remarks=remarks_val,
         status="Pending",
         requested_by_uid=actor.uid,
         requested_by_name=actor.name,
         history_json=json.dumps(history, ensure_ascii=False),
     )
     db.add(row)
+    db.flush()
+    if remarks_val:
+        record_remark_note(db, "allocation", row.request_code, remarks_val, actor, remark_type="general", entity_label=f"{row.request_code} · {row.material_name}")
     write_audit_log(
         db,
         actor,
@@ -1567,6 +1724,17 @@ def decide_allocation(
         history.append({"event": "Rejected", "at": now.isoformat(), "byName": actor.name, "note": note})
         audit_action = "Allocation rejected"
 
+    if note:
+        record_remark_note(
+            db,
+            "allocation",
+            row.request_code,
+            note,
+            actor,
+            remark_type="approval" if decision == "approve" else "rejection",
+            entity_label=f"{row.request_code} · {row.material_name}",
+        )
+        row.remarks = note
     row.decided_by_uid = actor.uid
     row.decided_by_name = actor.name
     row.decided_at = now
@@ -1660,6 +1828,7 @@ def _order_dict(row: Order) -> dict[str, Any]:
         "assigned_employee": getattr(row, "assigned_employee", "") or "",
         "status": getattr(row, "status", "Order Placed") or "Order Placed",
         "notes": row.notes or "",
+        "remarks": getattr(row, "remarks", "") or row.notes or "",
         "version": int(getattr(row, "version", 1) or 1),
         "created_by_uid": row.created_by_uid or "",
         "created_by_name": row.created_by_name or "",
@@ -1695,15 +1864,19 @@ def list_orders(
     query = db.query(Order)
     if q:
         pat = f"%{q.strip()}%"
-        query = query.filter(
-            or_(
-                Order.order_code.ilike(pat),
-                Order.model_no.ilike(pat),
-                Order.item.ilike(pat),
-                Order.customer.ilike(pat),
-                Order.location.ilike(pat),
-            )
-        )
+        remark_codes = list(entity_ids_matching_remark(db, "order", q))
+        conds = [
+            Order.order_code.ilike(pat),
+            Order.model_no.ilike(pat),
+            Order.item.ilike(pat),
+            Order.customer.ilike(pat),
+            Order.location.ilike(pat),
+            Order.notes.ilike(pat),
+            Order.remarks.ilike(pat),
+        ]
+        if remark_codes:
+            conds.append(Order.order_code.in_(remark_codes))
+        query = query.filter(or_(*conds))
     if model_no:
         query = query.filter(func.lower(Order.model_no) == model_no.strip().lower())
     col = Order.order_date
@@ -1764,11 +1937,15 @@ def create_order(
         assigned_employee=str(payload.get("assigned_employee") or "").strip(),
         status=status,
         notes=str(payload.get("notes") or "").strip(),
+        remarks=str(payload.get("remarks") or payload.get("notes") or "").strip(),
         version=1,
         created_by_uid=actor.uid,
         created_by_name=actor.name,
     )
     db.add(order)
+    db.flush()
+    if order.remarks:
+        record_remark_note(db, "order", order.order_code, order.remarks, actor, remark_type="general", entity_label=f"{order.order_code} · {order.model_no}")
     write_audit_log(db, actor, "Order created", f"{order.order_code} · {order.model_no} · {order.required_qty:g} {order.unit}", request.client.host if request.client else "")
     db.commit()
     db.refresh(order)
@@ -1788,9 +1965,12 @@ def update_order(
     order = db.query(Order).filter(or_(Order.order_code == order_ref, Order.id == (int(order_ref) if order_ref.isdigit() else -1))).first()
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found")
-    for field in ("item", "customer", "location", "factory_name", "order_placed_by", "assigned_employee", "status", "notes"):
+    for field in ("item", "customer", "location", "factory_name", "order_placed_by", "assigned_employee", "status", "notes", "remarks"):
         if field in payload and payload[field] is not None:
-            setattr(order, field, str(payload[field]).strip())
+            new_v = str(payload[field]).strip()
+            if field in ("notes", "remarks") and new_v and new_v != (getattr(order, field, "") or "").strip():
+                record_remark_note(db, "order", order.order_code, new_v, actor, remark_type="update", entity_label=f"{order.order_code} · {order.model_no}")
+            setattr(order, field, new_v)
     if "model_no" in payload and payload["model_no"]:
         m = _find_model(db, str(payload["model_no"]))
         order.model_id = m.id if m else None
@@ -1831,11 +2011,276 @@ def delete_order(
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found")
     code = order.order_code
+    disps = db.query(Dispatch).filter(Dispatch.order_id == order.id).all()
+    fus = db.query(OrderFollowUp).filter(OrderFollowUp.order_id == order.id).all()
+    odate = (order.order_date or "").strip()
+    orig_yr = int(odate[:4]) if len(odate) >= 4 and odate[:4].isdigit() else None
+    orig_mo = int(odate[5:7]) if len(odate) >= 7 and odate[5:7].isdigit() else None
+    bin_item = move_to_recycle_bin(
+        db,
+        item_type="order",
+        original_id=code,
+        item_name=f"{code} · {order.model_no or 'No model'} ({order.customer or '—'})",
+        section="Orders",
+        original_year=orig_yr,
+        original_month=orig_mo,
+        original_location="Order Management",
+        image_preview_url=_primary_photo_url_for_model(db, order.model_id),
+        snapshot={
+            "order": {
+                "order_code": order.order_code,
+                "model_no": order.model_no or "",
+                "item": order.item or "",
+                "customer": order.customer or "",
+                "location": order.location or "",
+                "required_qty": float(order.required_qty or 0.0),
+                "unit": getattr(order, "unit", "pcs") or "pcs",
+                "factory_name": getattr(order, "factory_name", "") or "",
+                "order_rate": float(getattr(order, "order_rate", 0.0) or 0.0),
+                "total_value": float(getattr(order, "total_value", 0.0) or 0.0),
+                "order_date": order.order_date or "",
+                "dispatch_date": order.dispatch_date or "",
+                "expected_completion_date": getattr(order, "expected_completion_date", "") or "",
+                "delivery_date": order.delivery_date or "",
+                "order_placed_by": getattr(order, "order_placed_by", "") or "",
+                "assigned_employee": getattr(order, "assigned_employee", "") or "",
+                "status": getattr(order, "status", "Order Placed") or "Order Placed",
+                "notes": order.notes or "",
+                "remarks": getattr(order, "remarks", "") or "",
+                "version": int(getattr(order, "version", 1) or 1),
+                "created_by_uid": order.created_by_uid or "",
+                "created_by_name": order.created_by_name or "",
+            },
+            "dispatches": [
+                {
+                    "dispatch_code": d.dispatch_code,
+                    "qty": float(d.qty or 0.0),
+                    "dispatch_date": d.dispatch_date or "",
+                    "by_name": d.by_name or "",
+                    "note": d.note or "",
+                }
+                for d in disps
+            ],
+            "follow_ups": [
+                {
+                    "model_no": f.model_no or "",
+                    "follow_up_date": f.follow_up_date or "",
+                    "employee_name": f.employee_name or "",
+                    "contact": f.contact or "",
+                    "details": f.details or "",
+                    "current_progress": f.current_progress or "",
+                    "pending_work": f.pending_work or "",
+                    "next_follow_up_date": f.next_follow_up_date or "",
+                    "remarks": f.remarks or "",
+                    "created_by_uid": f.created_by_uid or "",
+                    "created_by_name": f.created_by_name or "",
+                }
+                for f in fus
+            ],
+        },
+        actor=actor,
+    )
+    db.query(OrderFollowUp).filter(OrderFollowUp.order_id == order.id).delete(synchronize_session=False)
     db.query(Dispatch).filter(Dispatch.order_id == order.id).delete(synchronize_session=False)
     db.delete(order)
-    write_audit_log(db, actor, "Order deleted", code, request.client.host if request.client else "")
+    write_audit_log(db, actor, "Order moved to Recycle Bin", code, request.client.host if request.client else "")
     db.commit()
-    return {"deleted": code}
+    return {"deleted": code, "recycle_bin_id": bin_item.id}
+
+
+@router.get("/orders/export", dependencies=[Depends(require_perm("reports:export"))])
+def export_orders_excel(
+    q: str | None = Query(None),
+    model_no: str | None = Query(None),
+    status: str | None = Query(None),
+    include_images: bool = Query(True),
+    db: Session = Depends(get_db),
+) -> Response:
+    query = db.query(Order)
+    if model_no:
+        query = query.filter(func.lower(Order.model_no) == model_no.strip().lower())
+    if status and status != "All":
+        query = query.filter(Order.status == status.strip())
+    if q:
+        pat = f"%{q.strip()}%"
+        query = query.filter(
+            or_(Order.order_code.ilike(pat), Order.model_no.ilike(pat), Order.customer.ilike(pat), Order.notes.ilike(pat), Order.remarks.ilike(pat))
+        )
+    orders = query.order_by(Order.id.desc()).all()
+    oids = [o.id for o in orders]
+    disp_map: dict[int, float] = {}
+    if oids:
+        for oid, tot in db.query(Dispatch.order_id, func.coalesce(func.sum(Dispatch.qty), 0.0)).filter(Dispatch.order_id.in_(oids)).group_by(Dispatch.order_id).all():
+            disp_map[oid] = float(tot or 0.0)
+    mids = list({o.model_id for o in orders if o.model_id})
+    photos_by_mid: dict[int, list[Photo]] = {}
+    if include_images and mids:
+        for p in db.query(Photo).filter(Photo.model_id.in_(mids)).order_by(Photo.sort_order.asc(), Photo.id.asc()).all():
+            photos_by_mid.setdefault(p.model_id, []).append(p)
+    remarks_map = get_remarks_map(db, "order", [o.order_code for o in orders])
+    max_imgs = max((len(photos_by_mid.get(o.model_id, [])) for o in orders if o.model_id), default=1) if include_images else 0
+    if include_images and max_imgs == 0:
+        max_imgs = 1
+
+    columns: list[dict[str, Any]] = [
+        {"key": "order_code", "label": "Order", "type": "text"},
+        {"key": "model_no", "label": "Model No", "type": "text"},
+    ]
+    if include_images:
+        for i in range(1, max_imgs + 1):
+            columns.append({"key": f"__img_{i}", "label": "Model Image" if max_imgs == 1 else f"Model Image {i}", "type": "image"})
+    columns.extend(
+        [
+            {"key": "item", "label": "Item", "type": "text"},
+            {"key": "customer", "label": "Customer", "type": "text"},
+            {"key": "location", "label": "Location", "type": "text"},
+            {"key": "order_date", "label": "Order Date", "type": "date"},
+            {"key": "delivery_date", "label": "Delivery Date", "type": "date"},
+            {"key": "required_qty", "label": "Required", "type": "number"},
+            {"key": "unit", "label": "Unit", "type": "text"},
+            {"key": "dispatched_qty", "label": "Dispatched", "type": "number"},
+            {"key": "pending_qty", "label": "Pending", "type": "number"},
+            {"key": "status", "label": "Status", "type": "text"},
+            {"key": "remarks", "label": "Remarks", "type": "multiline"},
+            {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
+        ]
+    )
+    rows_out = []
+    for o in orders:
+        done = disp_map.get(o.id, 0.0)
+        req = float(o.required_qty or 0.0)
+        obj: dict[str, Any] = {
+            "order_code": o.order_code,
+            "model_no": o.model_no or "",
+            "item": o.item or "",
+            "customer": o.customer or "",
+            "location": o.location or "",
+            "order_date": o.order_date or "",
+            "delivery_date": o.delivery_date or "",
+            "required_qty": req,
+            "unit": getattr(o, "unit", "pcs") or "pcs",
+            "dispatched_qty": done,
+            "pending_qty": max(0.0, round(req - done, 4)),
+            "status": getattr(o, "status", "Order Placed") or "Order Placed",
+            "remarks": getattr(o, "remarks", "") or o.notes or "",
+            "remarks_history": format_remarks_history_lines(remarks_map.get(o.order_code, [])),
+        }
+        if include_images:
+            phs = photos_by_mid.get(o.model_id, []) if o.model_id else []
+            for i in range(1, max_imgs + 1):
+                obj[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else ""
+        rows_out.append(obj)
+    xlsx = build_workbook_bytes("Orders", columns, rows_out, _get_storage_root(), thumb_px=86)
+    return Response(
+        content=xlsx,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=yindu-orders.xlsx"},
+    )
+
+
+@router.get("/dispatches/export", dependencies=[Depends(require_perm("reports:export"))])
+def export_dispatches_excel(
+    order_code: str | None = Query(None),
+    include_images: bool = Query(True),
+    db: Session = Depends(get_db),
+) -> Response:
+    query = db.query(Dispatch, Order).join(Order, Order.id == Dispatch.order_id)
+    if order_code and order_code != "All":
+        query = query.filter(Dispatch.order_code == order_code.strip())
+    pairs = query.order_by(Dispatch.dispatch_date.desc(), Dispatch.id.desc()).all()
+    mids = list({o.model_id for _, o in pairs if o.model_id})
+    photos_by_mid: dict[int, list[Photo]] = {}
+    if include_images and mids:
+        for p in db.query(Photo).filter(Photo.model_id.in_(mids)).order_by(Photo.sort_order.asc(), Photo.id.asc()).all():
+            photos_by_mid.setdefault(p.model_id, []).append(p)
+    max_imgs = max((len(v) for v in photos_by_mid.values()), default=1) if include_images else 0
+    if include_images and max_imgs == 0:
+        max_imgs = 1
+    columns: list[dict[str, Any]] = [
+        {"key": "dispatch_date", "label": "Dispatch Date", "type": "date"},
+        {"key": "order_code", "label": "Order", "type": "text"},
+        {"key": "model_no", "label": "Model No", "type": "text"},
+        *(
+            [{"key": f"__img_{i}", "label": "Model Image" if max_imgs == 1 else f"Image {i}", "type": "image"} for i in range(1, max_imgs + 1)]
+            if include_images
+            else []
+        ),
+        {"key": "item", "label": "Item", "type": "text"},
+        {"key": "qty", "label": "Qty", "type": "number"},
+        {"key": "unit", "label": "Unit", "type": "text"},
+        {"key": "by_name", "label": "Recorded By", "type": "text"},
+        {"key": "note", "label": "Remarks / Note", "type": "multiline"},
+    ]
+    rows_out = []
+    for d, o in pairs:
+        phs = photos_by_mid.get(o.model_id, []) if o.model_id else []
+        rdict: dict[str, Any] = {
+            "dispatch_date": d.dispatch_date or "",
+            "order_code": d.order_code or o.order_code,
+            "model_no": o.model_no or "",
+            "item": o.item or "",
+            "qty": float(d.qty or 0.0),
+            "unit": getattr(o, "unit", "pcs") or "pcs",
+            "by_name": d.by_name or "",
+            "note": d.note or "",
+        }
+        if include_images:
+            for i in range(1, max_imgs + 1):
+                rdict[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else ""
+        rows_out.append(rdict)
+    xlsx = build_workbook_bytes("Material Dispatches", columns, rows_out, _get_storage_root(), thumb_px=80)
+    return Response(
+        content=xlsx,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=yindu-dispatches.xlsx"},
+    )
+
+
+@router.get("/allocations/export", dependencies=[Depends(require_perm("reports:export"))])
+def export_allocations_excel(db: Session = Depends(get_db)) -> Response:
+    rows = db.query(MaterialAllocation).order_by(MaterialAllocation.id.desc()).all()
+    mids = list({r.model_id for r in rows if r.model_id})
+    photos_by_mid: dict[int, list[Photo]] = {}
+    if mids:
+        for p in db.query(Photo).filter(Photo.model_id.in_(mids)).order_by(Photo.sort_order.asc(), Photo.id.asc()).all():
+            photos_by_mid.setdefault(p.model_id, []).append(p)
+    max_imgs = max((len(v) for v in photos_by_mid.values()), default=1) or 1
+    remarks_map = get_remarks_map(db, "allocation", [r.request_code for r in rows])
+    columns = [
+        {"key": "request_code", "label": "ID", "type": "text"},
+        {"key": "model_no", "label": "Model No", "type": "text"},
+        *[{"key": f"__img_{i}", "label": "Model Image" if max_imgs == 1 else f"Image {i}", "type": "image"} for i in range(1, max_imgs + 1)],
+        {"key": "material_name", "label": "Material", "type": "text"},
+        {"key": "qty_label", "label": "Qty", "type": "text"},
+        {"key": "requested_by_name", "label": "Requested By", "type": "text"},
+        {"key": "status", "label": "Status", "type": "text"},
+        {"key": "decided_by_name", "label": "Decided By", "type": "text"},
+        {"key": "remarks", "label": "Remarks", "type": "multiline"},
+        {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
+    ]
+    rows_out = []
+    for r in rows:
+        phs = photos_by_mid.get(r.model_id, []) if r.model_id else []
+        rdict: dict[str, Any] = {
+            "request_code": r.request_code,
+            "model_no": r.model_no or "",
+            "material_name": r.material_name,
+            "qty_label": r.qty_label or f"{r.required_qty:g} {r.unit}",
+            "requested_by_name": r.requested_by_name or "",
+            "status": r.status,
+            "decided_by_name": r.decided_by_name or "",
+            "remarks": getattr(r, "remarks", "") or r.note or "",
+            "remarks_history": format_remarks_history_lines(remarks_map.get(r.request_code, [])),
+        }
+        for i in range(1, max_imgs + 1):
+            rdict[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else ""
+        rows_out.append(rdict)
+    xlsx = build_workbook_bytes("Material Allocations", columns, rows_out, _get_storage_root(), thumb_px=76)
+    return Response(
+        content=xlsx,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=yindu-allocations.xlsx"},
+    )
 
 
 @router.post("/dispatches", status_code=201)
@@ -2036,21 +2481,80 @@ def get_model_context(
 # ---------------------------------------------------------------------------
 
 
+def _sanitize_custom_columns(raw_cols: Any) -> list[dict[str, str]]:
+    if not isinstance(raw_cols, list):
+        return []
+    clean_cols: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+    allowed_types = {"text", "number", "date", "currency", "select", "multiline", "sent_pcs", "image", "remarks"}
+    for idx, c in enumerate(raw_cols):
+        if not isinstance(c, dict):
+            continue
+        label = str(c.get("label") or "").strip()
+        if not label:
+            continue
+        key = str(c.get("key") or "").strip() or re.sub(r"[^a-z0-9_]+", "_", label.lower()).strip("_") or f"col_{idx + 1}"
+        if key in seen_keys:
+            suffix = 2
+            while f"{key}_{suffix}" in seen_keys:
+                suffix += 1
+            key = f"{key}_{suffix}"
+        seen_keys.add(key)
+        ctype = str(c.get("type") or "text").strip().lower()
+        clean_cols.append(
+            {
+                "key": key,
+                "label": label,
+                "type": ctype if ctype in allowed_types else "text",
+                "is_standard": bool(c.get("is_standard") or key in STANDARD_COLUMN_KEYS),
+            }
+        )
+    return clean_cols
+
+
+def _effective_sheet_columns(sheet: MonthlyOrderSheet) -> list[dict[str, Any]]:
+    raw_unified = (getattr(sheet, "columns_config_json", "") or "").strip()
+    if raw_unified:
+        parsed = _parse_json_list(raw_unified)
+        if parsed:
+            return _sanitize_custom_columns(parsed)
+    customs = [c for c in _parse_json_list(sheet.custom_columns_json) if isinstance(c, dict)]
+    base = [dict(c) for c in STANDARD_MONTHLY_COLUMNS]
+    seen = {c["key"] for c in base}
+    for c in customs:
+        k = str(c.get("key") or "").strip()
+        if not k or k in seen:
+            continue
+        seen.add(k)
+        base.append(
+            {
+                "key": k,
+                "label": str(c.get("label") or k),
+                "type": str(c.get("type") or "text"),
+                "is_standard": False,
+            }
+        )
+    return base
+
+
 def _sheet_dict(sheet: MonthlyOrderSheet, row_count: int = 0, daily_count: int = 0) -> dict[str, Any]:
+    cols = _effective_sheet_columns(sheet)
+    customs = [c for c in cols if not c.get("is_standard")]
     return {
         "id": sheet.id,
-        "parent_sheet_id": getattr(sheet, "parent_sheet_id", None),
-        "record_type": getattr(sheet, "record_type", "monthly") or "monthly",
+        "parent_sheet_id": None,
+        "record_type": "monthly",
         "year": sheet.year,
         "month": sheet.month,
-        "day": getattr(sheet, "day", None),
-        "record_date": getattr(sheet, "record_date", "") or "",
+        "day": None,
+        "record_date": "",
         "month_name": MONTH_NAMES[sheet.month] if 1 <= sheet.month <= 12 else str(sheet.month),
         "title": sheet.title,
-        "custom_columns": _parse_json_list(sheet.custom_columns_json),
+        "columns": cols,
+        "custom_columns": customs,
         "notes": sheet.notes or "",
         "row_count": row_count,
-        "daily_count": daily_count,
+        "daily_count": 0,
         "version": int(getattr(sheet, "version", 1) or 1),
         "is_archived": bool(getattr(sheet, "is_archived", False)),
         "created_by_name": sheet.created_by_name or "",
@@ -2059,17 +2563,123 @@ def _sheet_dict(sheet: MonthlyOrderSheet, row_count: int = 0, daily_count: int =
     }
 
 
-def _monthly_row_dict(row: MonthlyOrderRow, db: Session | None = None, thumb_map: dict[int, str] | None = None) -> dict[str, Any]:
+def _sent_entry_dict(entry: MonthlyRowSentEntry) -> dict[str, Any]:
+    return {
+        "id": entry.id,
+        "row_id": entry.row_id,
+        "sheet_id": entry.sheet_id,
+        "quantity": float(entry.quantity or 0.0),
+        "unit": entry.unit or "pcs",
+        "sent_date": entry.sent_date or "",
+        "formatted": format_sent_entry_line(entry.quantity, entry.unit, entry.sent_date),
+        "remarks": entry.remarks or "",
+        "sort_order": int(entry.sort_order or 0),
+        "created_by_name": entry.created_by_name or "",
+        "updated_by_name": entry.updated_by_name or "",
+        "created_at": entry.created_at.isoformat() if entry.created_at else None,
+        "updated_at": entry.updated_at.isoformat() if entry.updated_at else None,
+    }
+
+
+def _sent_entries_map_for_rows(db: Session, row_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+    if not row_ids:
+        return {}
+    entries = (
+        db.query(MonthlyRowSentEntry)
+        .filter(
+            MonthlyRowSentEntry.row_id.in_(row_ids),
+            MonthlyRowSentEntry.is_deleted.is_(False),
+        )
+        .order_by(
+            MonthlyRowSentEntry.sent_date.asc(),
+            MonthlyRowSentEntry.sort_order.asc(),
+            MonthlyRowSentEntry.id.asc(),
+        )
+        .all()
+    )
+    out: dict[int, list[dict[str, Any]]] = {}
+    for e in entries:
+        out.setdefault(e.row_id, []).append(_sent_entry_dict(e))
+    return out
+
+
+def _sync_row_sent_pcs(db: Session, row: MonthlyOrderRow) -> list[MonthlyRowSentEntry]:
+    entries = (
+        db.query(MonthlyRowSentEntry)
+        .filter(MonthlyRowSentEntry.row_id == row.id, MonthlyRowSentEntry.is_deleted.is_(False))
+        .order_by(
+            MonthlyRowSentEntry.sent_date.asc(),
+            MonthlyRowSentEntry.sort_order.asc(),
+            MonthlyRowSentEntry.id.asc(),
+        )
+        .all()
+    )
+    if entries:
+        row.sent_pieces = "\n".join(format_sent_entry_line(e.quantity, e.unit, e.sent_date) for e in entries)
+        dates = [e.sent_date for e in entries if e.sent_date]
+        row.sent_pieces_date = max(dates) if dates else ""
+    else:
+        row.sent_pieces = ""
+        row.sent_pieces_date = ""
+    return entries
+
+
+def _parse_sent_pcs_text(raw_text: str, default_year: int) -> list[tuple[float, str, str]]:
+    """Parse multi-line strings like '100 pcs - 12/12\n50 pcs - 18/12/2026' into (qty, unit, iso_date)."""
+    out: list[tuple[float, str, str]] = []
+    for line in str(raw_text or "").replace(";", "\n").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*([a-zA-Z]+)?\s*(?:[-–—@]|on|\s+)?\s*(\d{1,4}[/-]\d{1,2}(?:[/-]\d{2,4})?)?$", s)
+        if not m:
+            continue
+        qty = float(m.group(1))
+        unit = (m.group(2) or "pcs").strip()
+        date_raw = (m.group(3) or "").strip()
+        iso = ""
+        if date_raw:
+            iso = _norm_date(date_raw)
+            if not iso:
+                dm = re.match(r"^(\d{1,2})[/-](\d{1,2})$", date_raw)
+                if dm:
+                    d, mo = int(dm.group(1)), int(dm.group(2))
+                    if 1 <= mo <= 12 and 1 <= d <= 31:
+                        iso = f"{default_year:04d}-{mo:02d}-{d:02d}"
+        if qty > 0:
+            out.append((qty, unit, iso))
+    return out
+
+
+def _monthly_row_dict(
+    row: MonthlyOrderRow,
+    db: Session | None = None,
+    thumb_map: dict[int, str] | None = None,
+    sent_entries_map: dict[int, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
     img = row.image_url or ""
     if not img and row.model_id:
         if thumb_map is not None and row.model_id in thumb_map:
             img = thumb_map[row.model_id]
         elif db is not None:
             img = _primary_photo_url_for_model(db, row.model_id)
+    if sent_entries_map is not None:
+        sent_entries = sent_entries_map.get(row.id, [])
+    elif db is not None:
+        sent_entries = _sent_entries_map_for_rows(db, [row.id]).get(row.id, [])
+    else:
+        sent_entries = []
+    totals_by_unit: dict[str, float] = {}
+    for se in sent_entries:
+        u = str(se.get("unit") or "pcs").strip().lower()
+        totals_by_unit[u] = round(totals_by_unit.get(u, 0.0) + float(se.get("quantity") or 0.0), 4)
+    sent_display = "\n".join(se["formatted"] for se in sent_entries) if sent_entries else (row.sent_pieces or "")
+    entry_dt = (getattr(row, "entry_date", "") or "").strip() or (row.order_date or "").strip()
     return {
         "id": row.id,
         "sheet_id": row.sheet_id,
         "row_order": row.row_order,
+        "entry_date": entry_dt,
         "model_id": row.model_id,
         "model_no": row.model_no or "",
         "image_url": img,
@@ -2077,8 +2687,11 @@ def _monthly_row_dict(row: MonthlyOrderRow, db: Session | None = None, thumb_map
         "order_date": row.order_date or "",
         "material_dispatch_date": row.material_dispatch_date or "",
         "received_designs": row.received_designs or "",
-        "sent_pieces": row.sent_pieces or "",
+        "sent_pieces": sent_display,
         "sent_pieces_date": row.sent_pieces_date or "",
+        "sent_entries": sent_entries,
+        "sent_total_qty": round(sum(float(se.get("quantity") or 0.0) for se in sent_entries), 4),
+        "sent_total_by_unit": totals_by_unit,
         "delivery_date": row.delivery_date or "",
         "delivery_status": row.delivery_status or "Estimated",
         "factory_pax": row.factory_pax or "",
@@ -2110,49 +2723,20 @@ def _thumb_map_for_rows(db: Session, rows: list[MonthlyOrderRow]) -> dict[int, s
     return out
 
 
-def _sanitize_custom_columns(raw_cols: Any) -> list[dict[str, str]]:
-    if not isinstance(raw_cols, list):
-        return []
-    clean_cols: list[dict[str, str]] = []
-    seen_keys: set[str] = set()
-    allowed_types = {"text", "number", "date", "currency", "select"}
-    for idx, c in enumerate(raw_cols):
-        if not isinstance(c, dict):
-            continue
-        label = str(c.get("label") or "").strip()
-        if not label:
-            continue
-        key = str(c.get("key") or "").strip() or re.sub(r"[^a-z0-9_]+", "_", label.lower()).strip("_") or f"col_{idx + 1}"
-        if key in seen_keys:
-            suffix = 2
-            while f"{key}_{suffix}" in seen_keys:
-                suffix += 1
-            key = f"{key}_{suffix}"
-        seen_keys.add(key)
-        ctype = str(c.get("type") or "text").strip().lower()
-        clean_cols.append(
-            {
-                "key": key,
-                "label": label,
-                "type": ctype if ctype in allowed_types else "text",
-            }
-        )
-    return clean_cols
-
-
-def _ensure_monthly_folder(db: Session, year: int, month: int, actor: User, title: str = "") -> MonthlyOrderSheet:
+def _ensure_monthly_folder(db: Session, year: int, month: int, actor: User, title: str = "") -> tuple[MonthlyOrderSheet, bool]:
     existing = (
         db.query(MonthlyOrderSheet)
         .filter(
             MonthlyOrderSheet.year == year,
             MonthlyOrderSheet.month == month,
             MonthlyOrderSheet.record_type == "monthly",
+            MonthlyOrderSheet.is_deleted.is_(False),
         )
         .order_by(MonthlyOrderSheet.id.asc())
         .first()
     )
     if existing is not None:
-        return existing
+        return existing, False
     sheet = MonthlyOrderSheet(
         parent_sheet_id=None,
         record_type="monthly",
@@ -2162,56 +2746,16 @@ def _ensure_monthly_folder(db: Session, year: int, month: int, actor: User, titl
         record_date="",
         title=title.strip() or f"{MONTH_NAMES[month]} {year} Order Status",
         custom_columns_json="[]",
+        columns_config_json=json.dumps(STANDARD_MONTHLY_COLUMNS, ensure_ascii=False),
         notes="",
         version=1,
+        is_deleted=False,
         created_by_uid=actor.uid,
         created_by_name=actor.name,
     )
     db.add(sheet)
     db.flush()
-    return sheet
-
-
-def _ensure_daily_record(
-    db: Session,
-    parent: MonthlyOrderSheet,
-    day: int,
-    actor: User,
-    title: str = "",
-    inherit_columns: bool = True,
-) -> tuple[MonthlyOrderSheet, bool]:
-    max_day = calendar.monthrange(parent.year, parent.month)[1]
-    if day < 1 or day > max_day:
-        raise HTTPException(status_code=422, detail=f"day must be between 1 and {max_day} for {MONTH_NAMES[parent.month]} {parent.year}")
-    rec_date = f"{parent.year:04d}-{parent.month:02d}-{day:02d}"
-    existing = (
-        db.query(MonthlyOrderSheet)
-        .filter(
-            MonthlyOrderSheet.parent_sheet_id == parent.id,
-            MonthlyOrderSheet.record_type == "daily",
-            MonthlyOrderSheet.day == day,
-        )
-        .first()
-    )
-    if existing is not None:
-        return existing, False
-    obj = MonthlyOrderSheet(
-        parent_sheet_id=parent.id,
-        record_type="daily",
-        year=parent.year,
-        month=parent.month,
-        day=day,
-        record_date=rec_date,
-        title=title.strip() or f"{MONTH_NAMES[parent.month]} {day:02d}",
-        custom_columns_json=parent.custom_columns_json if inherit_columns else "[]",
-        notes="",
-        version=1,
-        created_by_uid=actor.uid,
-        created_by_name=actor.name,
-    )
-    db.add(obj)
-    db.flush()
-    return obj, True
+    return sheet, True
 
 
 @router.get("/monthly-sheets/tree")
@@ -2220,45 +2764,30 @@ def get_monthly_sheets_tree(
     _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    query = db.query(MonthlyOrderSheet)
+    """Return strictly Year -> Month folder hierarchy (no separate daily files or folders)."""
+    query = db.query(MonthlyOrderSheet).filter(
+        MonthlyOrderSheet.is_deleted.is_(False),
+        MonthlyOrderSheet.record_type == "monthly",
+    )
     if year:
         query = query.filter(MonthlyOrderSheet.year == year)
-    all_sheets = query.order_by(
+    monthlies = query.order_by(
         MonthlyOrderSheet.year.desc(),
-        MonthlyOrderSheet.month.desc(),
-        MonthlyOrderSheet.record_type.asc(),
-        MonthlyOrderSheet.day.asc(),
+        MonthlyOrderSheet.month.asc(),
         MonthlyOrderSheet.id.asc(),
     ).all()
     counts = dict(
         db.query(MonthlyOrderRow.sheet_id, func.count(MonthlyOrderRow.id))
+        .filter(MonthlyOrderRow.is_deleted.is_(False))
         .group_by(MonthlyOrderRow.sheet_id)
         .all()
     )
-    dailies_by_parent: dict[int, list[dict[str, Any]]] = {}
-    monthlies: list[MonthlyOrderSheet] = []
-    orphan_dailies: list[MonthlyOrderSheet] = []
-    monthly_ids = {s.id for s in all_sheets if (getattr(s, "record_type", "monthly") or "monthly") == "monthly"}
-    for s in all_sheets:
-        rtype = getattr(s, "record_type", "monthly") or "monthly"
-        if rtype == "daily":
-            pid = getattr(s, "parent_sheet_id", None)
-            if pid and pid in monthly_ids:
-                dailies_by_parent.setdefault(pid, []).append(_sheet_dict(s, int(counts.get(s.id, 0)), 0))
-            else:
-                orphan_dailies.append(s)
-        else:
-            monthlies.append(s)
-
     years_map: dict[int, dict[str, Any]] = {}
     for m in monthlies:
-        d_list = sorted(dailies_by_parent.get(m.id, []), key=lambda x: (x.get("day") or 999, x["id"]))
         m_rows = int(counts.get(m.id, 0))
-        d_rows = sum(int(d["row_count"]) for d in d_list)
         m_entry = {
-            **_sheet_dict(m, m_rows, len(d_list)),
-            "total_rows_incl_daily": m_rows + d_rows,
-            "daily_sheets": d_list,
+            **_sheet_dict(m, m_rows, 0),
+            "total_rows_incl_daily": m_rows,
         }
         yr_node = years_map.setdefault(
             m.year,
@@ -2266,21 +2795,37 @@ def get_monthly_sheets_tree(
         )
         yr_node["months"].append(m_entry)
         yr_node["month_count"] += 1
-        yr_node["daily_count"] += len(d_list)
-        yr_node["total_rows"] += m_rows + d_rows
+        yr_node["total_rows"] += m_rows
 
-    for od in orphan_dailies:
-        yr_node = years_map.setdefault(
-            od.year,
-            {"year": od.year, "month_count": 0, "daily_count": 0, "total_rows": 0, "months": []},
-        )
-        rc = int(counts.get(od.id, 0))
-        yr_node["daily_count"] += 1
-        yr_node["total_rows"] += rc
-        yr_node["months"].append({**_sheet_dict(od, rc, 0), "total_rows_incl_daily": rc, "daily_sheets": []})
+    for yr_node in years_map.values():
+        yr_node["months"].sort(key=lambda x: (int(x.get("month") or 0), x["id"]))
 
     years_list = sorted(years_map.values(), key=lambda x: x["year"], reverse=True)
     return {"years": years_list}
+
+
+@router.post("/monthly-sheets/ensure-year", status_code=201)
+def ensure_year_folders(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Create all 12 monthly folders (January-December) for a given year without duplicating existing months."""
+    year = int(payload.get("year") or _utcnow().year)
+    if year < 2000 or year > 2100:
+        raise HTTPException(status_code=422, detail="year must be between 2000 and 2100")
+    created_count = 0
+    months_out = []
+    for m in range(1, 13):
+        sheet, was_new = _ensure_monthly_folder(db, year, m, actor)
+        if was_new:
+            created_count += 1
+        months_out.append(_sheet_dict(sheet, 0, 0))
+    if created_count:
+        write_audit_log(db, actor, "Year folders created", f"{year} ({created_count} new month(s))", request.client.host if request.client else "")
+    db.commit()
+    return {"year": year, "created_count": created_count, "months": months_out}
 
 
 @router.get("/monthly-sheets/search")
@@ -2291,47 +2836,59 @@ def search_across_monthly_and_daily(
     month: int | None = Query(None),
     day: int | None = Query(None),
     record_type: str | None = Query(None),
-    date_field: str = Query("order_date"),
+    date_field: str = Query("entry_date"),
     from_date: str | None = Query(None, alias="from"),
     to_date: str | None = Query(None, alias="to"),
-    limit: int = Query(100, ge=1, le=500),
+    limit: int = Query(200, ge=1, le=5000),
     offset: int = Query(0, ge=0),
     _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    query = db.query(MonthlyOrderRow, MonthlyOrderSheet).join(
-        MonthlyOrderSheet, MonthlyOrderSheet.id == MonthlyOrderRow.sheet_id
+    query = (
+        db.query(MonthlyOrderRow, MonthlyOrderSheet)
+        .join(MonthlyOrderSheet, MonthlyOrderSheet.id == MonthlyOrderRow.sheet_id)
+        .filter(
+            MonthlyOrderRow.is_deleted.is_(False),
+            MonthlyOrderSheet.is_deleted.is_(False),
+        )
     )
     if year:
         query = query.filter(MonthlyOrderSheet.year == year)
     if month:
         query = query.filter(MonthlyOrderSheet.month == month)
     if day:
-        query = query.filter(MonthlyOrderSheet.day == day)
-    if record_type in {"monthly", "daily"}:
-        query = query.filter(MonthlyOrderSheet.record_type == record_type)
+        suffix = f"-{int(day):02d}"
+        query = query.filter(
+            or_(
+                MonthlyOrderRow.entry_date.like(f"%{suffix}"),
+                MonthlyOrderRow.order_date.like(f"%{suffix}"),
+            )
+        )
     if model_no:
         query = query.filter(MonthlyOrderRow.model_no.ilike(f"%{model_no.strip()}%"))
     if q:
         pat = f"%{q.strip()}%"
-        query = query.filter(
-            or_(
-                MonthlyOrderRow.model_no.ilike(pat),
-                MonthlyOrderRow.factory_pax.ilike(pat),
-                MonthlyOrderRow.costing_by.ilike(pat),
-                MonthlyOrderRow.received_designs.ilike(pat),
-                MonthlyOrderRow.sent_pieces.ilike(pat),
-                MonthlyOrderRow.remarks.ilike(pat),
-                MonthlyOrderRow.extra_cols_json.ilike(pat),
-                MonthlyOrderSheet.title.ilike(pat),
-            )
-        )
+        rem_row_ids = [int(x) for x in entity_ids_matching_remark(db, "monthly_row", q) if x.isdigit()]
+        conds = [
+            MonthlyOrderRow.model_no.ilike(pat),
+            MonthlyOrderRow.factory_pax.ilike(pat),
+            MonthlyOrderRow.costing_by.ilike(pat),
+            MonthlyOrderRow.received_designs.ilike(pat),
+            MonthlyOrderRow.sent_pieces.ilike(pat),
+            MonthlyOrderRow.remarks.ilike(pat),
+            MonthlyOrderRow.extra_cols_json.ilike(pat),
+            MonthlyOrderSheet.title.ilike(pat),
+        ]
+        if rem_row_ids:
+            conds.append(MonthlyOrderRow.id.in_(rem_row_ids))
+        query = query.filter(or_(*conds))
     col_map = {
+        "entry_date": MonthlyOrderRow.entry_date,
         "order_date": MonthlyOrderRow.order_date,
         "material_dispatch_date": MonthlyOrderRow.material_dispatch_date,
         "sent_pieces_date": MonthlyOrderRow.sent_pieces_date,
         "delivery_date": MonthlyOrderRow.delivery_date,
-        "record_date": MonthlyOrderSheet.record_date,
+        "record_date": MonthlyOrderRow.entry_date,
     }
     col = col_map.get(date_field)
     if col is not None:
@@ -2345,7 +2902,7 @@ def search_across_monthly_and_daily(
         query.order_by(
             MonthlyOrderSheet.year.desc(),
             MonthlyOrderSheet.month.desc(),
-            MonthlyOrderSheet.day.desc(),
+            MonthlyOrderRow.entry_date.desc(),
             MonthlyOrderRow.id.desc(),
         )
         .offset(offset)
@@ -2354,104 +2911,53 @@ def search_across_monthly_and_daily(
     )
     rows_only = [r for r, _ in pairs]
     tmap = _thumb_map_for_rows(db, rows_only)
+    smap = _sent_entries_map_for_rows(db, [r.id for r in rows_only])
     items = [
         {
-            **_monthly_row_dict(r, thumb_map=tmap),
+            **_monthly_row_dict(r, thumb_map=tmap, sent_entries_map=smap),
             "sheet_title": s.title,
-            "record_type": getattr(s, "record_type", "monthly") or "monthly",
-            "record_date": getattr(s, "record_date", "") or "",
+            "record_type": "monthly",
             "year": s.year,
             "month": s.month,
             "month_name": MONTH_NAMES[s.month] if 1 <= s.month <= 12 else str(s.month),
-            "day": getattr(s, "day", None),
         }
         for r, s in pairs
     ]
     return {"items": items, "total": total, "limit": limit, "offset": offset, "has_more": (offset + len(items)) < total}
 
 
-@router.post("/monthly-sheets/ensure-daily", status_code=201)
+@router.post("/monthly-sheets/ensure-daily")
 def ensure_daily_sheet_by_date(
-    request: Request,
     payload: dict[str, Any] = Body(...),
     actor: User = Depends(require_perm("orders:write")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    """Resolve a date to its Year -> Month folder without creating separate daily files."""
     raw_date = _norm_date(payload.get("date") or payload.get("record_date")) or _utcnow().date().isoformat()
     dt = datetime.strptime(raw_date, "%Y-%m-%d").date()
-    parent = _ensure_monthly_folder(db, dt.year, dt.month, actor)
-    daily, created = _ensure_daily_record(
-        db,
-        parent,
-        dt.day,
-        actor,
-        title=str(payload.get("title") or "").strip(),
-        inherit_columns=bool(payload.get("inherit_columns", True)),
-    )
-    if created:
-        write_audit_log(db, actor, "Daily record created", f"{parent.year} / {MONTH_NAMES[parent.month]} / {daily.title}", request.client.host if request.client else "")
+    parent, created = _ensure_monthly_folder(db, dt.year, dt.month, actor)
     db.commit()
-    db.refresh(daily)
-    rc = int(db.query(func.count(MonthlyOrderRow.id)).filter(MonthlyOrderRow.sheet_id == daily.id).scalar() or 0)
-    return {"sheet": _sheet_dict(daily, rc, 0), "parent": _sheet_dict(parent, 0, 0), "created": created}
+    db.refresh(parent)
+    rc = int(db.query(func.count(MonthlyOrderRow.id)).filter(MonthlyOrderRow.sheet_id == parent.id, MonthlyOrderRow.is_deleted.is_(False)).scalar() or 0)
+    return {
+        "sheet": _sheet_dict(parent, rc, 0),
+        "parent": _sheet_dict(parent, rc, 0),
+        "entry_date": raw_date,
+        "created": created,
+        "daily_folders_disabled": True,
+        "message": f"All daily entries for {MONTH_NAMES[dt.month]} {dt.year} are stored inside this monthly folder with their actual Entry Date ({raw_date}).",
+    }
 
 
-@router.post("/monthly-sheets/{sheet_id}/daily", status_code=201)
+@router.post("/monthly-sheets/{sheet_id}/daily")
 def create_daily_under_month(
     sheet_id: int,
-    request: Request,
-    payload: dict[str, Any] = Body(...),
-    actor: User = Depends(require_perm("orders:write")),
-    db: Session = Depends(get_db),
+    _actor: User = Depends(require_perm("orders:write")),
 ) -> dict[str, Any]:
-    parent = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
-    if parent is None:
-        raise HTTPException(status_code=404, detail="Monthly folder not found")
-    if (getattr(parent, "record_type", "monthly") or "monthly") == "daily" and parent.parent_sheet_id:
-        parent = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == parent.parent_sheet_id).one_or_none() or parent
-
-    generate_all = bool(payload.get("generate_all_days", False))
-    inherit_cols = bool(payload.get("inherit_columns", True))
-    if generate_all:
-        max_day = calendar.monthrange(parent.year, parent.month)[1]
-        created_count = 0
-        sheets_out = []
-        for d in range(1, max_day + 1):
-            obj, was_new = _ensure_daily_record(db, parent, d, actor, inherit_columns=inherit_cols)
-            if was_new:
-                created_count += 1
-            sheets_out.append(_sheet_dict(obj, 0, 0))
-        write_audit_log(
-            db,
-            actor,
-            "Daily folders generated",
-            f"{parent.title} · {created_count} new day(s) ({max_day} total)",
-            request.client.host if request.client else "",
-        )
-        db.commit()
-        return {"created_count": created_count, "daily_sheets": sheets_out}
-
-    day_val = int(payload.get("day") or 0)
-    if not day_val and payload.get("record_date"):
-        iso = _norm_date(payload.get("record_date"))
-        if iso:
-            day_val = int(iso.split("-")[2])
-    if not day_val:
-        day_val = _utcnow().day
-    daily, was_new = _ensure_daily_record(
-        db,
-        parent,
-        day_val,
-        actor,
-        title=str(payload.get("title") or "").strip(),
-        inherit_columns=inherit_cols,
+    raise HTTPException(
+        status_code=400,
+        detail="Separate daily files and folders are disabled. Store all daily entries inside their respective Year -> Month folder with each row's Entry Date.",
     )
-    if was_new:
-        write_audit_log(db, actor, "Daily record created", f"{parent.year} / {MONTH_NAMES[parent.month]} / {daily.title}", request.client.host if request.client else "")
-    db.commit()
-    db.refresh(daily)
-    rc = int(db.query(func.count(MonthlyOrderRow.id)).filter(MonthlyOrderRow.sheet_id == daily.id).scalar() or 0)
-    return {"sheet": _sheet_dict(daily, rc, 0), "created": was_new}
 
 
 @router.get("/monthly-sheets/{sheet_id}/overview")
@@ -2460,28 +2966,27 @@ def get_monthly_overview(
     _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    parent = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    parent = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id, MonthlyOrderSheet.is_deleted.is_(False)).one_or_none()
     if parent is None:
-        raise HTTPException(status_code=404, detail="Monthly sheet not found")
-    dailies = (
-        db.query(MonthlyOrderSheet)
-        .filter(MonthlyOrderSheet.parent_sheet_id == parent.id, MonthlyOrderSheet.record_type == "daily")
-        .order_by(MonthlyOrderSheet.day.asc(), MonthlyOrderSheet.id.asc())
+        raise HTTPException(status_code=404, detail="Monthly folder not found")
+    rows = (
+        db.query(MonthlyOrderRow)
+        .filter(MonthlyOrderRow.sheet_id == parent.id, MonthlyOrderRow.is_deleted.is_(False))
         .all()
     )
-    all_ids = [parent.id, *[d.id for d in dailies]]
-    rows = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.sheet_id.in_(all_ids)).all()
-    by_sheet: dict[int, list[MonthlyOrderRow]] = {sid: [] for sid in all_ids}
+    by_date: dict[str, list[MonthlyOrderRow]] = {}
     for r in rows:
-        by_sheet.setdefault(r.sheet_id, []).append(r)
+        dkey = (getattr(r, "entry_date", "") or "").strip() or (r.order_date or "").strip() or "No date"
+        by_date.setdefault(dkey, []).append(r)
 
     daily_summaries = []
-    for d in dailies:
-        drows = by_sheet.get(d.id, [])
+    for dkey in sorted(by_date.keys()):
+        drows = by_date[dkey]
         models = sorted({r.model_no for r in drows if r.model_no})
         daily_summaries.append(
             {
-                **_sheet_dict(d, len(drows), 0),
+                "entry_date": dkey,
+                "row_count": len(drows),
                 "unique_models": len(models),
                 "sample_models": models[:5],
                 "confirmed_deliveries": sum(1 for r in drows if r.delivery_status == "Confirmed"),
@@ -2489,11 +2994,11 @@ def get_monthly_overview(
         )
     all_models = {r.model_no for r in rows if r.model_no}
     return {
-        "month": _sheet_dict(parent, len(by_sheet.get(parent.id, [])), len(dailies)),
+        "month": _sheet_dict(parent, len(rows), 0),
         "total_rows": len(rows),
         "unique_models": len(all_models),
-        "daily_count": len(dailies),
-        "daily_summaries": daily_summaries,
+        "active_dates": len(daily_summaries),
+        "date_breakdown": daily_summaries,
     }
 
 
@@ -2501,44 +3006,29 @@ def get_monthly_overview(
 def list_monthly_sheets(
     year: int | None = Query(None),
     month: int | None = Query(None),
-    record_type: str | None = Query(None),
-    parent_sheet_id: int | None = Query(None),
     _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    query = db.query(MonthlyOrderSheet)
+    query = db.query(MonthlyOrderSheet).filter(
+        MonthlyOrderSheet.is_deleted.is_(False),
+        MonthlyOrderSheet.record_type == "monthly",
+    )
     if year:
         query = query.filter(MonthlyOrderSheet.year == year)
     if month:
         query = query.filter(MonthlyOrderSheet.month == month)
-    if record_type in {"monthly", "daily"}:
-        query = query.filter(MonthlyOrderSheet.record_type == record_type)
-    if parent_sheet_id is not None:
-        query = query.filter(MonthlyOrderSheet.parent_sheet_id == parent_sheet_id)
     sheets = query.order_by(
         MonthlyOrderSheet.year.desc(),
-        MonthlyOrderSheet.month.desc(),
-        MonthlyOrderSheet.record_type.asc(),
-        MonthlyOrderSheet.day.asc(),
-        MonthlyOrderSheet.id.desc(),
+        MonthlyOrderSheet.month.asc(),
+        MonthlyOrderSheet.id.asc(),
     ).all()
     counts = dict(
         db.query(MonthlyOrderRow.sheet_id, func.count(MonthlyOrderRow.id))
+        .filter(MonthlyOrderRow.is_deleted.is_(False))
         .group_by(MonthlyOrderRow.sheet_id)
         .all()
     )
-    daily_counts = dict(
-        db.query(MonthlyOrderSheet.parent_sheet_id, func.count(MonthlyOrderSheet.id))
-        .filter(MonthlyOrderSheet.record_type == "daily", MonthlyOrderSheet.parent_sheet_id.isnot(None))
-        .group_by(MonthlyOrderSheet.parent_sheet_id)
-        .all()
-    )
-    return {
-        "items": [
-            _sheet_dict(s, int(counts.get(s.id, 0)), int(daily_counts.get(s.id, 0)))
-            for s in sheets
-        ]
-    }
+    return {"items": [_sheet_dict(s, int(counts.get(s.id, 0)), 0) for s in sheets]}
 
 
 @router.post("/monthly-sheets", status_code=201)
@@ -2553,59 +3043,98 @@ def create_monthly_sheet(
     if month < 1 or month > 12:
         raise HTTPException(status_code=422, detail="month must be between 1 and 12")
     title = str(payload.get("title") or "").strip() or f"{MONTH_NAMES[month]} {year} Order Status"
+    raw_cols = payload.get("columns")
     custom_cols = payload.get("custom_columns")
-    if not isinstance(custom_cols, list):
-        custom_cols = []
+    if isinstance(raw_cols, list) and raw_cols:
+        clean_unified = _sanitize_custom_columns(raw_cols)
+        clean_customs = [c for c in clean_unified if not c.get("is_standard")]
+    else:
+        clean_customs = _sanitize_custom_columns(custom_cols) if isinstance(custom_cols, list) else []
+        seen = {c["key"] for c in STANDARD_MONTHLY_COLUMNS}
+        clean_unified = [dict(c) for c in STANDARD_MONTHLY_COLUMNS] + [c for c in clean_customs if c["key"] not in seen]
 
+    notes_val = str(payload.get("notes") or "").strip()
     sheet = MonthlyOrderSheet(
+        parent_sheet_id=None,
+        record_type="monthly",
         year=year,
         month=month,
+        day=None,
+        record_date="",
         title=title,
-        custom_columns_json=json.dumps(custom_cols, ensure_ascii=False),
-        notes=str(payload.get("notes") or "").strip(),
+        custom_columns_json=json.dumps(clean_customs, ensure_ascii=False),
+        columns_config_json=json.dumps(clean_unified, ensure_ascii=False),
+        notes=notes_val,
+        is_deleted=False,
         created_by_uid=actor.uid,
         created_by_name=actor.name,
     )
     db.add(sheet)
     db.flush()
+    if notes_val:
+        record_remark_note(db, "monthly_sheet", sheet.id, notes_val, actor, remark_type="general", entity_label=sheet.title)
 
     copy_id = payload.get("copy_from_sheet_id")
     copied = 0
     if copy_id:
-        src_sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == int(copy_id)).one_or_none()
+        src_sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == int(copy_id), MonthlyOrderSheet.is_deleted.is_(False)).one_or_none()
         if src_sheet is not None:
-            if not custom_cols:
+            if not raw_cols and not custom_cols:
                 sheet.custom_columns_json = src_sheet.custom_columns_json
+                sheet.columns_config_json = json.dumps(_effective_sheet_columns(src_sheet), ensure_ascii=False)
             src_rows = (
                 db.query(MonthlyOrderRow)
-                .filter(MonthlyOrderRow.sheet_id == src_sheet.id)
+                .filter(MonthlyOrderRow.sheet_id == src_sheet.id, MonthlyOrderRow.is_deleted.is_(False))
                 .order_by(MonthlyOrderRow.row_order.asc(), MonthlyOrderRow.id.asc())
                 .all()
             )
             for idx, sr in enumerate(src_rows):
-                db.add(
-                    MonthlyOrderRow(
-                        sheet_id=sheet.id,
-                        row_order=idx + 1,
-                        model_id=sr.model_id,
-                        model_no=sr.model_no,
-                        image_url=sr.image_url,
-                        quantity=sr.quantity,
-                        order_date=sr.order_date,
-                        material_dispatch_date=sr.material_dispatch_date,
-                        received_designs=sr.received_designs,
-                        sent_pieces=sr.sent_pieces,
-                        sent_pieces_date=sr.sent_pieces_date,
-                        delivery_date=sr.delivery_date,
-                        delivery_status=sr.delivery_status,
-                        factory_pax=sr.factory_pax,
-                        costing_by=sr.costing_by,
-                        costing_id=sr.costing_id,
-                        remarks=sr.remarks,
-                        extra_cols_json=sr.extra_cols_json,
-                        updated_by_name=actor.name,
-                    )
+                new_r = MonthlyOrderRow(
+                    sheet_id=sheet.id,
+                    row_order=idx + 1,
+                    entry_date=getattr(sr, "entry_date", "") or sr.order_date or "",
+                    model_id=sr.model_id,
+                    model_no=sr.model_no,
+                    image_url=sr.image_url,
+                    quantity=sr.quantity,
+                    order_date=sr.order_date,
+                    material_dispatch_date=sr.material_dispatch_date,
+                    received_designs=sr.received_designs,
+                    sent_pieces=sr.sent_pieces,
+                    sent_pieces_date=sr.sent_pieces_date,
+                    delivery_date=sr.delivery_date,
+                    delivery_status=sr.delivery_status,
+                    factory_pax=sr.factory_pax,
+                    costing_by=sr.costing_by,
+                    costing_id=sr.costing_id,
+                    remarks=sr.remarks,
+                    extra_cols_json=sr.extra_cols_json,
+                    is_deleted=False,
+                    updated_by_name=actor.name,
                 )
+                db.add(new_r)
+                db.flush()
+                src_entries = (
+                    db.query(MonthlyRowSentEntry)
+                    .filter(MonthlyRowSentEntry.row_id == sr.id, MonthlyRowSentEntry.is_deleted.is_(False))
+                    .all()
+                )
+                for se in src_entries:
+                    db.add(
+                        MonthlyRowSentEntry(
+                            row_id=new_r.id,
+                            sheet_id=sheet.id,
+                            quantity=se.quantity,
+                            unit=se.unit,
+                            sent_date=se.sent_date,
+                            remarks=se.remarks,
+                            sort_order=se.sort_order,
+                            is_deleted=False,
+                            created_by_uid=actor.uid,
+                            created_by_name=actor.name,
+                            updated_by_name=actor.name,
+                        )
+                    )
                 copied += 1
 
     write_audit_log(db, actor, "Monthly sheet created", f"{sheet.title} ({copied} copied rows)", request.client.host if request.client else "")
@@ -2614,31 +3143,57 @@ def create_monthly_sheet(
     return {"sheet": _sheet_dict(sheet, copied)}
 
 
+def _snapshot_removed_column_to_bin(
+    db: Session,
+    sheet: MonthlyOrderSheet,
+    col_def: dict[str, Any],
+    col_index: int,
+    actor: User,
+) -> None:
+    ckey = str(col_def.get("key") or "")
+    rows = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.sheet_id == sheet.id, MonthlyOrderRow.is_deleted.is_(False)).all()
+    vals_by_row: dict[str, Any] = {}
+    is_std = bool(col_def.get("is_standard") or ckey in STANDARD_COLUMN_KEYS)
+    for r in rows:
+        if is_std and hasattr(r, ckey):
+            v = getattr(r, ckey)
+            if v not in (None, ""):
+                vals_by_row[str(r.id)] = v
+        else:
+            extras = _parse_json_dict(r.extra_cols_json)
+            if ckey in extras and extras[ckey] not in (None, ""):
+                vals_by_row[str(r.id)] = extras[ckey]
+    move_to_recycle_bin(
+        db,
+        item_type="monthly_column",
+        original_id=f"{sheet.id}:{ckey}",
+        item_name=f"Column: {col_def.get('label', ckey)}",
+        section="Excel Manager",
+        original_year=sheet.year,
+        original_month=sheet.month,
+        original_parent_id=sheet.id,
+        original_location=f"{sheet.year} / {MONTH_NAMES[sheet.month] if 1 <= sheet.month <= 12 else sheet.month}",
+        snapshot={
+            "sheet_id": sheet.id,
+            "column": {**col_def, "is_standard": is_std},
+            "index": col_index,
+            "values_by_row": vals_by_row,
+        },
+        actor=actor,
+    )
+
+
 @router.patch("/monthly-sheets/{sheet_id}")
 def update_monthly_sheet(
     sheet_id: int,
+    request: Request,
     payload: dict[str, Any] = Body(...),
-    _actor: User = Depends(require_perm("orders:write")),
+    actor: User = Depends(require_perm("orders:write")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id, MonthlyOrderSheet.is_deleted.is_(False)).one_or_none()
     if sheet is None:
         raise HTTPException(status_code=404, detail="Monthly sheet not found")
-    if "title" in payload and payload["title"] is not None:
-        sheet.title = str(payload["title"]).strip() or sheet.title
-    if "notes" in payload and payload["notes"] is not None:
-        sheet.notes = str(payload["notes"]).strip()
-    if "year" in payload and payload["year"]:
-        sheet.year = int(payload["year"])
-    if "month" in payload and payload["month"]:
-        m = int(payload["month"])
-        if 1 <= m <= 12:
-            sheet.month = m
-    if "custom_columns" in payload and isinstance(payload["custom_columns"], list):
-        clean_cols = _sanitize_custom_columns(payload["custom_columns"])
-        sheet.custom_columns_json = json.dumps(clean_cols, ensure_ascii=False)
-    if "is_archived" in payload and payload["is_archived"] is not None:
-        sheet.is_archived = bool(payload["is_archived"])
     expected_version = payload.get("expected_version")
     cur_v = int(getattr(sheet, "version", 1) or 1)
     if expected_version is not None and int(expected_version) != cur_v:
@@ -2646,13 +3201,79 @@ def update_monthly_sheet(
             status_code=409,
             detail="This sheet was updated by another user. Reload the sheet to get the latest columns and changes.",
         )
+    if "title" in payload and payload["title"] is not None:
+        sheet.title = str(payload["title"]).strip() or sheet.title
+    if "notes" in payload and payload["notes"] is not None:
+        new_notes = str(payload["notes"]).strip()
+        if new_notes and new_notes != (sheet.notes or "").strip():
+            record_remark_note(db, "monthly_sheet", sheet.id, new_notes, actor, remark_type="update", entity_label=sheet.title)
+        sheet.notes = new_notes
+    if "year" in payload and payload["year"]:
+        sheet.year = int(payload["year"])
+    if "month" in payload and payload["month"]:
+        m = int(payload["month"])
+        if 1 <= m <= 12:
+            sheet.month = m
+
+    old_cols = _effective_sheet_columns(sheet)
+    if "columns" in payload and isinstance(payload["columns"], list):
+        clean_cols = _sanitize_custom_columns(payload["columns"])
+        new_keys = {c["key"] for c in clean_cols}
+        for idx, oc in enumerate(old_cols):
+            if oc["key"] not in new_keys:
+                _snapshot_removed_column_to_bin(db, sheet, oc, idx, actor)
+        sheet.columns_config_json = json.dumps(clean_cols, ensure_ascii=False)
+        sheet.custom_columns_json = json.dumps([c for c in clean_cols if not c.get("is_standard")], ensure_ascii=False)
+    elif "custom_columns" in payload and isinstance(payload["custom_columns"], list):
+        clean_customs = _sanitize_custom_columns(payload["custom_columns"])
+        for c in clean_customs:
+            c["is_standard"] = False
+        old_std = [c for c in old_cols if c.get("is_standard")]
+        old_custom_map = {c["key"]: (idx, c) for idx, c in enumerate(old_cols) if not c.get("is_standard")}
+        new_custom_keys = {c["key"] for c in clean_customs}
+        for okey, (oidx, oc) in old_custom_map.items():
+            if okey not in new_custom_keys:
+                _snapshot_removed_column_to_bin(db, sheet, oc, oidx, actor)
+        merged = [*old_std, *clean_customs]
+        sheet.columns_config_json = json.dumps(merged, ensure_ascii=False)
+        sheet.custom_columns_json = json.dumps(clean_customs, ensure_ascii=False)
+
+    if "is_archived" in payload and payload["is_archived"] is not None:
+        sheet.is_archived = bool(payload["is_archived"])
     sheet.version = cur_v + 1
     sheet.updated_at = _utcnow()
     db.commit()
     db.refresh(sheet)
-    cnt = db.query(func.count(MonthlyOrderRow.id)).filter(MonthlyOrderRow.sheet_id == sheet.id).scalar() or 0
-    dcnt = db.query(func.count(MonthlyOrderSheet.id)).filter(MonthlyOrderSheet.parent_sheet_id == sheet.id, MonthlyOrderSheet.record_type == "daily").scalar() or 0
-    return {"sheet": _sheet_dict(sheet, int(cnt), int(dcnt))}
+    cnt = db.query(func.count(MonthlyOrderRow.id)).filter(MonthlyOrderRow.sheet_id == sheet.id, MonthlyOrderRow.is_deleted.is_(False)).scalar() or 0
+    return {"sheet": _sheet_dict(sheet, int(cnt), 0)}
+
+
+@router.delete("/monthly-sheets/{sheet_id}/columns/{col_key}")
+def delete_monthly_sheet_column(
+    sheet_id: int,
+    col_key: str,
+    request: Request,
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id, MonthlyOrderSheet.is_deleted.is_(False)).one_or_none()
+    if sheet is None:
+        raise HTTPException(status_code=404, detail="Monthly sheet not found")
+    cols = _effective_sheet_columns(sheet)
+    target_idx = next((i for i, c in enumerate(cols) if c["key"] == col_key), None)
+    if target_idx is None:
+        raise HTTPException(status_code=404, detail="Column not found")
+    removed = cols.pop(target_idx)
+    _snapshot_removed_column_to_bin(db, sheet, removed, target_idx, actor)
+    sheet.columns_config_json = json.dumps(cols, ensure_ascii=False)
+    sheet.custom_columns_json = json.dumps([c for c in cols if not c.get("is_standard")], ensure_ascii=False)
+    sheet.version = int(getattr(sheet, "version", 1) or 1) + 1
+    sheet.updated_at = _utcnow()
+    write_audit_log(db, actor, "Column moved to Recycle Bin", f"{sheet.title} · {removed.get('label', col_key)}", request.client.host if request.client else "")
+    db.commit()
+    db.refresh(sheet)
+    cnt = db.query(func.count(MonthlyOrderRow.id)).filter(MonthlyOrderRow.sheet_id == sheet.id, MonthlyOrderRow.is_deleted.is_(False)).scalar() or 0
+    return {"sheet": _sheet_dict(sheet, int(cnt), 0), "deleted_column": col_key}
 
 
 @router.delete("/monthly-sheets/{sheet_id}")
@@ -2662,22 +3283,45 @@ def delete_monthly_sheet(
     actor: User = Depends(require_perm("excel:import")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id, MonthlyOrderSheet.is_deleted.is_(False)).one_or_none()
     if sheet is None:
         raise HTTPException(status_code=404, detail="Monthly sheet not found")
-    title = sheet.title
-    # Also clean up child daily sheets if deleting a monthly folder
-    child_ids = [
-        cid for (cid,) in db.query(MonthlyOrderSheet.id).filter(MonthlyOrderSheet.parent_sheet_id == sheet.id).all()
-    ]
-    all_del_ids = [sheet.id, *child_ids]
-    db.query(MonthlyOrderRow).filter(MonthlyOrderRow.sheet_id.in_(all_del_ids)).delete(synchronize_session=False)
-    if child_ids:
-        db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id.in_(child_ids)).delete(synchronize_session=False)
-    db.delete(sheet)
-    write_audit_log(db, actor, "Monthly sheet deleted", f"{title} ({len(child_ids)} daily file(s))", request.client.host if request.client else "")
+    now = _utcnow()
+    active_rows = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.sheet_id == sheet.id, MonthlyOrderRow.is_deleted.is_(False)).all()
+    active_entries = db.query(MonthlyRowSentEntry).filter(MonthlyRowSentEntry.sheet_id == sheet.id, MonthlyRowSentEntry.is_deleted.is_(False)).all()
+    row_ids = [r.id for r in active_rows]
+    entry_ids = [e.id for e in active_entries]
+
+    sheet.is_deleted = True
+    sheet.deleted_at = now
+    sheet.deleted_by_uid = actor.uid
+    sheet.deleted_by_name = actor.name
+    if row_ids:
+        db.query(MonthlyOrderRow).filter(MonthlyOrderRow.id.in_(row_ids)).update(
+            {MonthlyOrderRow.is_deleted: True, MonthlyOrderRow.deleted_at: now, MonthlyOrderRow.deleted_by_uid: actor.uid, MonthlyOrderRow.deleted_by_name: actor.name},
+            synchronize_session=False,
+        )
+    if entry_ids:
+        db.query(MonthlyRowSentEntry).filter(MonthlyRowSentEntry.id.in_(entry_ids)).update(
+            {MonthlyRowSentEntry.is_deleted: True, MonthlyRowSentEntry.deleted_at: now, MonthlyRowSentEntry.deleted_by_uid: actor.uid, MonthlyRowSentEntry.deleted_by_name: actor.name},
+            synchronize_session=False,
+        )
+
+    bin_item = move_to_recycle_bin(
+        db,
+        item_type="monthly_sheet",
+        original_id=str(sheet.id),
+        item_name=f"{sheet.title} ({len(row_ids)} row(s))",
+        section="Excel Manager",
+        original_year=sheet.year,
+        original_month=sheet.month,
+        original_location=f"{sheet.year} / {MONTH_NAMES[sheet.month] if 1 <= sheet.month <= 12 else sheet.month}",
+        snapshot={"sheet_id": sheet.id, "row_ids": row_ids, "entry_ids": entry_ids},
+        actor=actor,
+    )
+    write_audit_log(db, actor, "Monthly sheet moved to Recycle Bin", f"{sheet.title} ({len(row_ids)} row(s))", request.client.host if request.client else "")
     db.commit()
-    return {"deleted": sheet_id, "deleted_daily_count": len(child_ids)}
+    return {"deleted": sheet_id, "recycle_bin_id": bin_item.id, "deleted_daily_count": 0}
 
 
 @router.get("/monthly-sheets/{sheet_id}/rows")
@@ -2685,38 +3329,50 @@ def list_monthly_sheet_rows(
     sheet_id: int,
     q: str | None = Query(None),
     model_no: str | None = Query(None),
-    date_field: str = Query("order_date"),
+    day: int | None = Query(None),
+    date_field: str = Query("entry_date"),
     from_date: str | None = Query(None, alias="from"),
     to_date: str | None = Query(None, alias="to"),
     sort_by: str = Query("row_order"),
     sort_dir: str = Query("asc"),
-    limit: int = Query(500, ge=1, le=2000),
+    limit: int = Query(500, ge=1, le=50000),
     offset: int = Query(0, ge=0),
     _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id, MonthlyOrderSheet.is_deleted.is_(False)).one_or_none()
     if sheet is None:
         raise HTTPException(status_code=404, detail="Monthly sheet not found")
 
-    query = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.sheet_id == sheet_id)
+    query = db.query(MonthlyOrderRow).filter(
+        MonthlyOrderRow.sheet_id == sheet_id,
+        MonthlyOrderRow.is_deleted.is_(False),
+    )
     if q:
         pat = f"%{q.strip()}%"
-        query = query.filter(
-            or_(
-                MonthlyOrderRow.model_no.ilike(pat),
-                MonthlyOrderRow.factory_pax.ilike(pat),
-                MonthlyOrderRow.costing_by.ilike(pat),
-                MonthlyOrderRow.received_designs.ilike(pat),
-                MonthlyOrderRow.sent_pieces.ilike(pat),
-                MonthlyOrderRow.remarks.ilike(pat),
-                MonthlyOrderRow.extra_cols_json.ilike(pat),
-            )
-        )
+        rem_row_ids = [int(x) for x in entity_ids_matching_remark(db, "monthly_row", q) if x.isdigit()]
+        conds = [
+            MonthlyOrderRow.model_no.ilike(pat),
+            MonthlyOrderRow.factory_pax.ilike(pat),
+            MonthlyOrderRow.costing_by.ilike(pat),
+            MonthlyOrderRow.received_designs.ilike(pat),
+            MonthlyOrderRow.sent_pieces.ilike(pat),
+            MonthlyOrderRow.remarks.ilike(pat),
+            MonthlyOrderRow.extra_cols_json.ilike(pat),
+        ]
+        if rem_row_ids:
+            conds.append(MonthlyOrderRow.id.in_(rem_row_ids))
+        query = query.filter(or_(*conds))
     if model_no:
         query = query.filter(MonthlyOrderRow.model_no.ilike(f"%{model_no.strip()}%"))
+    if day:
+        suffix = f"-{int(day):02d}"
+        query = query.filter(
+            or_(MonthlyOrderRow.entry_date.like(f"%{suffix}"), MonthlyOrderRow.order_date.like(f"%{suffix}"))
+        )
 
     col_map = {
+        "entry_date": MonthlyOrderRow.entry_date,
         "order_date": MonthlyOrderRow.order_date,
         "material_dispatch_date": MonthlyOrderRow.material_dispatch_date,
         "sent_pieces_date": MonthlyOrderRow.sent_pieces_date,
@@ -2731,6 +3387,7 @@ def list_monthly_sheet_rows(
 
     sort_cols = {
         "row_order": MonthlyOrderRow.row_order,
+        "entry_date": MonthlyOrderRow.entry_date,
         "model_no": MonthlyOrderRow.model_no,
         "order_date": MonthlyOrderRow.order_date,
         "material_dispatch_date": MonthlyOrderRow.material_dispatch_date,
@@ -2745,10 +3402,10 @@ def list_monthly_sheet_rows(
     total = query.count()
     rows = query.order_by(order_expr, MonthlyOrderRow.id.asc()).offset(offset).limit(limit).all()
     tmap = _thumb_map_for_rows(db, rows)
-    dcnt = db.query(func.count(MonthlyOrderSheet.id)).filter(MonthlyOrderSheet.parent_sheet_id == sheet.id, MonthlyOrderSheet.record_type == "daily").scalar() or 0
+    smap = _sent_entries_map_for_rows(db, [r.id for r in rows])
     return {
-        "sheet": _sheet_dict(sheet, total, int(dcnt)),
-        "items": [_monthly_row_dict(r, thumb_map=tmap) for r in rows],
+        "sheet": _sheet_dict(sheet, total, 0),
+        "items": [_monthly_row_dict(r, thumb_map=tmap, sent_entries_map=smap) for r in rows],
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -2756,7 +3413,7 @@ def list_monthly_sheet_rows(
     }
 
 
-def _apply_row_fields(db: Session, row: MonthlyOrderRow, payload: dict[str, Any], actor_name: str) -> None:
+def _apply_row_fields(db: Session, row: MonthlyOrderRow, payload: dict[str, Any], actor: User) -> None:
     if "model_no" in payload:
         mno = str(payload.get("model_no") or "").strip()
         model = _find_model(db, mno) if mno else None
@@ -2766,13 +3423,21 @@ def _apply_row_fields(db: Session, row: MonthlyOrderRow, payload: dict[str, Any]
             row.image_url = _primary_photo_url_for_model(db, model.id)
     if "image_url" in payload and payload["image_url"] is not None:
         row.image_url = str(payload["image_url"]).strip()
-    for text_field in ("quantity", "received_designs", "sent_pieces", "delivery_status", "factory_pax", "costing_by", "remarks"):
+    for text_field in ("quantity", "received_designs", "sent_pieces", "delivery_status", "factory_pax", "costing_by"):
         if text_field in payload and payload[text_field] is not None:
             setattr(row, text_field, str(payload[text_field]))
-    for date_field in ("order_date", "material_dispatch_date", "delivery_date"):
+    if "remarks" in payload and payload["remarks"] is not None:
+        new_rem = str(payload["remarks"])
+        old_rem = (row.remarks or "").strip()
+        row.remarks = new_rem
+        if new_rem.strip() and new_rem.strip() != old_rem and row.id:
+            record_remark_note(db, "monthly_row", row.id, new_rem.strip(), actor, remark_type="update", entity_label=row.model_no or f"Row {row.row_order}")
+    for date_field in ("entry_date", "order_date", "material_dispatch_date", "delivery_date"):
         if date_field in payload and payload[date_field] is not None:
             raw_d = str(payload[date_field]).strip()
             setattr(row, date_field, _norm_date(raw_d) or raw_d)
+    if not (getattr(row, "entry_date", "") or "").strip() and (row.order_date or "").strip():
+        row.entry_date = row.order_date
     if "sent_pieces_date" in payload and payload["sent_pieces_date"] is not None:
         row.sent_pieces_date = _norm_date(payload["sent_pieces_date"])
     elif "sent_pieces" in payload:
@@ -2786,7 +3451,7 @@ def _apply_row_fields(db: Session, row: MonthlyOrderRow, payload: dict[str, Any]
         for k, v in payload["extra_cols"].items():
             cur[str(k)] = "" if v is None else v
         row.extra_cols_json = json.dumps(cur, ensure_ascii=False)
-    row.updated_by_name = actor_name
+    row.updated_by_name = actor.name
     row.updated_at = _utcnow()
 
 
@@ -2797,14 +3462,22 @@ def create_monthly_sheet_row(
     actor: User = Depends(require_perm("orders:write")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id, MonthlyOrderSheet.is_deleted.is_(False)).one_or_none()
     if sheet is None:
         raise HTTPException(status_code=404, detail="Monthly sheet not found")
     max_ord = db.query(func.coalesce(func.max(MonthlyOrderRow.row_order), 0)).filter(MonthlyOrderRow.sheet_id == sheet_id).scalar() or 0
-    row = MonthlyOrderRow(sheet_id=sheet_id, row_order=int(max_ord) + 1)
-    _apply_row_fields(db, row, payload, actor.name)
+    row = MonthlyOrderRow(
+        sheet_id=sheet_id,
+        row_order=int(max_ord) + 1,
+        entry_date=_norm_date(payload.get("entry_date")) or _norm_date(payload.get("order_date")) or _utcnow().date().isoformat(),
+        is_deleted=False,
+    )
+    _apply_row_fields(db, row, payload, actor)
     sheet.updated_at = _utcnow()
     db.add(row)
+    db.flush()
+    if (row.remarks or "").strip():
+        record_remark_note(db, "monthly_row", row.id, row.remarks.strip(), actor, remark_type="general", entity_label=row.model_no or f"Row {row.row_order}")
     db.commit()
     db.refresh(row)
     return {"row": _monthly_row_dict(row, db)}
@@ -2818,7 +3491,11 @@ def update_monthly_sheet_row(
     actor: User = Depends(require_perm("orders:write")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    row = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.id == row_id, MonthlyOrderRow.sheet_id == sheet_id).one_or_none()
+    row = db.query(MonthlyOrderRow).filter(
+        MonthlyOrderRow.id == row_id,
+        MonthlyOrderRow.sheet_id == sheet_id,
+        MonthlyOrderRow.is_deleted.is_(False),
+    ).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Monthly row not found")
     expected_version = payload.get("expected_version")
@@ -2828,7 +3505,7 @@ def update_monthly_sheet_row(
             status_code=409,
             detail="Another employee updated this row. Refresh to see the latest values before saving.",
         )
-    _apply_row_fields(db, row, payload, actor.name)
+    _apply_row_fields(db, row, payload, actor)
     row.version = cur_v + 1
     sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
     if sheet is not None:
@@ -2842,35 +3519,305 @@ def update_monthly_sheet_row(
 def delete_monthly_sheet_row(
     sheet_id: int,
     row_id: int,
-    _actor: User = Depends(require_perm("orders:write")),
+    request: Request,
+    actor: User = Depends(require_perm("orders:write")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    deleted = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.id == row_id, MonthlyOrderRow.sheet_id == sheet_id).delete(synchronize_session=False)
-    if not deleted:
-        db.commit()
+    row = db.query(MonthlyOrderRow).filter(
+        MonthlyOrderRow.id == row_id,
+        MonthlyOrderRow.sheet_id == sheet_id,
+        MonthlyOrderRow.is_deleted.is_(False),
+    ).one_or_none()
+    if row is None:
         raise HTTPException(status_code=404, detail="Monthly row not found")
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    now = _utcnow()
+    entry_ids = [
+        eid
+        for (eid,) in db.query(MonthlyRowSentEntry.id)
+        .filter(MonthlyRowSentEntry.row_id == row.id, MonthlyRowSentEntry.is_deleted.is_(False))
+        .all()
+    ]
+    row.is_deleted = True
+    row.deleted_at = now
+    row.deleted_by_uid = actor.uid
+    row.deleted_by_name = actor.name
+    if entry_ids:
+        db.query(MonthlyRowSentEntry).filter(MonthlyRowSentEntry.id.in_(entry_ids)).update(
+            {MonthlyRowSentEntry.is_deleted: True, MonthlyRowSentEntry.deleted_at: now, MonthlyRowSentEntry.deleted_by_uid: actor.uid, MonthlyRowSentEntry.deleted_by_name: actor.name},
+            synchronize_session=False,
+        )
+    preview = row.image_url or _primary_photo_url_for_model(db, row.model_id)
+    bin_item = move_to_recycle_bin(
+        db,
+        item_type="monthly_row",
+        original_id=str(row.id),
+        item_name=f"{row.model_no or 'Row ' + str(row.row_order)} · {row.quantity or ''}".strip(" ·"),
+        section="Excel Manager",
+        original_year=sheet.year if sheet else None,
+        original_month=sheet.month if sheet else None,
+        original_parent_id=sheet_id,
+        original_location=f"{sheet.year} / {MONTH_NAMES[sheet.month]}" if sheet and 1 <= sheet.month <= 12 else (sheet.title if sheet else ""),
+        image_preview_url=preview,
+        snapshot={"row_id": row.id, "sheet_id": sheet_id, "entry_ids": entry_ids},
+        actor=actor,
+    )
+    write_audit_log(db, actor, "Monthly row moved to Recycle Bin", f"{sheet.title if sheet else sheet_id} · {row.model_no or row.id}", request.client.host if request.client else "")
     db.commit()
-    return {"deleted": row_id}
+    return {"deleted": row_id, "recycle_bin_id": bin_item.id}
 
 
 @router.post("/monthly-sheets/{sheet_id}/rows/bulk-delete")
 def bulk_delete_monthly_sheet_rows(
     sheet_id: int,
+    request: Request,
     payload: dict[str, Any] = Body(...),
-    _actor: User = Depends(require_perm("orders:write")),
+    actor: User = Depends(require_perm("orders:write")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     raw_ids = payload.get("row_ids") or []
     ids = [int(i) for i in raw_ids if str(i).isdigit()]
     if not ids:
         raise HTTPException(status_code=422, detail="row_ids must be a non-empty list of integers")
-    deleted = (
-        db.query(MonthlyOrderRow)
-        .filter(MonthlyOrderRow.sheet_id == sheet_id, MonthlyOrderRow.id.in_(ids))
-        .delete(synchronize_session=False)
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    rows = db.query(MonthlyOrderRow).filter(
+        MonthlyOrderRow.sheet_id == sheet_id,
+        MonthlyOrderRow.id.in_(ids),
+        MonthlyOrderRow.is_deleted.is_(False),
+    ).all()
+    now = _utcnow()
+    for row in rows:
+        entry_ids = [
+            eid
+            for (eid,) in db.query(MonthlyRowSentEntry.id)
+            .filter(MonthlyRowSentEntry.row_id == row.id, MonthlyRowSentEntry.is_deleted.is_(False))
+            .all()
+        ]
+        row.is_deleted = True
+        row.deleted_at = now
+        row.deleted_by_uid = actor.uid
+        row.deleted_by_name = actor.name
+        if entry_ids:
+            db.query(MonthlyRowSentEntry).filter(MonthlyRowSentEntry.id.in_(entry_ids)).update(
+                {MonthlyRowSentEntry.is_deleted: True, MonthlyRowSentEntry.deleted_at: now, MonthlyRowSentEntry.deleted_by_uid: actor.uid, MonthlyRowSentEntry.deleted_by_name: actor.name},
+                synchronize_session=False,
+            )
+        move_to_recycle_bin(
+            db,
+            item_type="monthly_row",
+            original_id=str(row.id),
+            item_name=f"{row.model_no or 'Row ' + str(row.row_order)} · {row.quantity or ''}".strip(" ·"),
+            section="Excel Manager",
+            original_year=sheet.year if sheet else None,
+            original_month=sheet.month if sheet else None,
+            original_parent_id=sheet_id,
+            original_location=f"{sheet.year} / {MONTH_NAMES[sheet.month]}" if sheet and 1 <= sheet.month <= 12 else "",
+            image_preview_url=row.image_url or _primary_photo_url_for_model(db, row.model_id),
+            snapshot={"row_id": row.id, "sheet_id": sheet_id, "entry_ids": entry_ids},
+            actor=actor,
+        )
+    write_audit_log(db, actor, "Monthly rows moved to Recycle Bin", f"{sheet.title if sheet else sheet_id} · {len(rows)} row(s)", request.client.host if request.client else "")
+    db.commit()
+    return {"deleted_count": len(rows)}
+
+
+# ---------------------------------------------------------------------------
+# Sent PCS Multiple Dispatch Entries per Order Status Row
+# ---------------------------------------------------------------------------
+
+
+@router.get("/monthly-sheets/{sheet_id}/rows/{row_id}/sent-entries")
+def list_sent_entries(
+    sheet_id: int,
+    row_id: int,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    row = db.query(MonthlyOrderRow).filter(
+        MonthlyOrderRow.id == row_id,
+        MonthlyOrderRow.sheet_id == sheet_id,
+        MonthlyOrderRow.is_deleted.is_(False),
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Monthly row not found")
+    entries = (
+        db.query(MonthlyRowSentEntry)
+        .filter(MonthlyRowSentEntry.row_id == row_id, MonthlyRowSentEntry.is_deleted.is_(False))
+        .order_by(MonthlyRowSentEntry.sent_date.asc(), MonthlyRowSentEntry.sort_order.asc(), MonthlyRowSentEntry.id.asc())
+        .all()
+    )
+    items = [_sent_entry_dict(e) for e in entries]
+    return {
+        "row_id": row_id,
+        "items": items,
+        "display_text": "\n".join(it["formatted"] for it in items),
+        "total_qty": round(sum(it["quantity"] for it in items), 4),
+    }
+
+
+@router.post("/monthly-sheets/{sheet_id}/rows/{row_id}/sent-entries", status_code=201)
+def create_sent_entry(
+    sheet_id: int,
+    row_id: int,
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    row = db.query(MonthlyOrderRow).filter(
+        MonthlyOrderRow.id == row_id,
+        MonthlyOrderRow.sheet_id == sheet_id,
+        MonthlyOrderRow.is_deleted.is_(False),
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Monthly row not found")
+    qty = _safe_float(payload.get("quantity"), 0.0)
+    if qty <= 0:
+        raise HTTPException(status_code=422, detail="quantity must be greater than zero")
+    unit = str(payload.get("unit") or "pcs").strip() or "pcs"
+    sent_date = _norm_date(payload.get("sent_date") or payload.get("date")) or _utcnow().date().isoformat()
+    remarks_val = str(payload.get("remarks") or "").strip()
+    max_ord = db.query(func.coalesce(func.max(MonthlyRowSentEntry.sort_order), 0)).filter(MonthlyRowSentEntry.row_id == row_id).scalar() or 0
+    entry = MonthlyRowSentEntry(
+        row_id=row_id,
+        sheet_id=sheet_id,
+        quantity=qty,
+        unit=unit,
+        sent_date=sent_date,
+        remarks=remarks_val,
+        sort_order=int(max_ord) + 1,
+        is_deleted=False,
+        created_by_uid=actor.uid,
+        created_by_name=actor.name,
+        updated_by_name=actor.name,
+    )
+    db.add(entry)
+    db.flush()
+    if remarks_val:
+        record_remark_note(
+            db,
+            "sent_entry",
+            entry.id,
+            remarks_val,
+            actor,
+            remark_type="dispatch",
+            entity_label=f"{row.model_no or 'Row'} · {format_sent_entry_line(qty, unit, sent_date)}",
+        )
+    _sync_row_sent_pcs(db, row)
+    row.updated_by_name = actor.name
+    row.updated_at = _utcnow()
+    write_audit_log(
+        db,
+        actor,
+        "Sent PCS entry added",
+        f"{row.model_no or row.id} · {format_sent_entry_line(qty, unit, sent_date)}",
+        request.client.host if request.client else "",
     )
     db.commit()
-    return {"deleted_count": deleted}
+    db.refresh(entry)
+    db.refresh(row)
+    return {"entry": _sent_entry_dict(entry), "row": _monthly_row_dict(row, db)}
+
+
+@router.patch("/monthly-sheets/{sheet_id}/rows/{row_id}/sent-entries/{entry_id}")
+def update_sent_entry(
+    sheet_id: int,
+    row_id: int,
+    entry_id: int,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    row = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.id == row_id, MonthlyOrderRow.sheet_id == sheet_id, MonthlyOrderRow.is_deleted.is_(False)).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Monthly row not found")
+    entry = db.query(MonthlyRowSentEntry).filter(
+        MonthlyRowSentEntry.id == entry_id,
+        MonthlyRowSentEntry.row_id == row_id,
+        MonthlyRowSentEntry.is_deleted.is_(False),
+    ).one_or_none()
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Sent PCS entry not found")
+    if "quantity" in payload:
+        qval = _safe_float(payload.get("quantity"), -1.0)
+        if qval <= 0:
+            raise HTTPException(status_code=422, detail="quantity must be greater than zero")
+        entry.quantity = qval
+    if "unit" in payload and payload["unit"] is not None:
+        entry.unit = str(payload["unit"]).strip() or entry.unit
+    if "sent_date" in payload or "date" in payload:
+        raw_d = str(payload.get("sent_date") if "sent_date" in payload else payload.get("date") or "").strip()
+        entry.sent_date = _norm_date(raw_d) or raw_d
+    if "remarks" in payload and payload["remarks"] is not None:
+        new_rem = str(payload["remarks"]).strip()
+        if new_rem and new_rem != (entry.remarks or "").strip():
+            record_remark_note(
+                db,
+                "sent_entry",
+                entry.id,
+                new_rem,
+                actor,
+                remark_type="update",
+                entity_label=f"{row.model_no or 'Row'} · {format_sent_entry_line(entry.quantity, entry.unit, entry.sent_date)}",
+            )
+        entry.remarks = new_rem
+    entry.updated_by_name = actor.name
+    entry.updated_at = _utcnow()
+    _sync_row_sent_pcs(db, row)
+    row.updated_by_name = actor.name
+    row.updated_at = _utcnow()
+    db.commit()
+    db.refresh(entry)
+    db.refresh(row)
+    return {"entry": _sent_entry_dict(entry), "row": _monthly_row_dict(row, db)}
+
+
+@router.delete("/monthly-sheets/{sheet_id}/rows/{row_id}/sent-entries/{entry_id}")
+def delete_sent_entry(
+    sheet_id: int,
+    row_id: int,
+    entry_id: int,
+    request: Request,
+    actor: User = Depends(require_perm("orders:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    row = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.id == row_id, MonthlyOrderRow.sheet_id == sheet_id, MonthlyOrderRow.is_deleted.is_(False)).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Monthly row not found")
+    entry = db.query(MonthlyRowSentEntry).filter(
+        MonthlyRowSentEntry.id == entry_id,
+        MonthlyRowSentEntry.row_id == row_id,
+        MonthlyRowSentEntry.is_deleted.is_(False),
+    ).one_or_none()
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Sent PCS entry not found")
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    fmt_lbl = format_sent_entry_line(entry.quantity, entry.unit, entry.sent_date)
+    now = _utcnow()
+    entry.is_deleted = True
+    entry.deleted_at = now
+    entry.deleted_by_uid = actor.uid
+    entry.deleted_by_name = actor.name
+    bin_item = move_to_recycle_bin(
+        db,
+        item_type="sent_entry",
+        original_id=str(entry.id),
+        item_name=f"{fmt_lbl} ({row.model_no or 'Row ' + str(row.row_order)})",
+        section="Sent PCS Entries",
+        original_year=sheet.year if sheet else None,
+        original_month=sheet.month if sheet else None,
+        original_parent_id=row.id,
+        original_location=f"{sheet.year} / {MONTH_NAMES[sheet.month]} · {row.model_no or 'Row'}" if sheet and 1 <= sheet.month <= 12 else "",
+        snapshot={"entry_id": entry.id, "row_id": row.id, "sheet_id": sheet_id},
+        actor=actor,
+    )
+    _sync_row_sent_pcs(db, row)
+    row.updated_by_name = actor.name
+    row.updated_at = now
+    write_audit_log(db, actor, "Sent PCS entry moved to Recycle Bin", f"{row.model_no or row.id} · {fmt_lbl}", request.client.host if request.client else "")
+    db.commit()
+    db.refresh(row)
+    return {"deleted": entry_id, "recycle_bin_id": bin_item.id, "row": _monthly_row_dict(row, db)}
 
 
 @router.post("/monthly-sheets/{sheet_id}/import")
@@ -2883,7 +3830,7 @@ async def import_monthly_sheet_excel(
 ) -> dict[str, Any]:
     from openpyxl import load_workbook
 
-    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id, MonthlyOrderSheet.is_deleted.is_(False)).one_or_none()
     if sheet is None:
         raise HTTPException(status_code=404, detail="Monthly sheet not found")
 
@@ -2917,25 +3864,29 @@ async def import_monthly_sheet_excel(
     while headers and not headers[-1]:
         headers.pop()
 
-    existing_custom = _parse_json_list(sheet.custom_columns_json)
-    custom_keys = {c.get("key") for c in existing_custom if isinstance(c, dict)}
-    col_targets: list[tuple[str, bool]] = []  # (key, is_standard)
+    existing_unified = _effective_sheet_columns(sheet)
+    unified_keys = {c["key"] for c in existing_unified}
+    col_targets: list[tuple[str, bool]] = []
     for idx, h in enumerate(headers):
         nh = _norm_header(h)
-        if nh in {"model image", "image", "photo", "picture"}:
+        if nh in {"model image", "image", "photo", "picture"} or re.match(r"^(?:model )?image\s*\d+$", nh):
             col_targets.append(("__skip_image__", True))
+            continue
+        if nh in {"remarks history", "sent pcs remarks"}:
+            col_targets.append(("__skip_meta__", True))
             continue
         std_key = alias_lookup.get(nh)
         if std_key:
             col_targets.append((std_key, True))
         else:
             ckey = re.sub(r"[^a-z0-9_]+", "_", nh).strip("_") or f"col_{idx + 1}"
-            if ckey not in custom_keys and h:
-                custom_keys.add(ckey)
-                existing_custom.append({"key": ckey, "label": h, "type": "text"})
+            if ckey not in unified_keys and h:
+                unified_keys.add(ckey)
+                existing_unified.append({"key": ckey, "label": h, "type": "text", "is_standard": False})
             col_targets.append((ckey, False))
 
-    sheet.custom_columns_json = json.dumps(existing_custom, ensure_ascii=False)
+    sheet.columns_config_json = json.dumps(existing_unified, ensure_ascii=False)
+    sheet.custom_columns_json = json.dumps([c for c in existing_unified if not c.get("is_standard")], ensure_ascii=False)
     models_by_lower = {m.model_no.lower(): m for m in db.query(Model).all()}
     max_ord = int(db.query(func.coalesce(func.max(MonthlyOrderRow.row_order), 0)).filter(MonthlyOrderRow.sheet_id == sheet_id).scalar() or 0)
     inserted = 0
@@ -2946,7 +3897,7 @@ async def import_monthly_sheet_excel(
         payload: dict[str, Any] = {}
         extra: dict[str, Any] = {}
         for idx, (target, is_std) in enumerate(col_targets):
-            if idx >= len(values) or target == "__skip_image__":
+            if idx >= len(values) or target in {"__skip_image__", "__skip_meta__"}:
                 continue
             val = values[idx]
             if val is None:
@@ -2963,27 +3914,56 @@ async def import_monthly_sheet_excel(
         max_ord += 1
         mno = str(payload.get("model_no") or "").strip()
         model = models_by_lower.get(mno.lower()) if mno else None
+        order_dt = _norm_date(payload.get("order_date")) or str(payload.get("order_date") or "")
+        entry_dt = _norm_date(payload.get("entry_date")) or order_dt or f"{sheet.year:04d}-{sheet.month:02d}-01"
+        raw_sent = str(payload.get("sent_pieces") or "")
         row = MonthlyOrderRow(
             sheet_id=sheet_id,
             row_order=max_ord,
+            entry_date=entry_dt,
             model_id=model.id if model else None,
             model_no=model.model_no if model else mno,
             image_url=_primary_photo_url_for_model(db, model.id) if model else "",
             quantity=str(payload.get("quantity") or ""),
-            order_date=_norm_date(payload.get("order_date")) or str(payload.get("order_date") or ""),
+            order_date=order_dt,
             material_dispatch_date=_norm_date(payload.get("material_dispatch_date")) or str(payload.get("material_dispatch_date") or ""),
             received_designs=str(payload.get("received_designs") or ""),
-            sent_pieces=str(payload.get("sent_pieces") or ""),
-            sent_pieces_date=_norm_date(payload.get("sent_pieces")),
+            sent_pieces=raw_sent,
+            sent_pieces_date=_norm_date(raw_sent),
             delivery_date=_norm_date(payload.get("delivery_date")) or str(payload.get("delivery_date") or ""),
             delivery_status=str(payload.get("delivery_status") or "Estimated"),
             factory_pax=str(payload.get("factory_pax") or ""),
             costing_by=str(payload.get("costing_by") or ""),
             remarks=str(payload.get("remarks") or ""),
             extra_cols_json=json.dumps(extra, ensure_ascii=False),
+            is_deleted=False,
             updated_by_name=actor.name,
         )
         db.add(row)
+        db.flush()
+        # Parse structured Sent PCS entries if formatted as "100 pcs - 12/12" (one or multiple lines)
+        parsed_sent = _parse_sent_pcs_text(raw_sent, sheet.year)
+        if parsed_sent:
+            for s_idx, (sqty, sunit, siso) in enumerate(parsed_sent, start=1):
+                db.add(
+                    MonthlyRowSentEntry(
+                        row_id=row.id,
+                        sheet_id=sheet_id,
+                        quantity=sqty,
+                        unit=sunit,
+                        sent_date=siso or entry_dt,
+                        remarks="",
+                        sort_order=s_idx,
+                        is_deleted=False,
+                        created_by_uid=actor.uid,
+                        created_by_name=actor.name,
+                        updated_by_name=actor.name,
+                    )
+                )
+            db.flush()
+            _sync_row_sent_pcs(db, row)
+        if row.remarks.strip():
+            record_remark_note(db, "monthly_row", row.id, row.remarks.strip(), actor, remark_type="general", entity_label=row.model_no or f"Row {max_ord}")
         inserted += 1
 
     sheet.updated_at = _utcnow()
@@ -2992,152 +3972,101 @@ async def import_monthly_sheet_excel(
     return {"inserted": inserted, "sheet_id": sheet_id}
 
 
-def _write_sheet_to_worksheet(
-    ws: Any,
-    sheet: MonthlyOrderSheet,
-    rows: list[MonthlyOrderRow],
-    db: Session,
-    include_images: bool,
-    storage_root: Path,
-    img_bufs: list[io.BytesIO],
-    font_cls: Any,
-    xl_image_cls: Any,
-) -> None:
-    custom_cols = [c for c in _parse_json_list(sheet.custom_columns_json) if isinstance(c, dict)]
-    ws.freeze_panes = "A2"
-    headers = [
-        "Model Number",
-        *(["Model Image"] if include_images else []),
-        "Quantity / Requirement",
-        "Order Date",
-        "Material Dispatch Date",
-        "Received Designs",
-        "Sent Pieces / Quantity and Date",
-        "Estimated / Confirmed Delivery Date",
-        "Delivery Type",
-        "Factory / Name / Pax",
-        "Costing By",
-        "Remarks",
-        *[str(c.get("label") or c.get("key") or "Extra") for c in custom_cols],
-    ]
-    ws.append(headers)
-    for cell in ws[1]:
-        cell.font = font_cls(bold=True)
-
-    mids = list({r.model_id for r in rows if r.model_id})
-    photo_by_mid: dict[int, Photo] = {}
-    if include_images and mids:
-        for p in db.query(Photo).filter(Photo.model_id.in_(mids)).order_by(Photo.sort_order.asc(), Photo.id.asc()).all():
-            if p.model_id not in photo_by_mid:
-                photo_by_mid[p.model_id] = p
-
-    for r_idx, row in enumerate(rows, start=2):
-        extras = _parse_json_dict(row.extra_cols_json)
-        vals = [
-            sanitize_excel_cell(row.model_no or ""),
-            *([" "] if include_images else []),
-            sanitize_excel_cell(row.quantity or ""),
-            row.order_date or "",
-            row.material_dispatch_date or "",
-            sanitize_excel_cell(row.received_designs or ""),
-            sanitize_excel_cell(row.sent_pieces or ""),
-            row.delivery_date or "",
-            sanitize_excel_cell(row.delivery_status or ""),
-            sanitize_excel_cell(row.factory_pax or ""),
-            sanitize_excel_cell(row.costing_by or ""),
-            sanitize_excel_cell(row.remarks or ""),
-            *[sanitize_excel_cell(extras.get(str(c.get("key") or ""), "")) for c in custom_cols],
-        ]
-        ws.append(vals)
-        if include_images and row.model_id and row.model_id in photo_by_mid:
-            ph = photo_by_mid[row.model_id]
-            src_path = ph.thumb_path or ph.storage_path
-            if src_path:
-                try:
-                    with open_stored_image(src_path, storage_root) as img:
-                        th = img.convert("RGB")
-                        th.thumbnail((72, 72), Image.BILINEAR)
-                        buf = io.BytesIO()
-                        th.save(buf, format="JPEG", quality=75)
-                        buf.seek(0)
-                        img_bufs.append(buf)
-                        xl_img = xl_image_cls(buf)
-                        xl_img.width = th.width
-                        xl_img.height = th.height
-                        ws.add_image(xl_img, f"B{r_idx}")
-                        ws.row_dimensions[r_idx].height = 58
-                except Exception:
-                    pass
-
-    for col_i in range(1, len(headers) + 1):
-        col_letter = ws.cell(row=1, column=col_i).column_letter
-        ws.column_dimensions[col_letter].width = 16 if (include_images and col_i == 2) else 20
-
-
 @router.get("/monthly-sheets/{sheet_id}/export")
 def export_monthly_sheet_excel(
     sheet_id: int,
     include_images: bool = Query(True),
-    include_daily: bool = Query(True),
     _actor: User = Depends(require_perm("reports:export")),
     db: Session = Depends(get_db),
 ) -> Response:
-    from openpyxl import Workbook
-    from openpyxl.drawing.image import Image as XLImage
-    from openpyxl.styles import Font
-
-    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id).one_or_none()
+    """Export a monthly folder as one formatted Excel worksheet with embedded model images and multiline Sent PCS cells."""
+    sheet = db.query(MonthlyOrderSheet).filter(MonthlyOrderSheet.id == sheet_id, MonthlyOrderSheet.is_deleted.is_(False)).one_or_none()
     if sheet is None:
         raise HTTPException(status_code=404, detail="Monthly sheet not found")
 
-    wb = Workbook()
-    storage_root = _get_storage_root()
-    img_bufs: list[io.BytesIO] = []
-    used_titles: set[str] = set()
-
-    def _safe_ws_title(raw: str) -> str:
-        base = re.sub(r"[\[\]:*?/\\]", "-", raw)[:31].strip() or "Sheet"
-        candidate = base
-        idx = 2
-        while candidate.lower() in used_titles:
-            suf = f"-{idx}"
-            candidate = f"{base[:31 - len(suf)]}{suf}"
-            idx += 1
-        used_titles.add(candidate.lower())
-        return candidate
-
-    ws = wb.active
-    ws.title = _safe_ws_title(sheet.title)
     rows = (
         db.query(MonthlyOrderRow)
-        .filter(MonthlyOrderRow.sheet_id == sheet_id)
+        .filter(MonthlyOrderRow.sheet_id == sheet_id, MonthlyOrderRow.is_deleted.is_(False))
         .order_by(MonthlyOrderRow.row_order.asc(), MonthlyOrderRow.id.asc())
         .all()
     )
-    _write_sheet_to_worksheet(ws, sheet, rows, db, include_images, storage_root, img_bufs, Font, XLImage)
+    sheet_cols = _effective_sheet_columns(sheet)
+    smap = _sent_entries_map_for_rows(db, [r.id for r in rows])
+    remarks_map = get_remarks_map(db, "monthly_row", [r.id for r in rows])
 
-    if include_daily and (getattr(sheet, "record_type", "monthly") or "monthly") == "monthly":
-        dailies = (
-            db.query(MonthlyOrderSheet)
-            .filter(MonthlyOrderSheet.parent_sheet_id == sheet.id, MonthlyOrderSheet.record_type == "daily")
-            .order_by(MonthlyOrderSheet.day.asc(), MonthlyOrderSheet.id.asc())
-            .all()
-        )
-        for d in dailies:
-            drows = (
-                db.query(MonthlyOrderRow)
-                .filter(MonthlyOrderRow.sheet_id == d.id)
-                .order_by(MonthlyOrderRow.row_order.asc(), MonthlyOrderRow.id.asc())
-                .all()
-            )
-            dws = wb.create_sheet(title=_safe_ws_title(d.title))
-            _write_sheet_to_worksheet(dws, d, drows, db, include_images, storage_root, img_bufs, Font, XLImage)
+    mids = list({r.model_id for r in rows if r.model_id})
+    photos_by_mid: dict[int, list[Photo]] = {}
+    if include_images and mids:
+        for p in db.query(Photo).filter(Photo.model_id.in_(mids)).order_by(Photo.sort_order.asc(), Photo.id.asc()).all():
+            photos_by_mid.setdefault(p.model_id, []).append(p)
+    max_imgs = max((len(photos_by_mid.get(r.model_id, [])) for r in rows if r.model_id), default=1) if include_images else 0
+    if include_images and max_imgs == 0:
+        max_imgs = 1
 
-    out = io.BytesIO()
-    wb.save(out)
+    export_cols: list[dict[str, Any]] = []
+    for c in sheet_cols:
+        ckey = c["key"]
+        ctype = c.get("type", "text")
+        if ckey == "image_url" or ctype == "image":
+            if include_images:
+                for i in range(1, max_imgs + 1):
+                    export_cols.append(
+                        {
+                            "key": f"__img_{i}",
+                            "label": c["label"] if max_imgs == 1 else f"{c['label']} {i}",
+                            "type": "image",
+                        }
+                    )
+        elif ckey == "sent_pieces" or ctype == "sent_pcs":
+            export_cols.append({"key": "sent_pieces", "label": c["label"], "type": "multiline", "width": 24})
+        elif ckey == "remarks" or ctype == "remarks":
+            export_cols.append({"key": "remarks", "label": c["label"], "type": "multiline", "width": 26})
+        else:
+            export_cols.append({"key": ckey, "label": c["label"], "type": ctype if ctype in {"text", "number", "currency", "date", "multiline"} else "text"})
+
+    export_cols.append({"key": "__sent_remarks", "label": "Sent PCS Remarks", "type": "multiline", "width": 24})
+    export_cols.append({"key": "__remarks_history", "label": "Remarks History", "type": "multiline", "width": 34})
+
+    export_rows: list[dict[str, Any]] = []
+    for r in rows:
+        extras = _parse_json_dict(r.extra_cols_json)
+        se_list = smap.get(r.id, [])
+        sent_cell = "\n".join(se["formatted"] for se in se_list) if se_list else (r.sent_pieces or "")
+        sent_rem_lines = [f"{se['formatted']}: {se['remarks']}" for se in se_list if (se.get("remarks") or "").strip()]
+        row_obj: dict[str, Any] = {
+            "entry_date": (getattr(r, "entry_date", "") or "").strip() or (r.order_date or ""),
+            "model_no": r.model_no or "",
+            "quantity": r.quantity or "",
+            "order_date": r.order_date or "",
+            "material_dispatch_date": r.material_dispatch_date or "",
+            "received_designs": r.received_designs or "",
+            "sent_pieces": sent_cell,
+            "delivery_date": r.delivery_date or "",
+            "delivery_status": r.delivery_status or "",
+            "factory_pax": r.factory_pax or "",
+            "costing_by": r.costing_by or "",
+            "remarks": r.remarks or "",
+            "__sent_remarks": "\n".join(sent_rem_lines),
+            "__remarks_history": format_remarks_history_lines(remarks_map.get(str(r.id), [])),
+        }
+        for k, v in extras.items():
+            if k not in row_obj:
+                row_obj[k] = v
+        if include_images:
+            phs = photos_by_mid.get(r.model_id, []) if r.model_id else []
+            for i in range(1, max_imgs + 1):
+                if i <= len(phs):
+                    row_obj[f"__img_{i}"] = phs[i - 1].thumb_path or phs[i - 1].storage_path
+                elif i == 1:
+                    row_obj[f"__img_{i}"] = r.image_url or ""
+                else:
+                    row_obj[f"__img_{i}"] = ""
+        export_rows.append(row_obj)
+
+    xlsx_bytes = build_workbook_bytes(sheet.title, export_cols, export_rows, _get_storage_root(), thumb_px=84)
     safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", sheet.title).strip("-").lower() or "monthly-order-status"
     return Response(
-        content=out.getvalue(),
+        content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={safe_name}.xlsx"},
     )

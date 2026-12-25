@@ -3,6 +3,7 @@ import { CalendarRange, Columns3, Download, Eye, FileSpreadsheet, Loader2, Rotat
 import { apiDownloadExcelExport, apiFetchExcelRecords } from '../lib/api.js'
 import { exportRecordsToExcel, recognizedDateFields, recordDateValue } from '../lib/excel.js'
 import { fmtDate, useStore } from '../lib/store.jsx'
+import { RemarksPanel } from '../components/RemarksPanel.jsx'
 import { Badge, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 
 const PAGE = 25
@@ -641,6 +642,16 @@ export default function DateSearch({ go, initialFilter }) {
               </div>
             ))}
           </div>
+          {inspectRow.apiId && (
+            <div className="mt-4 border-t border-slate-200 pt-4">
+              <RemarksPanel
+                entityType="excel_record"
+                entityId={inspectRow.apiId}
+                entityLabel={`${inspectRow.sourceFile} · row ${inspectRow.row}`}
+                title="Record Remarks & History"
+              />
+            </div>
+          )}
           <div className="mt-5 flex flex-wrap justify-end gap-2">
             {inspectRow.modelNo && catalogueNos.has(inspectRow.modelNo.toLowerCase()) && (
               <button

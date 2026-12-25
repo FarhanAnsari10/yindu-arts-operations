@@ -7,6 +7,7 @@ import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { dispatchedQty, fmtDate, fmtDateTime, fmtINR, orderStatus, useStore } from '../lib/store.jsx'
 import { WorkCategoryCostingEditor, WorkCategoryManagerModal, fmtMoney } from '../components/WorkCategoryCosting.jsx'
 import CostingPapersSection from '../components/CostingPapersSection.jsx'
+import { RemarksPanel } from '../components/RemarksPanel.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, btnDanger, btnGhost, btnPrimary, btnSmall, inputCls, statusTone } from '../components/ui.jsx'
 import { QrImage, downloadQr, qrPayload } from './Catalogue.jsx'
 
@@ -59,6 +60,7 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
       cost: m.cost ?? 0,
       modelDate: m.modelDate || m.createdAt || '',
       description: m.description || '',
+      remarks: m.remarks || '',
       version: m.version ?? 1,
     })
     setEditWorkItems((modelCtx?.work_categories || []).map((wc, i) => ({ ...wc, _key: `mwc-${wc.id || i}` })))
@@ -84,6 +86,7 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
         cost: model.cost ?? 0,
         modelDate: model.modelDate || model.createdAt || '',
         description: model.description || '',
+        remarks: model.remarks || '',
       })
       setEditError('')
       setEditing(true)
@@ -490,6 +493,15 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
             )}
 
             <div className="mt-6 border-t border-slate-200 pt-5">
+              <RemarksPanel
+                entityType="model"
+                entityId={model.modelNo}
+                entityLabel={model.modelNo}
+                title="Model Remarks & Update Notes"
+              />
+            </div>
+
+            <div className="mt-6 border-t border-slate-200 pt-5">
               <CostingPapersSection mode="existing" modelNo={model.modelNo} />
             </div>
 
@@ -687,6 +699,9 @@ export default function ModelDetail({ go, modelNo, fallbackModel = null, startEd
           </Field>
           <Field label="Description" className="sm:col-span-2">
             <textarea className={inputCls} rows={3} value={edit.description} onChange={(e) => { setEditDirty(true); setEdit({ ...edit, description: e.target.value }) }} />
+          </Field>
+          <Field label="Remarks (new entries are preserved in Remarks History)" className="sm:col-span-2">
+            <textarea className={inputCls} rows={2} value={edit.remarks || ''} onChange={(e) => { setEditDirty(true); setEdit({ ...edit, remarks: e.target.value }) }} placeholder="Add updated remarks for this model…" />
           </Field>
           {backend?.status === 'online' && (
             <div className="sm:col-span-2 border-t border-slate-200 pt-4">

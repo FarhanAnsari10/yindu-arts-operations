@@ -4,7 +4,6 @@ import {
   ArrowUp,
   ArrowUpDown,
   CalendarDays,
-  CalendarPlus,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -12,39 +11,46 @@ import {
   Columns3,
   Download,
   FileSpreadsheet,
-  FileText,
   FileUp,
   Folder,
   FolderOpen,
   FolderPlus,
   Loader2,
+  MessageSquareText,
+  PackagePlus,
   Pencil,
   Plus,
   RotateCcw,
+  Save,
   Search,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react'
 import {
   apiBulkDeleteMonthlyRows,
-  apiCreateDailyUnderMonth,
   apiCreateMonthlyRow,
   apiCreateMonthlySheet,
+  apiCreateSentEntry,
   apiDeleteMonthlyRow,
   apiDeleteMonthlySheet,
+  apiDeleteSentEntry,
   apiDownloadMonthlySheetExport,
-  apiEnsureDailySheet,
+  apiEnsureYearFolders,
   apiFetchMonthlyOverview,
   apiFetchMonthlySheetRows,
   apiFetchMonthlyTree,
+  apiFetchRemarksBatch,
   apiGetModelContext,
   apiImportMonthlySheet,
   apiSearchMonthlyAll,
   apiUpdateMonthlyRow,
   apiUpdateMonthlySheet,
+  apiUpdateSentEntry,
 } from '../lib/api.js'
 import { todayISO, useStore } from '../lib/store.jsx'
 import { AiImageSearchModal } from './ModelPicker.jsx'
+import { RemarksButton, RemarksModal } from './RemarksPanel.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, btnGhost, btnPrimary, btnSmall, inputCls } from './ui.jsx'
 
 const MONTHS = [
@@ -52,9 +58,30 @@ const MONTHS = [
   'July', 'August', 'September', 'October', 'November', 'December',
 ]
 
-const PAGE_LIMIT = 100
+const UNIT_PRESETS = ['pcs', 'pairs', 'meters', 'sets', 'kg', 'g', 'roll', 'yard', 'dozen']
 
-export default function MonthlyOrderManager({ go }) {
+const COL_TYPE_OPTIONS = [
+  { value: 'text', label: 'Text' },
+  { value: 'number', label: 'Number' },
+  { value: 'currency', label: 'Currency (₹)' },
+  { value: 'date', label: 'Date' },
+  { value: 'select', label: 'Select' },
+  { value: 'multiline', label: 'Multi-line Text' },
+]
+
+function formatShortDDMM(iso) {
+  if (!iso) return ''
+  const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})/)
+  return m ? `${m[3]}/${m[2]}` : String(iso)
+}
+
+function formatQty(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return String(v ?? '')
+  return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(4)))
+}
+
+export default function MonthlyOrderManager({ go, refreshToken = 0, onMovedToBin }) {
   const { backend, currentUser, can, showToast } = useStore()
   const isOnline = backend?.status === 'online'
   const canEdit = can('orders:write')
@@ -64,7 +91,6 @@ export default function MonthlyOrderManager({ go }) {
   const now = new Date()
   const [treeYears, setTreeYears] = useState([])
   const [expandedYears, setExpandedYears] = useState({})
-  const [expandedMonths, setExpandedMonths] = useState({})
   const [activeSheetId, setActiveSheetId] = useState(null)
   const [activeSheet, setActiveSheet] = useState(null)
   const [viewMode, setViewMode] = useState('sheet') // sheet | overview | global-search
@@ -72,30 +98,30 @@ export default function MonthlyOrderManager({ go }) {
   const [rows, setRows] = useState([])
   const [totalRows, setTotalRows] = useState(0)
   const [page, setPage] = useState(0)
+  const [pageLimit, setPageLimit] = useState(250)
   const [selectedRowIds, setSelectedRowIds] = useState([])
   const [loadingTree, setLoadingTree] = useState(false)
   const [loadingRows, setLoadingRows] = useState(false)
-  const [saveState, setSaveState] = useState('') // '' | 'saving' | 'saved'
+  const [saveState, setSaveState] = useState('')
+  const [rowRemarkCounts, setRowRemarkCounts] = useState({})
 
   // Sheet search, sort & date filter
   const [q, setQ] = useState('')
-  const [dateField, setDateField] = useState('order_date')
+  const [dateField, setDateField] = useState('entry_date')
   const [fromDate, setFromDate] = useState('')
   const [toDate, setToDate] = useState('')
+  const [exactDay, setExactDay] = useState('')
   const [sortBy, setSortBy] = useState('row_order')
   const [sortDir, setSortDir] = useState('asc')
 
-  // Cross-month & cross-day search state
+  // Cross-year & cross-month search
   const [globalQ, setGlobalQ] = useState('')
   const [globalYear, setGlobalYear] = useState('')
   const [globalMonth, setGlobalMonth] = useState('')
   const [globalFrom, setGlobalFrom] = useState('')
   const [globalTo, setGlobalTo] = useState('')
-  const [globalField, setGlobalField] = useState('order_date')
+  const [globalField, setGlobalField] = useState('entry_date')
   const [globalResults, setGlobalResults] = useState({ items: [], total: 0, loading: false, offset: 0 })
-
-  // Quick date picker to open/auto-create a Daily file
-  const [quickDailyDate, setQuickDailyDate] = useState(todayISO())
 
   // Modals
   const [newSheetOpen, setNewSheetOpen] = useState(false)
@@ -106,6 +132,8 @@ export default function MonthlyOrderManager({ go }) {
     copy_from_sheet_id: '',
     notes: '',
   })
+  const [newYearOpen, setNewYearOpen] = useState(false)
+  const [newYearVal, setNewYearVal] = useState(now.getFullYear())
   const [renameSheetOpen, setRenameSheetOpen] = useState(false)
   const [renameTitle, setRenameTitle] = useState('')
   const [colModalOpen, setColModalOpen] = useState(false)
@@ -114,12 +142,14 @@ export default function MonthlyOrderManager({ go }) {
   const [colDrafts, setColDrafts] = useState([])
   const [confirmDeleteSheet, setConfirmDeleteSheet] = useState(null)
   const [aiRowTarget, setAiRowTarget] = useState(null)
+  const [sentModalRow, setSentModalRow] = useState(null)
+  const [remarkTarget, setRemarkTarget] = useState(null)
   const [importing, setImporting] = useState(false)
   const [exporting, setExporting] = useState(false)
-  const [generatingDays, setGeneratingDays] = useState(false)
   const importRef = useRef(null)
 
   const flatMonths = useMemo(() => treeYears.flatMap((y) => y.months || []), [treeYears])
+  const sheetColumns = useMemo(() => activeSheet?.columns || [], [activeSheet])
 
   const loadTree = useCallback(async (selectId = null) => {
     if (!isOnline) return
@@ -136,30 +166,18 @@ export default function MonthlyOrderManager({ go }) {
         })
       }
       const allIds = []
-      yrs.forEach((y) => {
-        ;(y.months || []).forEach((m) => {
-          allIds.push(m.id)
-          ;(m.daily_sheets || []).forEach((d) => allIds.push(d.id))
-        })
-      })
+      yrs.forEach((y) => (y.months || []).forEach((m) => allIds.push(m.id)))
       if (selectId) {
         setActiveSheetId(selectId)
         setViewMode('sheet')
-        // Ensure parent year/month are expanded for the selected sheet
         for (const y of yrs) {
-          for (const m of y.months || []) {
-            if (m.id === selectId || (m.daily_sheets || []).some((d) => d.id === selectId)) {
-              setExpandedYears((p) => ({ ...p, [y.year]: true }))
-              setExpandedMonths((p) => ({ ...p, [m.id]: true }))
-            }
+          if ((y.months || []).some((m) => m.id === selectId)) {
+            setExpandedYears((p) => ({ ...p, [y.year]: true }))
           }
         }
       } else if (allIds.length && (!activeSheetId || !allIds.includes(activeSheetId))) {
         const firstM = yrs[0]?.months?.[0]
-        if (firstM) {
-          setActiveSheetId(firstM.id)
-          setExpandedMonths((p) => ({ ...p, [firstM.id]: true }))
-        }
+        if (firstM) setActiveSheetId(firstM.id)
       } else if (!allIds.length) {
         setActiveSheetId(null)
         setActiveSheet(null)
@@ -175,7 +193,7 @@ export default function MonthlyOrderManager({ go }) {
 
   useEffect(() => {
     loadTree()
-  }, [isOnline]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isOnline, refreshToken]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadRows = useCallback(async () => {
     if (!isOnline || !activeSheetId) return
@@ -183,30 +201,39 @@ export default function MonthlyOrderManager({ go }) {
     try {
       const res = await apiFetchMonthlySheetRows(activeSheetId, {
         q: q.trim() || undefined,
+        day: exactDay ? Number(exactDay) : undefined,
         dateField,
         from: fromDate || undefined,
         to: toDate || undefined,
         sortBy,
         sortDir,
-        limit: PAGE_LIMIT,
-        offset: page * PAGE_LIMIT,
+        limit: pageLimit,
+        offset: page * pageLimit,
       })
       setActiveSheet(res.sheet || null)
-      setRows(res.items || [])
+      const list = res.items || []
+      setRows(list)
       setTotalRows(res.total || 0)
       setSelectedRowIds([])
+      if (list.length) {
+        apiFetchRemarksBatch('monthly_row', list.map((x) => x.id))
+          .then((b) => setRowRemarkCounts(b.counts || {}))
+          .catch(() => {})
+      } else {
+        setRowRemarkCounts({})
+      }
     } catch (err) {
-      showToast(err?.message || 'Could not load sheet rows.')
+      showToast(err?.message || 'Could not load monthly rows.')
     } finally {
       setLoadingRows(false)
     }
-  }, [isOnline, activeSheetId, q, dateField, fromDate, toDate, sortBy, sortDir, page, showToast])
+  }, [isOnline, activeSheetId, q, exactDay, dateField, fromDate, toDate, sortBy, sortDir, page, pageLimit, showToast])
 
   useEffect(() => {
     if (!activeSheetId || viewMode !== 'sheet') return
     const timer = setTimeout(loadRows, 140)
     return () => clearTimeout(timer)
-  }, [activeSheetId, viewMode, loadRows])
+  }, [activeSheetId, viewMode, loadRows, refreshToken])
 
   useEffect(() => {
     if (!activeSheetId || viewMode !== 'overview' || !isOnline) return
@@ -226,7 +253,7 @@ export default function MonthlyOrderManager({ go }) {
         dateField: globalField,
         from: globalFrom || undefined,
         to: globalTo || undefined,
-        limit: 100,
+        limit: 200,
         offset,
       })
       setGlobalResults({ items: res.items || [], total: res.total || 0, loading: false, offset })
@@ -248,9 +275,7 @@ export default function MonthlyOrderManager({ go }) {
       prev.map((r) => {
         if (r.id !== rowId) return r
         const next = { ...r, ...patchPayload }
-        if (patchPayload.extra_cols) {
-          next.extra_cols = { ...(r.extra_cols || {}), ...patchPayload.extra_cols }
-        }
+        if (patchPayload.extra_cols) next.extra_cols = { ...(r.extra_cols || {}), ...patchPayload.extra_cols }
         return next
       }),
     )
@@ -263,6 +288,9 @@ export default function MonthlyOrderManager({ go }) {
       })
       if (res?.row) {
         setRows((prev) => prev.map((r) => (r.id === rowId ? res.row : r)))
+        if (patchPayload.remarks !== undefined) {
+          apiFetchRemarksBatch('monthly_row', [rowId]).then((b) => setRowRemarkCounts((p) => ({ ...p, ...(b.counts || {}) }))).catch(() => {})
+        }
       }
       setSaveState('saved')
     } catch (err) {
@@ -304,8 +332,13 @@ export default function MonthlyOrderManager({ go }) {
     if (!activeSheetId || !canEdit) return
     setSaveState('saving')
     try {
+      const defaultEntryDate =
+        activeSheet && `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}` === `${activeSheet.year}-${String(activeSheet.month).padStart(2, '0')}`
+          ? todayISO()
+          : `${activeSheet.year}-${String(activeSheet.month).padStart(2, '0')}-${exactDay ? String(exactDay).padStart(2, '0') : '01'}`
       const res = await apiCreateMonthlyRow(activeSheetId, {
-        order_date: activeSheet?.record_date || todayISO(),
+        entry_date: defaultEntryDate,
+        order_date: defaultEntryDate,
         delivery_status: 'Estimated',
         costing_by: currentUser?.name || '',
       })
@@ -327,7 +360,8 @@ export default function MonthlyOrderManager({ go }) {
       await apiDeleteMonthlyRow(activeSheetId, rowId)
       setRows((prev) => prev.filter((r) => r.id !== rowId))
       setTotalRows((t) => Math.max(0, t - 1))
-      showToast('Row removed')
+      onMovedToBin?.()
+      showToast('Row moved to Recently Deleted (Recycle Bin)')
     } catch (err) {
       showToast(err?.message || 'Could not delete row.')
     }
@@ -336,11 +370,13 @@ export default function MonthlyOrderManager({ go }) {
   const handleBulkDelete = async () => {
     if (!activeSheetId || !selectedRowIds.length || !canEdit) return
     try {
+      const count = selectedRowIds.length
       await apiBulkDeleteMonthlyRows(activeSheetId, selectedRowIds)
       setSelectedRowIds([])
       await loadRows()
       loadTree(activeSheetId)
-      showToast(`Deleted ${selectedRowIds.length} row(s)`)
+      onMovedToBin?.()
+      showToast(`Moved ${count} row(s) to Recently Deleted (Recycle Bin)`)
     } catch (err) {
       showToast(err?.message || 'Bulk delete failed.')
     }
@@ -365,28 +401,16 @@ export default function MonthlyOrderManager({ go }) {
     }
   }
 
-  const handleOpenDailyByDate = async (dateStr) => {
-    if (!dateStr || !canEdit) return
+  const handleCreateYear = async (e) => {
+    e.preventDefault()
     try {
-      const res = await apiEnsureDailySheet(dateStr)
-      await loadTree(res.sheet.id)
-      showToast(res.created ? `Created daily file: ${res.sheet.title} (${dateStr})` : `Opened ${res.sheet.title}`)
+      const res = await apiEnsureYearFolders(Number(newYearVal))
+      setNewYearOpen(false)
+      setExpandedYears((p) => ({ ...p, [res.year]: true }))
+      await loadTree(res.months?.[0]?.id || null)
+      showToast(`${res.year}: ${res.created_count} new month folder(s) created (January–December ready)`)
     } catch (err) {
-      showToast(err?.message || 'Could not open daily record.')
-    }
-  }
-
-  const handleGenerateAllDays = async (monthSheetId) => {
-    if (!monthSheetId || !canEdit) return
-    setGeneratingDays(true)
-    try {
-      const res = await apiCreateDailyUnderMonth(monthSheetId, { generate_all_days: true, inherit_columns: true })
-      await loadTree(monthSheetId)
-      showToast(`Generated ${res.created_count} new daily record(s) for this month`)
-    } catch (err) {
-      showToast(err?.message || 'Could not generate daily records.')
-    } finally {
-      setGeneratingDays(false)
+      showToast(err?.message || 'Could not create year folders.')
     }
   }
 
@@ -408,34 +432,39 @@ export default function MonthlyOrderManager({ go }) {
   }
 
   const openColumnManager = () => {
-    setColDrafts((activeSheet?.custom_columns || []).map((c) => ({ ...c })))
+    setColDrafts((activeSheet?.columns || []).map((c) => ({ ...c })))
     setColModalOpen(true)
   }
 
   const saveColumns = async (nextCols) => {
     if (!activeSheet) return
+    const prevCount = (activeSheet.columns || []).length
     try {
       const res = await apiUpdateMonthlySheet(activeSheet.id, {
-        custom_columns: nextCols,
+        columns: nextCols,
         expected_version: activeSheet.version,
       })
       setActiveSheet(res.sheet)
-      setColDrafts((res.sheet.custom_columns || []).map((c) => ({ ...c })))
-      showToast('Columns updated')
+      setColDrafts((res.sheet.columns || []).map((c) => ({ ...c })))
+      if (nextCols.length < prevCount) {
+        onMovedToBin?.()
+        showToast('Columns saved (removed column moved to Recycle Bin with its data)')
+      } else {
+        showToast('Columns updated and saved to database')
+      }
     } catch (err) {
       showToast(err?.message || 'Could not save columns.')
     }
   }
 
-  const addCustomColumn = async (e) => {
+  const addDynamicColumn = async (e) => {
     e.preventDefault()
     if (!activeSheet || !newColLabel.trim()) return
     const key = newColLabel.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || `col_${Date.now()}`
-    const existing = colDrafts
-    if (existing.some((c) => c.key === key)) {
+    if (colDrafts.some((c) => c.key === key)) {
       return showToast('A column with that name already exists.')
     }
-    const nextCols = [...existing, { key, label: newColLabel.trim(), type: newColType }]
+    const nextCols = [...colDrafts, { key, label: newColLabel.trim(), type: newColType, is_standard: false }]
     await saveColumns(nextCols)
     setNewColLabel('')
   }
@@ -469,8 +498,8 @@ export default function MonthlyOrderManager({ go }) {
     setExporting(true)
     try {
       const slug = (activeSheet.title || 'order-status').toLowerCase().replace(/[^a-z0-9]+/g, '-')
-      await apiDownloadMonthlySheetExport(activeSheet.id, `${slug}.xlsx`, true, activeSheet.record_type === 'monthly')
-      showToast(`Exported ${activeSheet.title}`)
+      await apiDownloadMonthlySheetExport(activeSheet.id, `${slug}.xlsx`, true)
+      showToast(`Exported ${activeSheet.title} with embedded model images`)
     } catch (err) {
       showToast(err?.message || 'Export failed.')
     } finally {
@@ -479,24 +508,22 @@ export default function MonthlyOrderManager({ go }) {
   }
 
   const toggleSort = (col) => {
-    if (sortBy === col) {
-      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
-    } else {
+    if (sortBy === col) setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else {
       setSortBy(col)
       setSortDir('asc')
     }
     setPage(0)
   }
 
-  const customCols = useMemo(() => activeSheet?.custom_columns || [], [activeSheet])
-  const totalPages = Math.max(1, Math.ceil(totalRows / PAGE_LIMIT))
+  const totalPages = Math.max(1, Math.ceil(totalRows / pageLimit))
 
   if (!isOnline) {
     return (
       <EmptyState
         icon={FileSpreadsheet}
         title="Server connection required"
-        sub="Monthly folders and daily order records sync directly with your PostgreSQL/SQLite database."
+        sub="Monthly folders (Year → Month), Sent PCS entries, and Recycle Bin sync directly with the database."
       />
     )
   }
@@ -508,34 +535,21 @@ export default function MonthlyOrderManager({ go }) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             {canEdit && (
-              <button type="button" className={btnPrimary} onClick={() => setNewSheetOpen(true)}>
-                <FolderPlus size={14} /> New Monthly Folder
-              </button>
-            )}
-            {canEdit && (
-              <div className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-1">
-                <input
-                  type="date"
-                  value={quickDailyDate}
-                  onChange={(e) => setQuickDailyDate(e.target.value)}
-                  className="inp !h-8 !w-auto !bg-white !text-[12px]"
-                  aria-label="Pick date for daily record"
-                />
-                <button
-                  type="button"
-                  onClick={() => handleOpenDailyByDate(quickDailyDate)}
-                  className={btnSmall}
-                >
-                  <CalendarPlus size={12} /> Open Daily File
+              <>
+                <button type="button" className={btnPrimary} onClick={() => setNewSheetOpen(true)}>
+                  <FolderPlus size={14} /> New Month Folder
                 </button>
-              </div>
+                <button type="button" className={btnGhost} onClick={() => setNewYearOpen(true)}>
+                  <CalendarDays size={14} /> Create Full Year (Jan–Dec)
+                </button>
+              </>
             )}
             <button
               type="button"
               onClick={() => setViewMode(viewMode === 'global-search' ? 'sheet' : 'global-search')}
               className={viewMode === 'global-search' ? btnPrimary : btnGhost}
             >
-              <Search size={14} /> Search All Months &amp; Days
+              <Search size={14} /> Search All Years &amp; Months
             </button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -567,26 +581,26 @@ export default function MonthlyOrderManager({ go }) {
             {activeSheet && canExport && viewMode !== 'global-search' && (
               <button type="button" className={btnGhost} disabled={exporting} onClick={handleExport}>
                 {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
-                Export .xlsx
+                Export Excel (with Images)
               </button>
             )}
           </div>
         </div>
       </section>
 
-      <div className="grid items-start gap-4 lg:grid-cols-[270px_minmax(0,1fr)]">
-        {/* Left Folder Tree: Year -> Month -> Daily Files */}
+      <div className="grid items-start gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
+        {/* Left Folder Tree: STRICTLY Year -> Month */}
         <aside className="panel p-3.5 lg:sticky lg:top-24">
           <div className="mb-2.5 flex items-center justify-between px-1">
             <span className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">
-              <Folder size={13} className="text-orange-600" /> Year → Month → Day
+              <Folder size={13} className="text-orange-600" /> Year → Month
             </span>
             {loadingTree && <Loader2 size={13} className="animate-spin text-orange-600" />}
           </div>
 
           {!treeYears.length ? (
             <div className="rounded-xl border border-dashed border-slate-200 p-4 text-center text-[11.5px] text-slate-500">
-              No folders yet. Create a monthly folder or open a daily file by date.
+              No year folders yet. Create a year (January–December) or a monthly folder.
             </div>
           ) : (
             <div className="max-h-[65vh] space-y-1.5 overflow-y-auto pr-1">
@@ -597,93 +611,53 @@ export default function MonthlyOrderManager({ go }) {
                     <button
                       type="button"
                       onClick={() => setExpandedYears((p) => ({ ...p, [yr.year]: !p[yr.year] }))}
-                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] font-bold text-slate-900 hover:bg-white"
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] font-bold text-slate-900 hover:bg-white"
                     >
                       {yrOpen ? <ChevronDown size={14} className="text-slate-400" /> : <ChevronRight size={14} className="text-slate-400" />}
-                      <FolderOpen size={14} className="text-orange-600" />
+                      <FolderOpen size={15} className="text-orange-600" />
                       <span>{yr.year}</span>
-                      <span className="ml-auto font-mono text-[10px] font-medium text-slate-500">{yr.total_rows}</span>
+                      <span className="ml-auto font-mono text-[10.5px] font-medium text-slate-500">{yr.total_rows}</span>
                     </button>
 
                     {yrOpen && (
-                      <div className="mt-1 space-y-1 pl-2">
+                      <div className="mt-1 space-y-0.5 pl-3">
                         {(yr.months || []).map((m) => {
-                          const mOpen = Boolean(expandedMonths[m.id])
-                          const isSelectedMonth = activeSheetId === m.id && viewMode !== 'global-search'
+                          const isSelected = activeSheetId === m.id && viewMode !== 'global-search'
                           return (
-                            <div key={m.id}>
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  aria-label="Toggle daily files"
-                                  onClick={() => setExpandedMonths((p) => ({ ...p, [m.id]: !p[m.id] }))}
-                                  className="flex h-7 w-6 shrink-0 items-center justify-center rounded text-slate-400 hover:bg-white hover:text-slate-700"
-                                >
-                                  {mOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setActiveSheetId(m.id)
-                                    setViewMode('sheet')
-                                    setPage(0)
-                                    setExpandedMonths((p) => ({ ...p, [m.id]: true }))
-                                  }}
-                                  className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] font-semibold transition ${
-                                    isSelectedMonth ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-700 hover:bg-white'
-                                  }`}
-                                >
-                                  <CalendarDays size={12} className={isSelectedMonth ? 'text-orange-400' : 'text-slate-400'} />
-                                  <span className="truncate">{m.month_name}</span>
-                                  <span className={`ml-auto font-mono text-[10px] ${isSelectedMonth ? 'text-slate-300' : 'text-slate-400'}`}>
-                                    {m.total_rows_incl_daily ?? m.row_count}
-                                  </span>
-                                </button>
-                              </div>
-
-                              {mOpen && (
-                                <div className="ml-6 mt-1 space-y-0.5 border-l border-slate-200 pl-2">
-                                  {(m.daily_sheets || []).map((d) => {
-                                    const activeDay = activeSheetId === d.id && viewMode !== 'global-search'
-                                    return (
-                                      <button
-                                        key={d.id}
-                                        type="button"
-                                        onClick={() => {
-                                          setActiveSheetId(d.id)
-                                          setViewMode('sheet')
-                                          setPage(0)
-                                        }}
-                                        className={`flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-[11.5px] transition ${
-                                          activeDay
-                                            ? 'bg-orange-600 font-semibold text-white'
-                                            : 'text-slate-600 hover:bg-white hover:text-slate-900'
-                                        }`}
-                                      >
-                                        <FileText size={11} className={activeDay ? 'text-white' : 'text-slate-400'} />
-                                        <span className="truncate">{d.title}</span>
-                                        <span className={`ml-auto font-mono text-[10px] ${activeDay ? 'text-orange-100' : 'text-slate-400'}`}>
-                                          {d.row_count}
-                                        </span>
-                                      </button>
-                                    )
-                                  })}
-                                  {canEdit && (
-                                    <button
-                                      type="button"
-                                      disabled={generatingDays}
-                                      onClick={() => handleGenerateAllDays(m.id)}
-                                      className="flex w-full items-center gap-1 rounded-lg px-2 py-1 text-[10.5px] font-semibold text-orange-700 hover:bg-orange-50"
-                                    >
-                                      {generatingDays ? <Loader2 size={10} className="animate-spin" /> : <Plus size={10} />}
-                                      {m.daily_sheets?.length ? 'Ensure all days' : 'Generate all days'}
-                                    </button>
-                                  )}
-                                </div>
-                              )}
-                            </div>
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => {
+                                setActiveSheetId(m.id)
+                                setViewMode('sheet')
+                                setExactDay('')
+                                setPage(0)
+                              }}
+                              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-semibold transition ${
+                                isSelected ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-700 hover:bg-white'
+                              }`}
+                            >
+                              <CalendarDays size={12} className={isSelected ? 'text-orange-400' : 'text-slate-400'} />
+                              <span className="truncate">{m.month_name}</span>
+                              <span className={`ml-auto font-mono text-[10px] ${isSelected ? 'text-slate-300' : 'text-slate-400'}`}>
+                                {m.row_count}
+                              </span>
+                            </button>
                           )
                         })}
+                        {canEdit && (yr.months || []).length < 12 && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const res = await apiEnsureYearFolders(yr.year)
+                              await loadTree(activeSheetId)
+                              showToast(`Added ${res.created_count} missing month folder(s) for ${yr.year}`)
+                            }}
+                            className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1 text-[10.5px] font-semibold text-orange-700 hover:bg-orange-50"
+                          >
+                            <Plus size={10} /> Add missing months (Jan–Dec)
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -700,8 +674,8 @@ export default function MonthlyOrderManager({ go }) {
               <div className="space-y-3 border-b border-slate-200 px-5 py-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="font-display text-[20px] text-slate-900">Search Across All Months &amp; Days</h2>
-                    <p className="text-[12px] text-slate-500">Find any order row across every year, month folder, and daily file.</p>
+                    <h2 className="font-display text-[20px] text-slate-900">Search Across All Years &amp; Months</h2>
+                    <p className="text-[12px] text-slate-500">Find any monthly record, model, Sent PCS entry, or historical remark across all folders.</p>
                   </div>
                   <button type="button" className={btnGhost} onClick={() => setViewMode('sheet')}>
                     Back to Sheet
@@ -715,7 +689,7 @@ export default function MonthlyOrderManager({ go }) {
                       className="inp !h-9 w-full !pl-8 !text-[12px]"
                       value={globalQ}
                       onChange={(e) => setGlobalQ(e.target.value)}
-                      placeholder="Model no, factory, costing by, remarks, sheet name…"
+                      placeholder="Model no, factory, costing by, remarks, Sent PCS…"
                     />
                   </div>
                   <select className="inp !h-9 !w-auto !text-[12px]" value={globalYear} onChange={(e) => setGlobalYear(e.target.value)}>
@@ -727,28 +701,28 @@ export default function MonthlyOrderManager({ go }) {
                     {MONTHS.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}
                   </select>
                   <select className="inp !h-9 !w-auto !text-[12px]" value={globalField} onChange={(e) => setGlobalField(e.target.value)}>
+                    <option value="entry_date">Entry Date</option>
                     <option value="order_date">Order Date</option>
                     <option value="material_dispatch_date">Dispatch Date</option>
+                    <option value="sent_pieces_date">Sent PCS Date</option>
                     <option value="delivery_date">Delivery Date</option>
-                    <option value="record_date">Daily File Date</option>
                   </select>
                   <input type="date" className="inp !h-9 !w-auto !text-[12px]" value={globalFrom} onChange={(e) => setGlobalFrom(e.target.value)} />
                   <input type="date" className="inp !h-9 !w-auto !text-[12px]" value={globalTo} onChange={(e) => setGlobalTo(e.target.value)} />
                 </div>
               </div>
               <div className="table-wrapper" tabIndex={0}>
-                <table className="tbl min-w-[1000px]">
+                <table className="tbl min-w-[1060px]">
                   <thead>
                     <tr>
-                      <th>Folder / File</th>
+                      <th>Year / Month</th>
+                      <th>Entry Date</th>
                       <th>Model</th>
                       <th>Image</th>
                       <th>Qty</th>
-                      <th>Order Date</th>
-                      <th>Dispatch Date</th>
+                      <th>Sent PCS</th>
                       <th>Delivery</th>
                       <th>Factory / Pax</th>
-                      <th>Costing By</th>
                       <th>Remarks</th>
                     </tr>
                   </thead>
@@ -764,12 +738,11 @@ export default function MonthlyOrderManager({ go }) {
                             }}
                             className="text-left hover:text-orange-700"
                           >
-                            <div className="font-semibold text-slate-900">{r.sheet_title}</div>
-                            <div className="font-mono text-[10.5px] text-slate-500">
-                              {r.year} / {r.month_name}{r.day ? ` / Day ${r.day}` : ''}
-                            </div>
+                            <div className="font-semibold text-slate-900">{r.year} / {r.month_name}</div>
+                            <div className="text-[10.5px] text-slate-500">{r.sheet_title}</div>
                           </button>
                         </td>
+                        <td className="whitespace-nowrap font-mono text-[11.5px]">{r.entry_date || r.order_date || '—'}</td>
                         <td className="font-mono font-bold text-orange-700">{r.model_no || '—'}</td>
                         <td>
                           {r.image_url ? (
@@ -777,32 +750,30 @@ export default function MonthlyOrderManager({ go }) {
                           ) : '—'}
                         </td>
                         <td>{r.quantity || '—'}</td>
-                        <td className="font-mono text-[11.5px]">{r.order_date || '—'}</td>
-                        <td className="font-mono text-[11.5px]">{r.material_dispatch_date || '—'}</td>
+                        <td className="whitespace-pre-line font-mono text-[11.5px]">{r.sent_pieces || '—'}</td>
                         <td className="font-mono text-[11.5px]">{r.delivery_date || '—'}</td>
                         <td>{r.factory_pax || '—'}</td>
-                        <td>{r.costing_by || '—'}</td>
-                        <td className="max-w-[200px] truncate">{r.remarks || '—'}</td>
+                        <td className="max-w-[220px] truncate">{r.remarks || '—'}</td>
                       </tr>
                     ))}
                     {!globalResults.items.length && (
                       <tr>
-                        <td colSpan={10} className="py-10 text-center text-[12.5px] text-slate-500">
-                          {globalResults.loading ? 'Searching…' : 'No matching records found across monthly or daily files.'}
+                        <td colSpan={9} className="py-10 text-center text-[12.5px] text-slate-500">
+                          {globalResults.loading ? 'Searching…' : 'No matching records found across years and months.'}
                         </td>
                       </tr>
                     )}
                   </tbody>
                 </table>
               </div>
-              {globalResults.total > 100 && (
+              {globalResults.total > 200 && (
                 <div className="flex items-center justify-between border-t border-slate-200 px-5 py-3 text-[12px]">
                   <span>Showing {globalResults.offset + 1}–{Math.min(globalResults.total, globalResults.offset + globalResults.items.length)} of {globalResults.total}</span>
                   <div className="flex gap-2">
-                    <button type="button" className={btnSmall} disabled={globalResults.offset === 0} onClick={() => runGlobalSearch(Math.max(0, globalResults.offset - 100))}>
+                    <button type="button" className={btnSmall} disabled={globalResults.offset === 0} onClick={() => runGlobalSearch(Math.max(0, globalResults.offset - 200))}>
                       <ChevronLeft size={12} /> Prev
                     </button>
-                    <button type="button" className={btnSmall} disabled={globalResults.offset + 100 >= globalResults.total} onClick={() => runGlobalSearch(globalResults.offset + 100)}>
+                    <button type="button" className={btnSmall} disabled={globalResults.offset + 200 >= globalResults.total} onClick={() => runGlobalSearch(globalResults.offset + 200)}>
                       Next <ChevronRight size={12} />
                     </button>
                   </div>
@@ -815,29 +786,38 @@ export default function MonthlyOrderManager({ go }) {
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
-                      <Badge tone={activeSheet.record_type === 'daily' ? 'blue' : 'clay'}>
-                        {activeSheet.record_type === 'daily' ? `Daily Record · ${activeSheet.record_date}` : 'Monthly Folder'}
-                      </Badge>
-                      <span className="font-mono text-[11px] text-slate-500">
+                      <Badge tone="clay">Monthly Record Folder</Badge>
+                      <span className="font-mono text-[11.5px] font-semibold text-slate-600">
                         {activeSheet.year} → {MONTHS[(activeSheet.month || 1) - 1]}
-                        {activeSheet.day ? ` → Day ${String(activeSheet.day).padStart(2, '0')}` : ''}
                       </span>
                     </div>
                     <h2 className="mt-1 font-display text-[20px] text-slate-900">{activeSheet.title}</h2>
                     <p className="mt-0.5 text-[12px] text-slate-500">
-                      Unlimited rows &amp; dynamic columns · Auto-saved to database · {totalRows.toLocaleString('en-IN')} row(s)
+                      All daily entries stay together in this monthly sheet with their actual Entry Date · Unlimited columns ({sheetColumns.length}) &amp; rows ({totalRows.toLocaleString('en-IN')})
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    {activeSheet.record_type === 'monthly' && (
-                      <button
-                        type="button"
-                        className={viewMode === 'overview' ? btnPrimary : btnSmall}
-                        onClick={() => setViewMode(viewMode === 'overview' ? 'sheet' : 'overview')}
-                      >
-                        <CalendarDays size={13} /> {viewMode === 'overview' ? 'Open Sheet' : 'Monthly Overview'}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className={btnSmall}
+                      onClick={() =>
+                        setRemarkTarget({
+                          entityType: 'monthly_sheet',
+                          entityId: activeSheet.id,
+                          entityLabel: activeSheet.title,
+                          title: `Sheet Remarks · ${activeSheet.title}`,
+                        })
+                      }
+                    >
+                      <MessageSquareText size={13} /> Sheet Remarks
+                    </button>
+                    <button
+                      type="button"
+                      className={viewMode === 'overview' ? btnPrimary : btnSmall}
+                      onClick={() => setViewMode(viewMode === 'overview' ? 'sheet' : 'overview')}
+                    >
+                      <CalendarDays size={13} /> {viewMode === 'overview' ? 'Open Sheet' : 'By Date Summary'}
+                    </button>
                     {canEdit && (
                       <button
                         type="button"
@@ -852,12 +832,12 @@ export default function MonthlyOrderManager({ go }) {
                     )}
                     {canEdit && (
                       <button type="button" className={btnSmall} onClick={openColumnManager}>
-                        <Columns3 size={13} /> Columns ({11 + customCols.length})
+                        <Columns3 size={13} /> Columns ({sheetColumns.length})
                       </button>
                     )}
                     {canEdit && viewMode === 'sheet' && (
                       <button type="button" className={btnPrimary} onClick={handleAddRow}>
-                        <Plus size={14} /> Add Row
+                        <Plus size={14} /> Add Entry
                       </button>
                     )}
                     {canImport && (
@@ -865,6 +845,7 @@ export default function MonthlyOrderManager({ go }) {
                         type="button"
                         className={`${btnSmall} hover:!border-rose-300 hover:!bg-rose-50 hover:!text-rose-700`}
                         onClick={() => setConfirmDeleteSheet(activeSheet)}
+                        title="Move monthly folder to Recycle Bin"
                       >
                         <Trash2 size={12} />
                       </button>
@@ -884,23 +865,38 @@ export default function MonthlyOrderManager({ go }) {
                           setQ(e.target.value)
                           setPage(0)
                         }}
-                        placeholder="Search model no, factory, costing by, remarks, custom columns…"
+                        placeholder="Search model no, factory, Sent PCS, remarks, custom columns…"
                       />
                     </div>
                     <select className="inp !h-9 !w-auto !bg-white !text-[12px]" value={dateField} onChange={(e) => setDateField(e.target.value)}>
+                      <option value="entry_date">Entry Date</option>
                       <option value="order_date">Order Date</option>
                       <option value="material_dispatch_date">Material Dispatch Date</option>
-                      <option value="sent_pieces_date">Sent Pieces Date</option>
+                      <option value="sent_pieces_date">Sent PCS Date</option>
                       <option value="delivery_date">Delivery Date</option>
                     </select>
-                    <input type="date" className="inp !h-9 !w-auto !bg-white !text-[12px]" value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
-                    <input type="date" className="inp !h-9 !w-auto !bg-white !text-[12px]" value={toDate} onChange={(e) => setToDate(e.target.value)} />
-                    {(q || fromDate || toDate) && (
+                    <input
+                      type="number"
+                      min="1"
+                      max="31"
+                      className="inp !h-9 !w-[74px] !bg-white !text-[12px]"
+                      placeholder="Day"
+                      value={exactDay}
+                      onChange={(e) => {
+                        setExactDay(e.target.value)
+                        setPage(0)
+                      }}
+                      title="Filter by day of month (1-31)"
+                    />
+                    <input type="date" className="inp !h-9 !w-auto !bg-white !text-[12px]" value={fromDate} onChange={(e) => { setFromDate(e.target.value); setPage(0) }} />
+                    <input type="date" className="inp !h-9 !w-auto !text-[12px]" value={toDate} onChange={(e) => { setToDate(e.target.value); setPage(0) }} />
+                    {(q || exactDay || fromDate || toDate) && (
                       <button
                         type="button"
                         className={btnSmall}
                         onClick={() => {
                           setQ('')
+                          setExactDay('')
                           setFromDate('')
                           setToDate('')
                           setPage(0)
@@ -920,51 +916,52 @@ export default function MonthlyOrderManager({ go }) {
               </div>
 
               {viewMode === 'overview' ? (
-                <div className="border-t border-slate-200 p-5 sm:p-6 space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h3 className="text-[15px] font-bold text-slate-900">
-                        Daily Records Overview ({overview?.daily_count ?? 0} daily file{overview?.daily_count === 1 ? '' : 's'})
-                      </h3>
-                      <p className="text-[12px] text-slate-500">
-                        {overview?.total_rows ?? 0} total rows · {overview?.unique_models ?? 0} unique models across this month.
-                      </p>
+                <div className="space-y-4 border-t border-slate-200 p-5 sm:p-6">
+                  <div>
+                    <h3 className="text-[15px] font-bold text-slate-900">
+                      Entries Grouped by Date ({overview?.active_dates ?? 0} active date{overview?.active_dates === 1 ? '' : 's'})
+                    </h3>
+                    <p className="text-[12px] text-slate-500">
+                      All entries live together inside {activeSheet.title}. Click any date card to filter the sheet to that day.
+                    </p>
+                  </div>
+                  {(overview?.date_breakdown || []).length ? (
+                    <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
+                      {overview.date_breakdown.map((d) => (
+                        <button
+                          key={d.entry_date}
+                          type="button"
+                          onClick={() => {
+                            if (/^\d{4}-\d{2}-\d{2}$/.test(d.entry_date)) {
+                              setDateField('entry_date')
+                              setFromDate(d.entry_date)
+                              setToDate(d.entry_date)
+                              setExactDay('')
+                            }
+                            setViewMode('sheet')
+                            setPage(0)
+                          }}
+                          className="rounded-xl border border-slate-200 bg-white p-3 text-left transition hover:border-orange-500 hover:shadow-sm"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-mono text-[11px] font-bold text-orange-700">{d.entry_date}</span>
+                            <Badge tone="sage">{d.row_count}</Badge>
+                          </div>
+                          <div className="mt-1 text-[11px] text-slate-500">{d.unique_models} model(s)</div>
+                          {d.sample_models?.length > 0 && (
+                            <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400">{d.sample_models.join(', ')}</div>
+                          )}
+                        </button>
+                      ))}
                     </div>
-                    {canEdit && (
-                      <button type="button" className={btnPrimary} disabled={generatingDays} onClick={() => handleGenerateAllDays(activeSheet.id)}>
-                        {generatingDays ? <Loader2 size={14} className="animate-spin" /> : <CalendarPlus size={14} />}
-                        Generate All Days
-                      </button>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6">
-                    {(overview?.daily_summaries || []).map((d) => (
-                      <button
-                        key={d.id}
-                        type="button"
-                        onClick={() => {
-                          setActiveSheetId(d.id)
-                          setViewMode('sheet')
-                          setPage(0)
-                        }}
-                        className="rounded-xl border border-slate-200 bg-white p-3 text-left transition hover:border-orange-500 hover:shadow-sm"
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="font-mono text-[11px] font-bold text-orange-700">{d.record_date?.slice(5) || `Day ${d.day}`}</span>
-                          <Badge tone={d.row_count > 0 ? 'sage' : 'stone'}>{d.row_count}</Badge>
-                        </div>
-                        <div className="mt-1 truncate text-[12px] font-semibold text-slate-900">{d.title}</div>
-                        <div className="mt-1 text-[10.5px] text-slate-500">
-                          {d.unique_models} model(s)
-                        </div>
-                      </button>
-                    ))}
-                  </div>
+                  ) : (
+                    <p className="text-[12.5px] text-slate-500">No entries recorded inside this month yet.</p>
+                  )}
                 </div>
               ) : (
                 <>
                   <div className="table-wrapper max-h-[68vh]" tabIndex={0} role="region" aria-label="Order Status spreadsheet table">
-                    <table className="tbl min-w-[1520px]">
+                    <table className="tbl min-w-[1400px]">
                       <thead className="sticky top-0 z-20">
                         <tr>
                           <th scope="col" className="sticky left-0 z-30 w-10 bg-slate-50">
@@ -978,51 +975,75 @@ export default function MonthlyOrderManager({ go }) {
                             )}
                           </th>
                           <th scope="col" className="w-10">#</th>
-                          <SortableTh label="Model Number" field="model_no" sortBy={sortBy} sortDir={sortDir} onSort={toggleSort} className="min-w-[175px]" />
-                          <th scope="col" className="w-20">Model Image</th>
-                          <th scope="col" className="min-w-[130px]">Quantity / Requirement</th>
-                          <SortableTh label="Order Date" field="order_date" sortBy={sortBy} sortDir={sortDir} onSort={toggleSort} className="min-w-[135px]" />
-                          <SortableTh label="Material Dispatch Date" field="material_dispatch_date" sortBy={sortBy} sortDir={sortDir} onSort={toggleSort} className="min-w-[140px]" />
-                          <th scope="col" className="min-w-[130px]">Received Designs</th>
-                          <th scope="col" className="min-w-[180px]">Sent Pieces / Qty &amp; Date</th>
-                          <SortableTh label="Est / Conf Delivery Date" field="delivery_date" sortBy={sortBy} sortDir={sortDir} onSort={toggleSort} className="min-w-[225px]" />
-                          <SortableTh label="Factory / Name / Pax" field="factory_pax" sortBy={sortBy} sortDir={sortDir} onSort={toggleSort} className="min-w-[160px]" />
-                          <SortableTh label="Costing By" field="costing_by" sortBy={sortBy} sortDir={sortDir} onSort={toggleSort} className="min-w-[125px]" />
-                          <th scope="col" className="min-w-[180px]">Remarks</th>
-                          {customCols.map((c) => (
-                            <th scope="col" key={c.key} className="min-w-[145px]">
-                              {c.label}
-                              <span className="ml-1 font-mono text-[9.5px] font-normal text-slate-400">({c.type})</span>
+                          {sheetColumns.map((col) => {
+                            const sortable = ['entry_date', 'model_no', 'order_date', 'material_dispatch_date', 'delivery_date', 'factory_pax', 'costing_by'].includes(col.key)
+                            const widthCls =
+                              col.type === 'image' ? 'w-20'
+                                : col.type === 'sent_pcs' ? 'min-w-[205px]'
+                                : col.type === 'remarks' ? 'min-w-[230px]'
+                                : col.key === 'delivery_date' ? 'min-w-[155px]'
+                                : col.key === 'model_no' ? 'min-w-[175px]'
+                                : 'min-w-[140px]'
+                            if (sortable) {
+                              return <SortableTh key={col.key} label={col.label} field={col.key} sortBy={sortBy} sortDir={sortDir} onSort={toggleSort} className={widthCls} />
+                            }
+                            return (
+                              <th scope="col" key={col.key} className={widthCls}>
+                                <span>{col.label}</span>
+                                {!col.is_standard && (
+                                  <span className="ml-1 font-mono text-[9.5px] font-normal text-slate-400">({col.type})</span>
+                                )}
+                              </th>
+                            )
+                          })}
+                          {canEdit && (
+                            <th scope="col" className="min-w-[110px] !text-right">
+                              <button
+                                type="button"
+                                onClick={openColumnManager}
+                                className="inline-flex items-center gap-1 rounded-lg border border-orange-200 bg-orange-50 px-2 py-1 text-[10.5px] font-bold text-orange-700 hover:bg-orange-100"
+                              >
+                                <Plus size={11} /> Column
+                              </button>
                             </th>
-                          ))}
-                          {canEdit && <th scope="col" className="!text-right">Row</th>}
+                          )}
                         </tr>
                       </thead>
                       <tbody>
                         {rows.map((r, idx) => (
                           <MonthlyRowTr
                             key={r.id}
-                            index={page * PAGE_LIMIT + idx + 1}
+                            index={page * pageLimit + idx + 1}
                             row={r}
+                            columns={sheetColumns}
+                            remarkCount={rowRemarkCounts[String(r.id)] || 0}
                             selected={selectedRowIds.includes(r.id)}
                             onToggleSelect={() =>
                               setSelectedRowIds((prev) =>
                                 prev.includes(r.id) ? prev.filter((x) => x !== r.id) : [...prev, r.id],
                               )
                             }
-                            customCols={customCols}
                             canEdit={canEdit}
                             onPatch={(patch) => patchRowLocalAndDb(r.id, patch)}
                             onAutoFillModel={(mno) => autoFillRowFromModel(r.id, mno)}
                             onOpenModel={() => r.model_no && go?.('model-detail', { modelNo: r.model_no })}
                             onAiPick={() => setAiRowTarget(r)}
+                            onOpenSentPcs={() => setSentModalRow(r)}
+                            onOpenRemarks={() =>
+                              setRemarkTarget({
+                                entityType: 'monthly_row',
+                                entityId: r.id,
+                                entityLabel: `${activeSheet.year}/${MONTHS[(activeSheet.month || 1) - 1]} · ${r.model_no || `Row ${idx + 1}`}`,
+                                title: `Remarks History · ${r.model_no || `Row ${idx + 1}`}`,
+                              })
+                            }
                             onDelete={() => handleDeleteRow(r.id)}
                           />
                         ))}
                         {!rows.length && (
                           <tr>
-                            <td colSpan={14 + customCols.length} className="py-10 text-center text-[13px] text-slate-500">
-                              No rows yet in <strong>{activeSheet.title}</strong>. Click <strong>Add Row</strong> or <strong>Import Excel</strong> to populate unlimited rows and columns.
+                            <td colSpan={sheetColumns.length + 3} className="py-10 text-center text-[13px] text-slate-500">
+                              No entries yet in <strong>{activeSheet.title}</strong>. Click <strong>Add Entry</strong> or <strong>Import Excel</strong> to add unlimited rows and columns.
                             </td>
                           </tr>
                         )}
@@ -1030,11 +1051,26 @@ export default function MonthlyOrderManager({ go }) {
                     </table>
                   </div>
 
-                  {totalPages > 1 && (
-                    <div className="flex items-center justify-between border-t border-slate-200 px-5 py-3 text-[12px]">
-                      <span className="text-slate-600">
-                        Page <strong>{page + 1}</strong> of <strong>{totalPages}</strong> ({totalRows.toLocaleString('en-IN')} rows)
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 px-5 py-3 text-[12px]">
+                    <div className="flex items-center gap-2 text-slate-600">
+                      <span>
+                        Showing <strong>{rows.length}</strong> of <strong>{totalRows.toLocaleString('en-IN')}</strong> rows · Page <strong>{page + 1}</strong> / <strong>{totalPages}</strong>
                       </span>
+                      <select
+                        className="inp !h-8 !w-auto !text-[11.5px]"
+                        value={pageLimit}
+                        onChange={(e) => {
+                          setPageLimit(Number(e.target.value))
+                          setPage(0)
+                        }}
+                        aria-label="Rows per page"
+                      >
+                        {[100, 250, 500, 1000, 2500].map((n) => (
+                          <option key={n} value={n}>{n} / page</option>
+                        ))}
+                      </select>
+                    </div>
+                    {totalPages > 1 && (
                       <div className="flex gap-2">
                         <button type="button" className={btnSmall} disabled={page === 0} onClick={() => setPage((p) => Math.max(0, p - 1))}>
                           <ChevronLeft size={13} /> Prev
@@ -1043,21 +1079,26 @@ export default function MonthlyOrderManager({ go }) {
                           Next <ChevronRight size={13} />
                         </button>
                       </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </>
               )}
             </section>
           ) : (
             <EmptyState
               icon={FileSpreadsheet}
-              title="No monthly or daily order sheets yet"
-              sub="Create a monthly folder (e.g. 2026 → December) and generate individual daily files (December 01, December 02, ...) with unlimited rows and dynamic columns."
+              title="No year / month folders yet"
+              sub="Create a full year (January–December) or an individual monthly folder. All daily entries stay organized together inside their respective monthly folder."
               action={
                 canEdit && (
-                  <button type="button" className={btnPrimary} onClick={() => setNewSheetOpen(true)}>
-                    <FolderPlus size={15} /> Create Monthly Folder
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" className={btnPrimary} onClick={() => setNewYearOpen(true)}>
+                      <CalendarDays size={15} /> Create Full Year (Jan–Dec)
+                    </button>
+                    <button type="button" className={btnGhost} onClick={() => setNewSheetOpen(true)}>
+                      <FolderPlus size={15} /> New Month Folder
+                    </button>
+                  </div>
                 )
               }
             />
@@ -1065,19 +1106,33 @@ export default function MonthlyOrderManager({ go }) {
         </div>
       </div>
 
+      {/* Create Full Year Modal */}
+      {newYearOpen && (
+        <Modal title="Create Full Year Folder (Jan–Dec)" sub="Creates monthly folders for January through December without duplicating existing months." onClose={() => setNewYearOpen(false)}>
+          <form onSubmit={handleCreateYear} className="space-y-4">
+            <Field label="Year *">
+              <input type="number" min="2020" max="2100" required className={inputCls} value={newYearVal} onChange={(e) => setNewYearVal(e.target.value)} />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <button type="button" className={btnGhost} onClick={() => setNewYearOpen(false)}>Cancel</button>
+              <button type="submit" className={btnPrimary}>Create 12 Monthly Folders</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* Create Month Folder Modal */}
       {newSheetOpen && (
-        <Modal title="Create Monthly Folder" sub="Organize orders by Year → Month → Daily files without overwriting previous months." onClose={() => setNewSheetOpen(false)}>
+        <Modal title="Create Monthly Folder" sub="Organize all daily entries strictly inside Year → Month folders." onClose={() => setNewSheetOpen(false)}>
           <form onSubmit={handleCreateSheet} className="space-y-4">
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="Month *">
                 <select className={inputCls} value={newSheetForm.month} onChange={(e) => setNewSheetForm({ ...newSheetForm, month: e.target.value })}>
-                  {MONTHS.map((m, i) => (
-                    <option key={m} value={i + 1}>{m}</option>
-                  ))}
+                  {MONTHS.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}
                 </select>
               </Field>
               <Field label="Year *">
-                <input type="number" min="2020" max="2050" required className={inputCls} value={newSheetForm.year} onChange={(e) => setNewSheetForm({ ...newSheetForm, year: e.target.value })} />
+                <input type="number" min="2020" max="2100" required className={inputCls} value={newSheetForm.year} onChange={(e) => setNewSheetForm({ ...newSheetForm, year: e.target.value })} />
               </Field>
             </div>
             <Field label="Folder Title">
@@ -1088,13 +1143,14 @@ export default function MonthlyOrderManager({ go }) {
                 placeholder={`${MONTHS[Number(newSheetForm.month) - 1]} ${newSheetForm.year} Order Status`}
               />
             </Field>
+            <Field label="Initial Remarks / Notes">
+              <textarea rows={2} className={inputCls} value={newSheetForm.notes} onChange={(e) => setNewSheetForm({ ...newSheetForm, notes: e.target.value })} />
+            </Field>
             {flatMonths.length > 0 && (
               <Field label="Carry Forward From Existing Month (optional)">
                 <select className={inputCls} value={newSheetForm.copy_from_sheet_id} onChange={(e) => setNewSheetForm({ ...newSheetForm, copy_from_sheet_id: e.target.value })}>
                   <option value="">Start blank folder</option>
-                  {flatMonths.map((s) => (
-                    <option key={s.id} value={s.id}>Copy rows &amp; custom columns from {s.title}</option>
-                  ))}
+                  {flatMonths.map((s) => <option key={s.id} value={s.id}>Copy rows &amp; columns from {s.title}</option>)}
                 </select>
               </Field>
             )}
@@ -1106,8 +1162,9 @@ export default function MonthlyOrderManager({ go }) {
         </Modal>
       )}
 
+      {/* Rename Modal */}
       {renameSheetOpen && activeSheet && (
-        <Modal title="Rename Folder / Daily Record" onClose={() => setRenameSheetOpen(false)}>
+        <Modal title="Rename Monthly Folder" onClose={() => setRenameSheetOpen(false)}>
           <form onSubmit={handleRenameSheet} className="space-y-4">
             <Field label="New Name *">
               <input required autoFocus className={inputCls} value={renameTitle} onChange={(e) => setRenameTitle(e.target.value)} />
@@ -1120,63 +1177,68 @@ export default function MonthlyOrderManager({ go }) {
         </Modal>
       )}
 
+      {/* Unified Unlimited Columns Manager */}
       {colModalOpen && activeSheet && (
-        <Modal wide title="Manage Unlimited Dynamic Columns" sub={`Add, rename, change data type, reorder, or remove custom columns specifically for "${activeSheet.title}". All 11 company order-status fields stay intact.`} onClose={() => setColModalOpen(false)}>
+        <Modal
+          wide
+          title="Manage Columns (Unlimited)"
+          sub={`Add, rename, reorder, change data types, or delete any column in "${activeSheet.title}". Deleted columns move to Recycle Bin with their values intact.`}
+          onClose={() => setColModalOpen(false)}
+        >
           <div className="space-y-4">
-            <form onSubmit={addCustomColumn} className="flex flex-wrap items-end gap-2.5">
+            <form onSubmit={addDynamicColumn} className="flex flex-wrap items-end gap-2.5">
               <Field label="New Column Name *" className="min-w-[180px] flex-1">
-                <input required className={inputCls} value={newColLabel} onChange={(e) => setNewColLabel(e.target.value)} placeholder="e.g. Buyer PO, Sample Approved, Fabric Color…" />
+                <input required className={inputCls} value={newColLabel} onChange={(e) => setNewColLabel(e.target.value)} placeholder="e.g. Buyer PO, Fabric Color, Rate, Sample Approved…" />
               </Field>
               <Field label="Data Type">
                 <select className={inputCls} value={newColType} onChange={(e) => setNewColType(e.target.value)}>
-                  <option value="text">Text</option>
-                  <option value="number">Number</option>
-                  <option value="currency">Currency (₹)</option>
-                  <option value="date">Date</option>
-                  <option value="select">Select / Status</option>
+                  {COL_TYPE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
                 </select>
               </Field>
               <button type="submit" className={btnPrimary}><Plus size={14} /> Add Column</button>
             </form>
 
-            <div className="space-y-2 border-t border-slate-100 pt-3">
-              {colDrafts.length ? colDrafts.map((c, idx) => (
-                <div key={c.key} className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
-                  <div className="flex items-center gap-1">
-                    <button type="button" disabled={idx === 0} onClick={() => moveColumnDraft(idx, -1)} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-35">
-                      <ArrowUp size={12} />
-                    </button>
-                    <button type="button" disabled={idx === colDrafts.length - 1} onClick={() => moveColumnDraft(idx, 1)} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-35">
-                      <ArrowDown size={12} />
+            <div className="max-h-[50vh] space-y-2 overflow-y-auto border-t border-slate-100 pt-3 pr-1">
+              {colDrafts.map((c, idx) => {
+                const lockedType = c.type === 'image' || c.type === 'sent_pcs' || c.type === 'remarks'
+                return (
+                  <div key={c.key} className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+                    <div className="flex items-center gap-1">
+                      <button type="button" disabled={idx === 0} onClick={() => moveColumnDraft(idx, -1)} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-35">
+                        <ArrowUp size={12} />
+                      </button>
+                      <button type="button" disabled={idx === colDrafts.length - 1} onClick={() => moveColumnDraft(idx, 1)} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-35">
+                        <ArrowDown size={12} />
+                      </button>
+                    </div>
+                    <input
+                      className="inp !h-8 min-w-[150px] flex-1 !bg-white !text-[12px]"
+                      value={c.label}
+                      onChange={(e) => setColDrafts((prev) => prev.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))}
+                    />
+                    {lockedType ? (
+                      <Badge tone="stone">{c.type}</Badge>
+                    ) : (
+                      <select
+                        className="inp !h-8 !w-auto !bg-white !text-[12px]"
+                        value={c.type || 'text'}
+                        onChange={(e) => setColDrafts((prev) => prev.map((x, i) => (i === idx ? { ...x, type: e.target.value } : x)))}
+                      >
+                        {COL_TYPE_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                      </select>
+                    )}
+                    <Badge tone={c.is_standard ? 'blue' : 'clay'}>{c.is_standard ? 'Built-in' : 'Custom'}</Badge>
+                    <button
+                      type="button"
+                      className={`${btnSmall} hover:!border-rose-300 hover:!bg-rose-50 hover:!text-rose-700`}
+                      onClick={() => setColDrafts((prev) => prev.filter((_, i) => i !== idx))}
+                      title="Delete column (moves to Recycle Bin)"
+                    >
+                      <Trash2 size={12} />
                     </button>
                   </div>
-                  <input
-                    className="inp !h-8 min-w-[140px] flex-1 !bg-white !text-[12px]"
-                    value={c.label}
-                    onChange={(e) => setColDrafts((prev) => prev.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))}
-                  />
-                  <select
-                    className="inp !h-8 !w-auto !bg-white !text-[12px]"
-                    value={c.type || 'text'}
-                    onChange={(e) => setColDrafts((prev) => prev.map((x, i) => (i === idx ? { ...x, type: e.target.value } : x)))}
-                  >
-                    <option value="text">Text</option>
-                    <option value="number">Number</option>
-                    <option value="currency">Currency</option>
-                    <option value="date">Date</option>
-                    <option value="select">Select</option>
-                  </select>
-                  <button
-                    type="button"
-                    className={btnSmall}
-                    onClick={() => setColDrafts((prev) => prev.filter((_, i) => i !== idx))}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              )) : (
-                <p className="text-[12px] text-slate-500">No custom columns added yet — all 11 standard order-status columns are active.</p>
-              )}
+                )
+              })}
             </div>
 
             <div className="flex justify-end gap-2 border-t border-slate-200 pt-3">
@@ -1189,23 +1251,67 @@ export default function MonthlyOrderManager({ go }) {
                   setColModalOpen(false)
                 }}
               >
-                Save Column Changes
+                <Save size={14} /> Save Column Changes
               </button>
             </div>
           </div>
         </Modal>
       )}
 
+      {/* Sent PCS Multi-Entry Modal */}
+      {sentModalRow && activeSheet && (
+        <SentPcsModal
+          sheetId={activeSheet.id}
+          row={sentModalRow}
+          canEdit={canEdit}
+          onRowUpdated={(updatedRow) => {
+            setSentModalRow(updatedRow)
+            setRows((prev) => prev.map((r) => (r.id === updatedRow.id ? updatedRow : r)))
+          }}
+          onMovedToBin={onMovedToBin}
+          onOpenEntryRemarks={(entry) =>
+            setRemarkTarget({
+              entityType: 'sent_entry',
+              entityId: entry.id,
+              entityLabel: `${sentModalRow.model_no || 'Row'} · ${entry.formatted}`,
+              defaultType: 'dispatch',
+              title: `Sent PCS Remarks · ${entry.formatted}`,
+            })
+          }
+          onClose={() => setSentModalRow(null)}
+        />
+      )}
+
+      {/* Historical Remarks Modal */}
+      <RemarksModal
+        open={Boolean(remarkTarget)}
+        onClose={() => {
+          const prev = remarkTarget
+          setRemarkTarget(null)
+          if (prev?.entityType === 'monthly_row' && prev.entityId) {
+            apiFetchRemarksBatch('monthly_row', [prev.entityId])
+              .then((b) => setRowRemarkCounts((p) => ({ ...p, ...(b.counts || {}) })))
+              .catch(() => {})
+          }
+        }}
+        entityType={remarkTarget?.entityType}
+        entityId={remarkTarget?.entityId}
+        entityLabel={remarkTarget?.entityLabel}
+        defaultType={remarkTarget?.defaultType || 'general'}
+        title={remarkTarget?.title}
+      />
+
       {confirmDeleteSheet && (
         <ConfirmDialog
-          title={`Delete ${confirmDeleteSheet.title}?`}
-          message={`This removes "${confirmDeleteSheet.title}"${confirmDeleteSheet.daily_count ? ` and its ${confirmDeleteSheet.daily_count} daily record(s)` : ''}. Other months and years stay untouched.`}
-          confirmLabel="Delete"
+          title={`Move "${confirmDeleteSheet.title}" to Recycle Bin?`}
+          message={`This moves "${confirmDeleteSheet.title}" and its ${confirmDeleteSheet.row_count} row(s) to Recently Deleted. You can restore everything within 30 days.`}
+          confirmLabel="Move to Recycle Bin"
           onConfirm={async () => {
             await apiDeleteMonthlySheet(confirmDeleteSheet.id)
             setConfirmDeleteSheet(null)
+            onMovedToBin?.()
             await loadTree()
-            showToast('Deleted successfully')
+            showToast('Monthly folder moved to Recently Deleted (Recycle Bin)')
           }}
           onClose={() => setConfirmDeleteSheet(null)}
         />
@@ -1225,6 +1331,210 @@ export default function MonthlyOrderManager({ go }) {
   )
 }
 
+function SentPcsModal({ sheetId, row, canEdit, onRowUpdated, onMovedToBin, onOpenEntryRemarks, onClose }) {
+  const { showToast } = useStore()
+  const entries = row.sent_entries || []
+  const [qty, setQty] = useState('')
+  const [unit, setUnit] = useState('pcs')
+  const [customUnit, setCustomUnit] = useState('')
+  const [sentDate, setSentDate] = useState(todayISO())
+  const [remarks, setRemarks] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [editingId, setEditingId] = useState(null)
+  const [editForm, setEditForm] = useState({ quantity: '', unit: 'pcs', sent_date: '', remarks: '' })
+
+  const addEntry = async (e) => {
+    e.preventDefault()
+    const numQty = Number(qty)
+    if (!Number.isFinite(numQty) || numQty <= 0) return showToast('Enter a quantity greater than zero.')
+    const finalUnit = unit === '__custom__' ? (customUnit.trim() || 'pcs') : unit
+    setSaving(true)
+    try {
+      const res = await apiCreateSentEntry(sheetId, row.id, {
+        quantity: numQty,
+        unit: finalUnit,
+        sent_date: sentDate || todayISO(),
+        remarks: remarks.trim(),
+      })
+      if (res?.row) onRowUpdated(res.row)
+      setQty('')
+      setRemarks('')
+      showToast(`Added ${formatQty(numQty)} ${finalUnit} - ${formatShortDDMM(sentDate)}`)
+    } catch (err) {
+      showToast(err?.message || 'Could not add Sent PCS entry.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const saveEdit = async (entryId) => {
+    setSaving(true)
+    try {
+      const res = await apiUpdateSentEntry(sheetId, row.id, entryId, {
+        quantity: Number(editForm.quantity),
+        unit: editForm.unit.trim() || 'pcs',
+        sent_date: editForm.sent_date,
+        remarks: editForm.remarks,
+      })
+      if (res?.row) onRowUpdated(res.row)
+      setEditingId(null)
+      showToast('Entry updated')
+    } catch (err) {
+      showToast(err?.message || 'Could not update entry.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const deleteEntry = async (entryId) => {
+    setSaving(true)
+    try {
+      const res = await apiDeleteSentEntry(sheetId, row.id, entryId)
+      if (res?.row) onRowUpdated(res.row)
+      onMovedToBin?.()
+      showToast('Sent PCS entry moved to Recycle Bin')
+    } catch (err) {
+      showToast(err?.message || 'Could not delete entry.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const excelPreview = entries.length
+    ? entries.map((e) => e.formatted).join('\n')
+    : (row.sent_pieces || 'No entries yet')
+
+  const totalsByUnit = Object.entries(row.sent_total_by_unit || {})
+
+  return (
+    <Modal
+      wide
+      title={`Sent PCS Entries · ${row.model_no || `Row #${row.id}`}`}
+      sub="Add unlimited dispatch quantities with individual units and dates. Previous entries are always preserved."
+      onClose={onClose}
+    >
+      <div className="space-y-4">
+        <div className="rounded-xl border border-orange-200 bg-orange-50/70 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-orange-800">Excel Cell Preview</span>
+            {totalsByUnit.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {totalsByUnit.map(([u, tot]) => (
+                  <Badge key={u} tone="sage">Total: {formatQty(tot)} {u}</Badge>
+                ))}
+              </div>
+            )}
+          </div>
+          <pre className="mt-2 whitespace-pre-wrap rounded-lg border border-orange-200/80 bg-white px-3 py-2 font-mono text-[12.5px] leading-relaxed text-slate-900">
+            {excelPreview}
+          </pre>
+        </div>
+
+        {canEdit && (
+          <form onSubmit={addEntry} className="grid gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-12">
+            <div className="sm:col-span-12 text-[12px] font-bold text-slate-800">Add New Sent Quantity Entry</div>
+            <Field label="Quantity *" className="sm:col-span-3">
+              <input required type="number" min="0.01" step="any" className={`${inputCls} font-mono`} value={qty} onChange={(e) => setQty(e.target.value)} placeholder="100" />
+            </Field>
+            <Field label="Unit *" className="sm:col-span-3">
+              <select className={inputCls} value={unit} onChange={(e) => setUnit(e.target.value)}>
+                {UNIT_PRESETS.map((u) => <option key={u} value={u}>{u}</option>)}
+                <option value="__custom__">Custom…</option>
+              </select>
+            </Field>
+            {unit === '__custom__' && (
+              <Field label="Custom Unit" className="sm:col-span-3">
+                <input className={inputCls} value={customUnit} onChange={(e) => setCustomUnit(e.target.value)} placeholder="e.g. panels" />
+              </Field>
+            )}
+            <Field label="Dispatch Date *" className={unit === '__custom__' ? 'sm:col-span-3' : 'sm:col-span-6'}>
+              <input required type="date" className={inputCls} value={sentDate} onChange={(e) => setSentDate(e.target.value)} />
+            </Field>
+            <Field label="Entry Remarks (optional)" className="sm:col-span-9">
+              <input className={inputCls} value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Lot info, courier, packaging note…" />
+            </Field>
+            <div className="flex items-end sm:col-span-3">
+              <button type="submit" disabled={saving} className={`${btnPrimary} w-full justify-center`}>
+                {saving ? <Loader2 size={14} className="animate-spin" /> : <PackagePlus size={14} />} Add Entry
+              </button>
+            </div>
+          </form>
+        )}
+
+        <div className="space-y-2">
+          <h3 className="text-[12px] font-bold uppercase tracking-wider text-slate-600">Stored Database Entries ({entries.length})</h3>
+          {entries.length ? (
+            <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+              {entries.map((entry) => {
+                const isEd = editingId === entry.id
+                return (
+                  <div key={entry.id} className="rounded-xl border border-slate-200 bg-white p-3 text-[12px]">
+                    {isEd ? (
+                      <div className="grid gap-2 sm:grid-cols-12">
+                        <input type="number" step="any" min="0.01" className="inp !h-8 font-mono sm:col-span-2" value={editForm.quantity} onChange={(e) => setEditForm({ ...editForm, quantity: e.target.value })} />
+                        <input className="inp !h-8 sm:col-span-2" value={editForm.unit} onChange={(e) => setEditForm({ ...editForm, unit: e.target.value })} />
+                        <input type="date" className="inp !h-8 sm:col-span-3" value={editForm.sent_date} onChange={(e) => setEditForm({ ...editForm, sent_date: e.target.value })} />
+                        <input className="inp !h-8 sm:col-span-3" value={editForm.remarks} onChange={(e) => setEditForm({ ...editForm, remarks: e.target.value })} placeholder="Remarks" />
+                        <div className="flex items-center justify-end gap-1 sm:col-span-2">
+                          <button type="button" className={btnSmall} onClick={() => setEditingId(null)}><X size={12} /></button>
+                          <button type="button" className={btnPrimary} style={{ height: 32 }} onClick={() => saveEdit(entry.id)}><Check size={12} /></button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-mono text-[13px] font-bold text-slate-900">{entry.formatted}</span>
+                          <span className="ml-2 font-mono text-[11px] text-slate-500">({entry.sent_date})</span>
+                          {entry.remarks && <div className="mt-0.5 text-[11.5px] text-slate-600">{entry.remarks}</div>}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <RemarksButton label="Remarks" count={entry.remarks ? 1 : 0} onClick={() => onOpenEntryRemarks(entry)} />
+                          {canEdit && (
+                            <>
+                              <button
+                                type="button"
+                                className={btnSmall}
+                                onClick={() => {
+                                  setEditingId(entry.id)
+                                  setEditForm({
+                                    quantity: String(entry.quantity),
+                                    unit: entry.unit,
+                                    sent_date: entry.sent_date,
+                                    remarks: entry.remarks || '',
+                                  })
+                                }}
+                              >
+                                <Pencil size={11} /> Edit
+                              </button>
+                              <button
+                                type="button"
+                                className={`${btnSmall} hover:!border-rose-300 hover:!bg-rose-50 hover:!text-rose-700`}
+                                onClick={() => deleteEntry(entry.id)}
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <p className="text-[12px] text-slate-500">No structured Sent PCS entries yet. Add your first dispatch entry above.</p>
+          )}
+        </div>
+
+        <div className="flex justify-end border-t border-slate-100 pt-3">
+          <button type="button" className={btnGhost} onClick={onClose}>Done</button>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
 function SortableTh({ label, field, sortBy, sortDir, onSort, className = '' }) {
   const active = sortBy === field
   return (
@@ -1238,7 +1548,22 @@ function SortableTh({ label, field, sortBy, sortDir, onSort, className = '' }) {
   )
 }
 
-function MonthlyRowTr({ index, row, selected, onToggleSelect, customCols, canEdit, onPatch, onAutoFillModel, onOpenModel, onAiPick, onDelete }) {
+function MonthlyRowTr({
+  index,
+  row,
+  columns,
+  remarkCount,
+  selected,
+  onToggleSelect,
+  canEdit,
+  onPatch,
+  onAutoFillModel,
+  onOpenModel,
+  onAiPick,
+  onOpenSentPcs,
+  onOpenRemarks,
+  onDelete,
+}) {
   const [draft, setDraft] = useState(row)
   useEffect(() => {
     setDraft(row)
@@ -1254,19 +1579,26 @@ function MonthlyRowTr({ index, row, selected, onToggleSelect, customCols, canEdi
     onPatch({ extra_cols: { [key]: value } })
   }
 
-  return (
-    <tr>
-      <td className="sticky left-0 z-10 bg-white">
-        {canEdit && (
-          <input type="checkbox" checked={selected} onChange={onToggleSelect} aria-label={`Select row ${index}`} />
-        )}
-      </td>
-      <td className="font-mono text-[11px] text-slate-400">{index}</td>
-      <td>
+  const renderCell = (col) => {
+    const key = col.key
+    const ctype = col.type || 'text'
+
+    if (key === 'image_url' || ctype === 'image') {
+      return draft.image_url ? (
+        <button type="button" onClick={onOpenModel} className="block h-11 w-12 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 p-0.5 hover:border-orange-400">
+          <img src={draft.image_url} alt={draft.model_no} loading="lazy" decoding="async" className="h-full w-full object-contain" />
+        </button>
+      ) : (
+        <div className="flex h-11 w-12 items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50 text-[10px] text-slate-400">—</div>
+      )
+    }
+
+    if (key === 'model_no') {
+      return (
         <div className="flex items-center gap-1">
           <input
             disabled={!canEdit}
-            className="inp !h-8 min-w-[110px] font-mono !text-[11.5px]"
+            className="inp !h-8 min-w-[105px] font-mono !text-[11.5px]"
             value={draft.model_no || ''}
             onChange={(e) => setDraft({ ...draft, model_no: e.target.value })}
             onBlur={() => {
@@ -1286,155 +1618,135 @@ function MonthlyRowTr({ index, row, selected, onToggleSelect, customCols, canEdi
             </button>
           )}
         </div>
-      </td>
-      <td>
-        {draft.image_url ? (
-          <button type="button" onClick={onOpenModel} className="block h-11 w-12 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 p-0.5 hover:border-orange-400">
-            <img src={draft.image_url} alt={draft.model_no} loading="lazy" decoding="async" className="h-full w-full object-contain" />
+      )
+    }
+
+    if (key === 'sent_pieces' || ctype === 'sent_pcs') {
+      const seList = row.sent_entries || []
+      const hasLegacy = !seList.length && Boolean(row.sent_pieces)
+      return (
+        <div className="space-y-1">
+          {seList.length > 0 ? (
+            <div className="space-y-0.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-[11px] leading-snug text-slate-900">
+              {seList.map((se) => (
+                <div key={se.id} className="whitespace-nowrap">{se.formatted}</div>
+              ))}
+            </div>
+          ) : hasLegacy ? (
+            <div className="whitespace-pre-line rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-[11px] text-slate-700">
+              {row.sent_pieces}
+            </div>
+          ) : null}
+          <button
+            type="button"
+            onClick={onOpenSentPcs}
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-orange-200 bg-orange-50 px-2 text-[10.5px] font-semibold text-orange-700 hover:bg-orange-100"
+          >
+            <PackagePlus size={11} />
+            {seList.length > 0 ? `Manage (${seList.length})` : 'Add Sent PCS'}
           </button>
-        ) : (
-          <div className="flex h-11 w-12 items-center justify-center rounded-lg border border-dashed border-slate-200 bg-slate-50 text-[10px] text-slate-400">—</div>
-        )}
-      </td>
-      <td>
-        <input
-          disabled={!canEdit}
-          className="inp !h-8 !text-[12px]"
-          value={draft.quantity || ''}
-          onChange={(e) => setDraft({ ...draft, quantity: e.target.value })}
-          onBlur={() => commit('quantity', draft.quantity)}
-          placeholder="Qty"
-        />
-      </td>
-      <td>
-        <input
-          type="date"
-          disabled={!canEdit}
-          className="inp !h-8 !text-[11.5px]"
-          value={draft.order_date || ''}
-          onChange={(e) => {
-            setDraft({ ...draft, order_date: e.target.value })
-            onPatch({ order_date: e.target.value })
-          }}
-        />
-      </td>
-      <td>
-        <input
-          type="date"
-          disabled={!canEdit}
-          className="inp !h-8 !text-[11.5px]"
-          value={draft.material_dispatch_date || ''}
-          onChange={(e) => {
-            setDraft({ ...draft, material_dispatch_date: e.target.value })
-            onPatch({ material_dispatch_date: e.target.value })
-          }}
-        />
-      </td>
-      <td>
-        <input
-          disabled={!canEdit}
-          className="inp !h-8 !text-[12px]"
-          value={draft.received_designs || ''}
-          onChange={(e) => setDraft({ ...draft, received_designs: e.target.value })}
-          onBlur={() => commit('received_designs', draft.received_designs)}
-          placeholder="Designs"
-        />
-      </td>
-      <td>
-        <input
-          disabled={!canEdit}
-          className="inp !h-8 !text-[12px]"
-          value={draft.sent_pieces || ''}
-          onChange={(e) => setDraft({ ...draft, sent_pieces: e.target.value })}
-          onBlur={() => commit('sent_pieces', draft.sent_pieces)}
-          placeholder="e.g. 20 pcs / 2026-12-14"
-        />
-      </td>
-      <td>
+        </div>
+      )
+    }
+
+    if (key === 'remarks' || ctype === 'remarks') {
+      return (
         <div className="flex items-center gap-1">
           <input
-            type="date"
             disabled={!canEdit}
-            className="inp !h-8 flex-1 !text-[11.5px]"
-            value={draft.delivery_date || ''}
-            onChange={(e) => {
-              setDraft({ ...draft, delivery_date: e.target.value })
-              onPatch({ delivery_date: e.target.value })
-            }}
+            className="inp !h-8 min-w-[130px] flex-1 !text-[12px]"
+            value={draft.remarks || ''}
+            onChange={(e) => setDraft({ ...draft, remarks: e.target.value })}
+            onBlur={() => commit('remarks', draft.remarks)}
+            placeholder="Remarks"
           />
-          <select
-            disabled={!canEdit}
-            className="inp !h-8 !w-[86px] !px-1.5 !text-[11px]"
-            value={draft.delivery_status || 'Estimated'}
-            onChange={(e) => {
-              setDraft({ ...draft, delivery_status: e.target.value })
-              onPatch({ delivery_status: e.target.value })
-            }}
-          >
-            <option value="Estimated">Est</option>
-            <option value="Confirmed">Conf</option>
-          </select>
+          <RemarksButton count={remarkCount} onClick={onOpenRemarks} />
         </div>
-      </td>
-      <td>
-        <input
+      )
+    }
+
+    if (key === 'delivery_status') {
+      return (
+        <select
           disabled={!canEdit}
-          className="inp !h-8 !text-[12px]"
-          value={draft.factory_pax || ''}
-          onChange={(e) => setDraft({ ...draft, factory_pax: e.target.value })}
-          onBlur={() => commit('factory_pax', draft.factory_pax)}
-          placeholder="Factory / Karigar"
-        />
-      </td>
-      <td>
+          className="inp !h-8 !text-[11.5px]"
+          value={draft.delivery_status || 'Estimated'}
+          onChange={(e) => {
+            setDraft({ ...draft, delivery_status: e.target.value })
+            onPatch({ delivery_status: e.target.value })
+          }}
+        >
+          <option value="Estimated">Estimated</option>
+          <option value="Confirmed">Confirmed</option>
+        </select>
+      )
+    }
+
+    if (col.is_standard) {
+      const inputType = ctype === 'date' ? 'date' : (ctype === 'number' || ctype === 'currency') ? 'number' : 'text'
+      return (
         <input
+          type={inputType}
           disabled={!canEdit}
-          className="inp !h-8 !text-[12px]"
-          value={draft.costing_by || ''}
-          onChange={(e) => setDraft({ ...draft, costing_by: e.target.value })}
-          onBlur={() => commit('costing_by', draft.costing_by)}
-          placeholder="Costing by"
+          className={`inp !h-8 !text-[11.5px] ${inputType === 'number' ? 'font-mono' : ''}`}
+          value={draft[key] ?? ''}
+          onChange={(e) => {
+            setDraft({ ...draft, [key]: e.target.value })
+            if (inputType === 'date') onPatch({ [key]: e.target.value })
+          }}
+          onBlur={() => {
+            if (inputType !== 'date') commit(key, draft[key] ?? '')
+          }}
+          placeholder={col.label}
         />
-      </td>
-      <td>
-        <input
+      )
+    }
+
+    // Custom / dynamic column
+    const val = draft.extra_cols?.[key] ?? ''
+    if (ctype === 'multiline') {
+      return (
+        <textarea
+          rows={1}
           disabled={!canEdit}
-          className="inp !h-8 !text-[12px]"
-          value={draft.remarks || ''}
-          onChange={(e) => setDraft({ ...draft, remarks: e.target.value })}
-          onBlur={() => commit('remarks', draft.remarks)}
-          placeholder="Remarks"
+          className="inp !min-h-[32px] !py-1 !text-[12px]"
+          value={val}
+          onChange={(e) => setDraft({ ...draft, extra_cols: { ...(draft.extra_cols || {}), [key]: e.target.value } })}
+          onBlur={() => commitExtra(key, draft.extra_cols?.[key] ?? '')}
+          placeholder={col.label}
         />
+      )
+    }
+    const inputType = ctype === 'date' ? 'date' : (ctype === 'number' || ctype === 'currency') ? 'number' : 'text'
+    return (
+      <input
+        type={inputType}
+        step={inputType === 'number' ? 'any' : undefined}
+        disabled={!canEdit}
+        className={`inp !h-8 !text-[12px] ${inputType === 'number' ? 'font-mono' : ''}`}
+        value={val}
+        onChange={(e) => setDraft({ ...draft, extra_cols: { ...(draft.extra_cols || {}), [key]: e.target.value } })}
+        onBlur={() => commitExtra(key, draft.extra_cols?.[key] ?? '')}
+        placeholder={col.label}
+      />
+    )
+  }
+
+  return (
+    <tr>
+      <td className="sticky left-0 z-10 bg-white">
+        {canEdit && <input type="checkbox" checked={selected} onChange={onToggleSelect} aria-label={`Select row ${index}`} />}
       </td>
-      {customCols.map((c) => {
-        const val = draft.extra_cols?.[c.key] ?? ''
-        const inputType = c.type === 'date' ? 'date' : (c.type === 'number' || c.type === 'currency') ? 'number' : 'text'
-        return (
-          <td key={c.key}>
-            <input
-              type={inputType}
-              step={inputType === 'number' ? 'any' : undefined}
-              disabled={!canEdit}
-              className={`inp !h-8 !text-[12px] ${inputType === 'number' ? 'font-mono' : ''}`}
-              value={val}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  extra_cols: { ...(draft.extra_cols || {}), [c.key]: e.target.value },
-                })
-              }
-              onBlur={() => commitExtra(c.key, draft.extra_cols?.[c.key] ?? '')}
-              placeholder={c.label}
-            />
-          </td>
-        )
-      })}
+      <td className="font-mono text-[11px] text-slate-400">{index}</td>
+      {columns.map((col) => (
+        <td key={col.key} className="align-top">{renderCell(col)}</td>
+      ))}
       {canEdit && (
-        <td className="!text-right">
+        <td className="align-top !text-right">
           <button
             type="button"
             onClick={onDelete}
-            title="Delete row"
+            title="Move row to Recycle Bin"
             className="flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-slate-400 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
           >
             <Trash2 size={13} />

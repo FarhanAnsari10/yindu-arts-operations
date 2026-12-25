@@ -230,6 +230,7 @@ export function normalizeApiModel(m) {
     material: m.material || '',
     cost: Number(m.cost || 0),
     description: m.description || '',
+    remarks: m.remarks || '',
     aiMetadata: m.ai_metadata && typeof m.ai_metadata === 'object' ? m.ai_metadata : {},
     photos: fulls.length ? fulls : thumbs.length ? thumbs : ['/yindu-arts-logo.png'],
     fullPhotos: fulls.length ? fulls : thumbs.length ? thumbs : ['/yindu-arts-logo.png'],
@@ -300,6 +301,7 @@ export async function apiCreateModel(fields, files = [], dinov2Vecs = []) {
   fd.append('material', fields.material || '')
   fd.append('cost', String(Number(fields.cost || 0)))
   fd.append('description', fields.description || '')
+  fd.append('remarks', fields.remarks || '')
   if (fields.modelDate) fd.append('model_date', fields.modelDate)
   if (fields.backgroundEmbed != null) fd.append('background_embed', String(Boolean(fields.backgroundEmbed)))
   if (fields.aiMetadataJson) fd.append('ai_metadata_json', fields.aiMetadataJson)
@@ -319,6 +321,11 @@ export async function apiDownloadModelsExcel({
   q = '',
   category = '',
   maker = '',
+  dateField = '',
+  from = '',
+  to = '',
+  year = '',
+  month = '',
   includeImages = true,
   filename = 'yindu-model-catalogue.xlsx',
 } = {}) {
@@ -326,6 +333,11 @@ export async function apiDownloadModelsExcel({
   if (q) params.set('q', q)
   if (category) params.set('category', category)
   if (maker) params.set('maker', maker)
+  if (dateField) params.set('date_field', dateField)
+  if (from) params.set('from', from)
+  if (to) params.set('to', to)
+  if (year) params.set('year', String(year))
+  if (month) params.set('month', String(month))
   params.set('include_images', String(Boolean(includeImages)))
   const qs = params.toString()
   const res = await fetch(`${API_BASE}/api/models/export${qs ? `?${qs}` : ''}`, {
@@ -458,6 +470,7 @@ export function normalizeApiExcelRecord(r) {
     status: r.status || '',
     orderDate: r.order_date || null,
     dispatchDate: r.dispatch_date || null,
+    remarks: r.remarks || '',
     dates: r.dates && typeof r.dates === 'object' ? r.dates : {},
     raw: r.payload && typeof r.payload === 'object' ? r.payload : {},
     createdAt: r.created_at || '',
@@ -533,6 +546,36 @@ export async function apiDeleteExcelBatch(batchId) {
 
 export async function apiDeleteExcelRecord(recordId) {
   return request(`/api/excel/records/${encodeURIComponent(recordId)}`, { method: 'DELETE' })
+}
+
+export async function apiUpdateExcelRecord(recordId, payload) {
+  return request(`/api/excel/records/${encodeURIComponent(recordId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiDownloadSimilarityExcel(items, filename = 'yindu-similarity-results.xlsx') {
+  const res = await fetch(`${API_BASE}/api/excel/export-similarity`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ items }),
+  })
+  if (!res.ok) {
+    const text = await res.text()
+    throw new Error(text || `Export failed (${res.status})`)
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
 }
 
 async function downloadAuthenticatedFile(path, fallbackFilename) {
@@ -935,6 +978,7 @@ export async function apiFetchMonthlySheetRows(sheetId, params = {}) {
   const qs = buildQuery({
     q: params.q,
     model_no: params.modelNo,
+    day: params.day,
     date_field: params.dateField,
     from: params.from,
     to: params.to,
@@ -985,11 +1029,57 @@ export async function apiImportMonthlySheet(sheetId, file) {
   return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/import`, { method: 'POST', body: fd })
 }
 
-export async function apiDownloadMonthlySheetExport(sheetId, filename = 'monthly-order-status.xlsx', includeImages = true, includeDaily = true) {
+export async function apiDownloadMonthlySheetExport(sheetId, filename = 'monthly-order-status.xlsx', includeImages = true) {
   return downloadAuthenticatedFile(
-    `/api/monthly-sheets/${encodeURIComponent(sheetId)}/export?include_images=${includeImages ? 'true' : 'false'}&include_daily=${includeDaily ? 'true' : 'false'}`,
+    `/api/monthly-sheets/${encodeURIComponent(sheetId)}/export?include_images=${includeImages ? 'true' : 'false'}`,
     filename,
   )
+}
+
+export async function apiEnsureYearFolders(year) {
+  return request('/api/monthly-sheets/ensure-year', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ year: Number(year) }),
+  })
+}
+
+export async function apiDeleteMonthlyColumn(sheetId, colKey) {
+  return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/columns/${encodeURIComponent(colKey)}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function apiFetchSentEntries(sheetId, rowId) {
+  return request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/rows/${encodeURIComponent(rowId)}/sent-entries`)
+}
+
+export async function apiCreateSentEntry(sheetId, rowId, payload) {
+  const res = await request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/rows/${encodeURIComponent(rowId)}/sent-entries`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (res?.row?.image_url) res.row.image_url = resolveMediaUrl(res.row.image_url)
+  return res
+}
+
+export async function apiUpdateSentEntry(sheetId, rowId, entryId, payload) {
+  const res = await request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/rows/${encodeURIComponent(rowId)}/sent-entries/${encodeURIComponent(entryId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (res?.row?.image_url) res.row.image_url = resolveMediaUrl(res.row.image_url)
+  return res
+}
+
+export async function apiDeleteSentEntry(sheetId, rowId, entryId) {
+  const res = await request(`/api/monthly-sheets/${encodeURIComponent(sheetId)}/rows/${encodeURIComponent(rowId)}/sent-entries/${encodeURIComponent(entryId)}`, {
+    method: 'DELETE',
+  })
+  if (res?.row?.image_url) res.row.image_url = resolveMediaUrl(res.row.image_url)
+  return res
 }
 
 export async function apiFetchMonthlyTree(year = '') {
@@ -1341,4 +1431,183 @@ export async function apiUpdateCostingPaperMeta(paperId, payload) {
 
 export async function apiDeleteCostingPaper(paperId) {
   return request(`/api/costing-papers/${encodeURIComponent(paperId)}`, { method: 'DELETE' })
+}
+
+// ---------------------------------------------------------------------------
+// Image-Embedded Excel Export Downloads
+// ---------------------------------------------------------------------------
+
+export async function apiDownloadSamplesExport(params = {}, filename = 'yindu-sample-dispatched.xlsx') {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    factory_name: params.factoryName,
+    from: params.from,
+    to: params.to,
+    include_images: params.includeImages === false ? 'false' : 'true',
+  })
+  return downloadAuthenticatedFile(`/api/sample-dispatches/export${qs}`, filename)
+}
+
+export async function apiDownloadPricingExport(params = {}, filename = 'yindu-pricing-management.xlsx') {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    factory_name: params.factoryName,
+    work_type: params.workType,
+    unit: params.unit && params.unit !== 'All' ? params.unit : undefined,
+    from: params.from,
+    to: params.to,
+    include_images: params.includeImages === false ? 'false' : 'true',
+  })
+  return downloadAuthenticatedFile(`/api/pricing/export${qs}`, filename)
+}
+
+export async function apiDownloadOrdersExport(params = {}, filename = 'yindu-orders.xlsx') {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    status: params.status && params.status !== 'All' ? params.status : undefined,
+    include_images: params.includeImages === false ? 'false' : 'true',
+  })
+  return downloadAuthenticatedFile(`/api/orders/export${qs}`, filename)
+}
+
+export async function apiDownloadDispatchesExport(params = {}, filename = 'yindu-dispatches.xlsx') {
+  const qs = buildQuery({
+    order_code: params.orderCode && params.orderCode !== 'All' ? params.orderCode : undefined,
+    include_images: params.includeImages === false ? 'false' : 'true',
+  })
+  return downloadAuthenticatedFile(`/api/dispatches/export${qs}`, filename)
+}
+
+export async function apiDownloadOrderTracingExport(params = {}, filename = 'yindu-order-tracing.xlsx') {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    order_code: params.orderCode,
+    factory_name: params.factoryName,
+    customer: params.customer,
+    employee: params.employee,
+    status: params.status && params.status !== 'All' ? params.status : undefined,
+    from: params.from,
+    to: params.to,
+    include_images: params.includeImages === false ? 'false' : 'true',
+  })
+  return downloadAuthenticatedFile(`/api/order-tracing/export${qs}`, filename)
+}
+
+export async function apiDownloadCostingsExport(params = {}, filename = 'yindu-costing-history.xlsx') {
+  const qs = buildQuery({
+    q: params.q,
+    model_no: params.modelNo,
+    status: params.status && params.status !== 'All' ? params.status : undefined,
+    method: params.method && params.method !== 'All' ? params.method : undefined,
+    from: params.from,
+    to: params.to,
+    include_images: params.includeImages === false ? 'false' : 'true',
+  })
+  return downloadAuthenticatedFile(`/api/costings/export${qs}`, filename)
+}
+
+export async function apiDownloadAllocationsExport(filename = 'yindu-allocations.xlsx') {
+  return downloadAuthenticatedFile('/api/allocations/export', filename)
+}
+
+// ---------------------------------------------------------------------------
+// Recently Deleted / Recycle Bin API
+// ---------------------------------------------------------------------------
+
+export async function apiFetchRecycleBin(params = {}) {
+  const qs = buildQuery({
+    q: params.q,
+    section: params.section,
+    item_type: params.itemType,
+    year: params.year,
+    month: params.month,
+    status: params.status || 'deleted',
+    limit: params.limit || 200,
+    offset: params.offset || 0,
+  })
+  const res = await request(`/api/recycle-bin${qs}`)
+  return {
+    ...res,
+    items: (res.items || []).map((it) => ({
+      ...it,
+      image_preview_url: it.image_preview_url ? resolveMediaUrl(it.image_preview_url) : '',
+    })),
+  }
+}
+
+export async function apiRestoreRecycleBinItem(id) {
+  return request(`/api/recycle-bin/${encodeURIComponent(id)}/restore`, { method: 'POST' })
+}
+
+export async function apiRestoreAllRecycleBin(ids = null) {
+  return request('/api/recycle-bin/restore-all', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(ids && ids.length ? { ids } : {}),
+  })
+}
+
+export async function apiDeletePermanentRecycleBinItem(id) {
+  return request(`/api/recycle-bin/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function apiBulkDeletePermanentRecycleBin(ids) {
+  return request('/api/recycle-bin/bulk-delete-permanent', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids }),
+  })
+}
+
+export async function apiEmptyRecycleBin() {
+  return request('/api/recycle-bin/empty?confirm=true', { method: 'DELETE' })
+}
+
+// ---------------------------------------------------------------------------
+// Historical Remarks API
+// ---------------------------------------------------------------------------
+
+export async function apiFetchRemarks(params = {}) {
+  const qs = buildQuery({
+    entity_type: params.entityType,
+    entity_id: params.entityId,
+    remark_type: params.remarkType,
+    q: params.q,
+    limit: params.limit || 200,
+    offset: params.offset || 0,
+  })
+  return request(`/api/remarks${qs}`)
+}
+
+export async function apiFetchRemarksBatch(entityType, entityIds) {
+  if (!entityIds || !entityIds.length) return { counts: {}, latest: {} }
+  const qs = buildQuery({
+    entity_type: entityType,
+    entity_ids: entityIds.join(','),
+  })
+  return request(`/api/remarks/batch${qs}`)
+}
+
+export async function apiCreateRemark(payload) {
+  return request('/api/remarks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiUpdateRemark(id, payload) {
+  return request(`/api/remarks/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function apiDeleteRemark(id) {
+  return request(`/api/remarks/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }

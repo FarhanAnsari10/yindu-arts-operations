@@ -70,6 +70,7 @@ class Model(Base):
     material = Column(Text, default="")
     cost = Column(Float, default=0)
     description = Column(Text, default="")
+    remarks = Column(Text, default="")
     ai_metadata_json = Column(Text, default="")
     qr_id = Column(Text, unique=True, nullable=False, index=True)
     model_date = Column(Text, default="", index=True)  # ISO YYYY-MM-DD (editable creation/design date)
@@ -113,6 +114,7 @@ class ExcelRecord(Base):
     order_date = Column(Text, default="", index=True)     # ISO YYYY-MM-DD when recognisable
     dispatch_date = Column(Text, default="", index=True)  # ISO YYYY-MM-DD when recognisable
     dates_json = Column(Text, default="{}")               # JSON {col_name: ISO YYYY-MM-DD}
+    remarks = Column(Text, default="")
     payload_json = Column(Text, nullable=False)           # raw row, preserved verbatim
     created_at = Column(DateTime(timezone=True), default=_utcnow)
 
@@ -217,6 +219,7 @@ class Order(Base):
     assigned_employee = Column(Text, default="", index=True)
     status = Column(Text, default="Order Placed", nullable=False, index=True)
     notes = Column(Text, default="")
+    remarks = Column(Text, default="")
     version = Column(Integer, default=1, nullable=False)
     created_by_uid = Column(Text, default="")
     created_by_name = Column(Text, default="")
@@ -456,6 +459,7 @@ class MaterialItem(Base):
     reorder_level = Column(Float, default=0.0, nullable=False)
     unit_cost = Column(Float, default=0.0, nullable=False)
     notes = Column(Text, default="")
+    remarks = Column(Text, default="")
     created_at = Column(DateTime(timezone=True), default=_utcnow)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
@@ -484,6 +488,7 @@ class MaterialAllocation(Base):
     unit = Column(Text, default="pcs", nullable=False)
     qty_label = Column(Text, default="")
     note = Column(Text, default="")
+    remarks = Column(Text, default="")
     status = Column(Text, default="Pending", nullable=False, index=True)  # Pending | Approved | Rejected
     requested_by_uid = Column(Text, default="", index=True)
     requested_by_name = Column(Text, default="")
@@ -523,9 +528,14 @@ class MonthlyOrderSheet(Base):
     record_date = Column(Text, default="", index=True)  # YYYY-MM-DD for daily records
     title = Column(Text, nullable=False)
     custom_columns_json = Column(Text, default="[]", nullable=False)
+    columns_config_json = Column(Text, default="", nullable=False)
     notes = Column(Text, default="")
     version = Column(Integer, default=1, nullable=False)
     is_archived = Column(Boolean, default=False, nullable=False)
+    is_deleted = Column(Boolean, default=False, nullable=False, index=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_by_uid = Column(Text, default="")
+    deleted_by_name = Column(Text, default="")
     created_by_uid = Column(Text, default="")
     created_by_name = Column(Text, default="")
     created_at = Column(DateTime(timezone=True), default=_utcnow)
@@ -537,6 +547,7 @@ class MonthlyOrderRow(Base):
     id = Column(Integer, primary_key=True)
     sheet_id = Column(Integer, ForeignKey("monthly_order_sheets.id", ondelete="CASCADE"), nullable=False, index=True)
     row_order = Column(Integer, default=0, nullable=False, index=True)
+    entry_date = Column(Text, default="", index=True)  # Actual date YYYY-MM-DD inside its monthly folder
     model_id = Column(Integer, ForeignKey("models.id", ondelete="SET NULL"), nullable=True, index=True)
     model_no = Column(Text, default="", index=True)
     image_url = Column(Text, default="")
@@ -554,9 +565,81 @@ class MonthlyOrderRow(Base):
     remarks = Column(Text, default="")
     extra_cols_json = Column(Text, default="{}", nullable=False)
     version = Column(Integer, default=1, nullable=False)
+    is_deleted = Column(Boolean, default=False, nullable=False, index=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_by_uid = Column(Text, default="")
+    deleted_by_name = Column(Text, default="")
     updated_by_name = Column(Text, default="")
     created_at = Column(DateTime(timezone=True), default=_utcnow)
     updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class MonthlyRowSentEntry(Base):
+    __tablename__ = "monthly_row_sent_entries"
+    id = Column(Integer, primary_key=True)
+    row_id = Column(Integer, ForeignKey("monthly_order_rows.id", ondelete="CASCADE"), nullable=False, index=True)
+    sheet_id = Column(Integer, ForeignKey("monthly_order_sheets.id", ondelete="CASCADE"), nullable=False, index=True)
+    quantity = Column(Float, default=0.0, nullable=False)
+    unit = Column(Text, default="pcs", nullable=False)
+    sent_date = Column(Text, default="", index=True)  # ISO YYYY-MM-DD
+    remarks = Column(Text, default="")
+    sort_order = Column(Integer, default=0, nullable=False)
+    is_deleted = Column(Boolean, default=False, nullable=False, index=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_by_uid = Column(Text, default="")
+    deleted_by_name = Column(Text, default="")
+    created_by_uid = Column(Text, default="")
+    created_by_name = Column(Text, default="")
+    updated_by_name = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=_utcnow)
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class RecycleBinItem(Base):
+    __tablename__ = "recycle_bin_items"
+    id = Column(Integer, primary_key=True)
+    item_type = Column(Text, nullable=False, index=True)
+    original_id = Column(Text, default="", index=True)
+    item_name = Column(Text, nullable=False)
+    section = Column(Text, default="Excel Manager", nullable=False, index=True)
+    original_year = Column(Integer, nullable=True, index=True)
+    original_month = Column(Integer, nullable=True, index=True)
+    original_parent_id = Column(Integer, nullable=True, index=True)
+    original_location = Column(Text, default="")
+    image_preview_url = Column(Text, default="")
+    snapshot_json = Column(Text, default="{}", nullable=False)
+    asset_refs_json = Column(Text, default="[]", nullable=False)
+    status = Column(Text, default="deleted", nullable=False, index=True)  # deleted | restored | purged
+    deleted_by_uid = Column(Text, default="")
+    deleted_by_name = Column(Text, default="")
+    deleted_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    restored_by_uid = Column(Text, default="")
+    restored_by_name = Column(Text, default="")
+    restored_at = Column(DateTime(timezone=True), nullable=True)
+    purged_by_uid = Column(Text, default="")
+    purged_by_name = Column(Text, default="")
+    purged_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class RecordRemark(Base):
+    __tablename__ = "record_remarks"
+    id = Column(Integer, primary_key=True)
+    entity_type = Column(Text, nullable=False, index=True)
+    entity_id = Column(Text, nullable=False, index=True)
+    entity_label = Column(Text, default="")
+    remark_type = Column(Text, default="general", nullable=False, index=True)
+    text = Column(Text, nullable=False)
+    edit_history_json = Column(Text, default="[]", nullable=False)
+    created_by_uid = Column(Text, default="")
+    created_by_name = Column(Text, default="", index=True)
+    created_at = Column(DateTime(timezone=True), default=_utcnow, index=True)
+    updated_by_uid = Column(Text, default="")
+    updated_by_name = Column(Text, default="")
+    updated_at = Column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+    is_deleted = Column(Boolean, default=False, nullable=False, index=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_by_name = Column(Text, default="")
 
 
 def _pg_existing_columns(conn) -> dict[str, set[str]]:
@@ -650,8 +733,13 @@ def init_db():
         pg_col_migrations: list[tuple[str, str, str]] = [
             ("models", "ai_metadata_json", "TEXT DEFAULT ''"),
             ("models", "model_date", "TEXT DEFAULT ''"),
+            ("models", "remarks", "TEXT DEFAULT ''"),
             ("models", "version", "INTEGER DEFAULT 1"),
             ("models", "updated_at", "TIMESTAMPTZ DEFAULT NOW()"),
+            ("materials", "remarks", "TEXT DEFAULT ''"),
+            ("material_allocations", "remarks", "TEXT DEFAULT ''"),
+            ("excel_records", "remarks", "TEXT DEFAULT ''"),
+            ("orders", "remarks", "TEXT DEFAULT ''"),
             ("photos", "sort_order", "INTEGER DEFAULT 0"),
             ("photos", "cloudinary_public_id", "TEXT DEFAULT ''"),
             ("photos", "image_sha256", "TEXT DEFAULT ''"),
@@ -667,9 +755,19 @@ def init_db():
             ("monthly_order_sheets", "record_type", "TEXT DEFAULT 'monthly'"),
             ("monthly_order_sheets", "day", "INTEGER"),
             ("monthly_order_sheets", "record_date", "TEXT DEFAULT ''"),
+            ("monthly_order_sheets", "columns_config_json", "TEXT DEFAULT ''"),
             ("monthly_order_sheets", "version", "INTEGER DEFAULT 1"),
             ("monthly_order_sheets", "is_archived", "BOOLEAN DEFAULT FALSE"),
+            ("monthly_order_sheets", "is_deleted", "BOOLEAN DEFAULT FALSE"),
+            ("monthly_order_sheets", "deleted_at", "TIMESTAMPTZ"),
+            ("monthly_order_sheets", "deleted_by_uid", "TEXT DEFAULT ''"),
+            ("monthly_order_sheets", "deleted_by_name", "TEXT DEFAULT ''"),
+            ("monthly_order_rows", "entry_date", "TEXT DEFAULT ''"),
             ("monthly_order_rows", "version", "INTEGER DEFAULT 1"),
+            ("monthly_order_rows", "is_deleted", "BOOLEAN DEFAULT FALSE"),
+            ("monthly_order_rows", "deleted_at", "TIMESTAMPTZ"),
+            ("monthly_order_rows", "deleted_by_uid", "TEXT DEFAULT ''"),
+            ("monthly_order_rows", "deleted_by_name", "TEXT DEFAULT ''"),
             ("orders", "unit", "TEXT DEFAULT 'pcs'"),
             ("orders", "factory_name", "TEXT DEFAULT ''"),
             ("orders", "order_rate", "DOUBLE PRECISION DEFAULT 0"),
@@ -698,6 +796,9 @@ def init_db():
             ("ix_monthly_sheets_record_type", "CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_type ON monthly_order_sheets (record_type)"),
             ("ix_monthly_sheets_record_date", "CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_date ON monthly_order_sheets (record_date)"),
             ("ix_monthly_sheets_day", "CREATE INDEX IF NOT EXISTS ix_monthly_sheets_day ON monthly_order_sheets (day)"),
+            ("ix_monthly_sheets_is_deleted", "CREATE INDEX IF NOT EXISTS ix_monthly_sheets_is_deleted ON monthly_order_sheets (is_deleted)"),
+            ("ix_monthly_rows_entry_date", "CREATE INDEX IF NOT EXISTS ix_monthly_rows_entry_date ON monthly_order_rows (entry_date)"),
+            ("ix_monthly_rows_is_deleted", "CREATE INDEX IF NOT EXISTS ix_monthly_rows_is_deleted ON monthly_order_rows (is_deleted)"),
             ("ix_excel_records_batch_id", "CREATE INDEX IF NOT EXISTS ix_excel_records_batch_id ON excel_records (batch_id)"),
             ("ix_excel_records_customer", "CREATE INDEX IF NOT EXISTS ix_excel_records_customer ON excel_records (customer)"),
             ("ix_excel_records_status", "CREATE INDEX IF NOT EXISTS ix_excel_records_status ON excel_records (status)"),
@@ -730,10 +831,18 @@ def init_db():
                 conn.execute(text("ALTER TABLE models ADD COLUMN ai_metadata_json TEXT DEFAULT ''"))
             if "model_date" not in model_cols:
                 conn.execute(text("ALTER TABLE models ADD COLUMN model_date TEXT DEFAULT ''"))
+            if "remarks" not in model_cols:
+                conn.execute(text("ALTER TABLE models ADD COLUMN remarks TEXT DEFAULT ''"))
             if "version" not in model_cols:
                 conn.execute(text("ALTER TABLE models ADD COLUMN version INTEGER DEFAULT 1 NOT NULL"))
             if "updated_at" not in model_cols:
                 conn.execute(text("ALTER TABLE models ADD COLUMN updated_at DATETIME"))
+            mat_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(materials)")).fetchall()}
+            if "remarks" not in mat_cols:
+                conn.execute(text("ALTER TABLE materials ADD COLUMN remarks TEXT DEFAULT ''"))
+            alloc_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(material_allocations)")).fetchall()}
+            if "remarks" not in alloc_cols:
+                conn.execute(text("ALTER TABLE material_allocations ADD COLUMN remarks TEXT DEFAULT ''"))
             cols = {row[1] for row in conn.execute(text("PRAGMA table_info(photos)")).fetchall()}
             if "sort_order" not in cols:
                 conn.execute(text("ALTER TABLE photos ADD COLUMN sort_order INTEGER DEFAULT 0 NOT NULL"))
@@ -765,14 +874,30 @@ def init_db():
                 ("record_type", "TEXT DEFAULT 'monthly' NOT NULL"),
                 ("day", "INTEGER"),
                 ("record_date", "TEXT DEFAULT ''"),
+                ("columns_config_json", "TEXT DEFAULT '' NOT NULL"),
                 ("version", "INTEGER DEFAULT 1 NOT NULL"),
                 ("is_archived", "BOOLEAN DEFAULT 0 NOT NULL"),
+                ("is_deleted", "BOOLEAN DEFAULT 0 NOT NULL"),
+                ("deleted_at", "DATETIME"),
+                ("deleted_by_uid", "TEXT DEFAULT ''"),
+                ("deleted_by_name", "TEXT DEFAULT ''"),
             ):
                 if sname not in sheet_cols:
                     conn.execute(text(f"ALTER TABLE monthly_order_sheets ADD COLUMN {sname} {sdef}"))
             row_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(monthly_order_rows)")).fetchall()}
-            if "version" not in row_cols:
-                conn.execute(text("ALTER TABLE monthly_order_rows ADD COLUMN version INTEGER DEFAULT 1 NOT NULL"))
+            for rname, rdef in (
+                ("entry_date", "TEXT DEFAULT ''"),
+                ("version", "INTEGER DEFAULT 1 NOT NULL"),
+                ("is_deleted", "BOOLEAN DEFAULT 0 NOT NULL"),
+                ("deleted_at", "DATETIME"),
+                ("deleted_by_uid", "TEXT DEFAULT ''"),
+                ("deleted_by_name", "TEXT DEFAULT ''"),
+            ):
+                if rname not in row_cols:
+                    conn.execute(text(f"ALTER TABLE monthly_order_rows ADD COLUMN {rname} {rdef}"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_is_deleted ON monthly_order_sheets (is_deleted)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_rows_entry_date ON monthly_order_rows (entry_date)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_rows_is_deleted ON monthly_order_rows (is_deleted)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_parent ON monthly_order_sheets (parent_sheet_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_type ON monthly_order_sheets (record_type)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_monthly_sheets_record_date ON monthly_order_sheets (record_date)"))
@@ -782,6 +907,8 @@ def init_db():
                 if col_name not in excel_cols:
                     default_val = "'{}'" if col_name == "dates_json" else "''"
                     conn.execute(text(f"ALTER TABLE excel_records ADD COLUMN {col_name} TEXT DEFAULT {default_val}"))
+            if "remarks" not in excel_cols:
+                conn.execute(text("ALTER TABLE excel_records ADD COLUMN remarks TEXT DEFAULT ''"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_batch_id ON excel_records (batch_id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_customer ON excel_records (customer)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_excel_records_status ON excel_records (status)"))
@@ -796,6 +923,7 @@ def init_db():
                 ("order_placed_by", "TEXT DEFAULT ''"),
                 ("assigned_employee", "TEXT DEFAULT ''"),
                 ("status", "TEXT DEFAULT 'Order Placed' NOT NULL"),
+                ("remarks", "TEXT DEFAULT ''"),
                 ("version", "INTEGER DEFAULT 1 NOT NULL"),
             ):
                 if oname not in order_cols:
@@ -807,6 +935,136 @@ def init_db():
     seed_default_users()
     seed_default_materials()
     seed_default_work_categories()
+    consolidate_daily_sheets_to_monthly()
+
+
+def consolidate_daily_sheets_to_monthly():
+    """Migrate any legacy separate daily sheets into their parent Year -> Month folder without losing rows or dates."""
+    import json
+
+    db = SessionLocal()
+    try:
+        daily_sheets = (
+            db.query(MonthlyOrderSheet)
+            .filter(MonthlyOrderSheet.record_type == "daily")
+            .order_by(MonthlyOrderSheet.year.asc(), MonthlyOrderSheet.month.asc(), MonthlyOrderSheet.day.asc())
+            .all()
+        )
+        if not daily_sheets:
+            # Still backfill entry_date for existing monthly rows lacking entry_date
+            rows_missing_date = (
+                db.query(MonthlyOrderRow)
+                .filter((MonthlyOrderRow.entry_date.is_(None)) | (MonthlyOrderRow.entry_date == ""))
+                .all()
+            )
+            changed = False
+            for r in rows_missing_date:
+                fallback = (r.order_date or "").strip() or (r.created_at.date().isoformat() if r.created_at else "")
+                if fallback:
+                    r.entry_date = fallback
+                    changed = True
+            if changed:
+                db.commit()
+            return
+
+        month_names = [
+            "", "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
+        ]
+        for ds in daily_sheets:
+            parent = None
+            if ds.parent_sheet_id:
+                parent = (
+                    db.query(MonthlyOrderSheet)
+                    .filter(
+                        MonthlyOrderSheet.id == ds.parent_sheet_id,
+                        MonthlyOrderSheet.is_deleted.is_(False),
+                    )
+                    .one_or_none()
+                )
+            if parent is None:
+                parent = (
+                    db.query(MonthlyOrderSheet)
+                    .filter(
+                        MonthlyOrderSheet.year == ds.year,
+                        MonthlyOrderSheet.month == ds.month,
+                        MonthlyOrderSheet.record_type == "monthly",
+                        MonthlyOrderSheet.is_deleted.is_(False),
+                    )
+                    .order_by(MonthlyOrderSheet.id.asc())
+                    .first()
+                )
+            if parent is None:
+                m_lbl = month_names[ds.month] if 1 <= ds.month <= 12 else str(ds.month)
+                parent = MonthlyOrderSheet(
+                    parent_sheet_id=None,
+                    record_type="monthly",
+                    year=ds.year,
+                    month=ds.month,
+                    day=None,
+                    record_date="",
+                    title=f"{m_lbl} {ds.year} Order Status",
+                    custom_columns_json=ds.custom_columns_json or "[]",
+                    notes="",
+                    version=1,
+                    created_by_uid=ds.created_by_uid or "",
+                    created_by_name=ds.created_by_name or "",
+                )
+                db.add(parent)
+                db.flush()
+
+            # Merge custom columns from daily sheet into parent monthly sheet
+            try:
+                p_cols = json.loads(parent.custom_columns_json or "[]")
+                if not isinstance(p_cols, list):
+                    p_cols = []
+            except Exception:
+                p_cols = []
+            try:
+                d_cols = json.loads(ds.custom_columns_json or "[]")
+                if not isinstance(d_cols, list):
+                    d_cols = []
+            except Exception:
+                d_cols = []
+            seen_keys = {str(c.get("key") or "") for c in p_cols if isinstance(c, dict)}
+            merged_cols = list(p_cols)
+            for c in d_cols:
+                if isinstance(c, dict) and str(c.get("key") or "") and str(c.get("key") or "") not in seen_keys:
+                    merged_cols.append(c)
+                    seen_keys.add(str(c.get("key") or ""))
+            if len(merged_cols) != len(p_cols):
+                parent.custom_columns_json = json.dumps(merged_cols, ensure_ascii=False)
+
+            # Reassign rows & sent entries to parent monthly folder, preserving actual entry_date
+            default_date = (ds.record_date or "").strip()
+            if not default_date and ds.day:
+                default_date = f"{ds.year:04d}-{ds.month:02d}-{int(ds.day):02d}"
+            rows = db.query(MonthlyOrderRow).filter(MonthlyOrderRow.sheet_id == ds.id).all()
+            if rows:
+                max_ord = (
+                    db.query(MonthlyOrderRow.row_order)
+                    .filter(MonthlyOrderRow.sheet_id == parent.id)
+                    .order_by(MonthlyOrderRow.row_order.desc())
+                    .first()
+                )
+                next_ord = (int(max_ord[0]) if max_ord and max_ord[0] is not None else 0) + 1
+                for r in rows:
+                    r.sheet_id = parent.id
+                    r.row_order = next_ord
+                    next_ord += 1
+                    if not (r.entry_date or "").strip():
+                        r.entry_date = default_date or (r.order_date or "").strip()
+                    db.query(MonthlyRowSentEntry).filter(MonthlyRowSentEntry.row_id == r.id).update(
+                        {MonthlyRowSentEntry.sheet_id: parent.id}, synchronize_session=False
+                    )
+            if (ds.notes or "").strip():
+                parent.notes = "\n".join(x for x in [(parent.notes or "").strip(), f"[{default_date or ds.title}] {ds.notes.strip()}"] if x)
+            db.delete(ds)
+        db.commit()
+    except Exception:
+        db.rollback()
+    finally:
+        db.close()
 
 
 DEFAULT_WORK_CATEGORY_TREE = [

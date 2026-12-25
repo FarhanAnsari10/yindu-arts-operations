@@ -16,11 +16,12 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { apiFetchWorkCategories, apiGetModelContext } from '../lib/api.js'
+import { apiDownloadCostingsExport, apiFetchRemarksBatch, apiFetchWorkCategories, apiGetModelContext } from '../lib/api.js'
 import { exportRowsToExcel } from '../lib/excel.js'
 import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { fmtDate, useStore } from '../lib/store.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
+import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import {
   WorkCategoryCostingEditor,
   WorkCategoryManagerModal,
@@ -83,6 +84,8 @@ export default function Costing({ go, initialModelNo = '' }) {
   const [catTree, setCatTree] = useState([])
   const [catManagerOpen, setCatManagerOpen] = useState(false)
   const [historyTab, setHistoryTab] = useState('records') // records | grouped
+  const [remarkTarget, setRemarkTarget] = useState(null)
+  const [remarkCounts, setRemarkCounts] = useState({})
 
   // Historical filters
   const [q, setQ] = useState('')
@@ -114,6 +117,18 @@ export default function Costing({ go, initialModelNo = '' }) {
     refreshCostings()
     loadCategories()
   }, [refreshCostings, loadCategories])
+
+  const loadRemarkCounts = useCallback(async () => {
+    if (!isOnline || !costings.length) return
+    try {
+      const res = await apiFetchRemarksBatch('costing', costings.map((c) => c.id))
+      setRemarkCounts(res.counts || {})
+    } catch { /* ignore */ }
+  }, [isOnline, costings])
+
+  useEffect(() => {
+    loadRemarkCounts()
+  }, [loadRemarkCounts])
 
   const applyContextToForm = useCallback((ctx, autoFillFields = true) => {
     setModelCtx(ctx || null)
@@ -338,32 +353,49 @@ export default function Costing({ go, initialModelNo = '' }) {
     }))
   }
 
-  const exportCostings = () => {
-    exportRowsToExcel(
-      filteredHistory.map((c) => ({
-        Code: c.costing_code,
-        'Model No': c.model_no,
-        Order: c.order_code,
-        Title: c.title,
-        Method: c.method,
-        Status: c.status,
-        Hours: c.hours,
-        Minutes: c.minutes || 0,
-        'Hourly Rate': c.hourly_rate,
-        'Labour Cost': c.labour_cost || 0,
-        'Material Cost': c.material_cost,
-        'Add. Charges': c.additional_charges || 0,
-        'Work Items': (c.work_items || []).map((w) => `${w.work_type || w.subcategory}: ₹${w.total_cost}`).join('; '),
-        Qty: c.quantity,
-        'Rate / Pc': c.rate_per_piece,
-        'Total Cost': c.total_cost,
-        'Cost / Piece': c.cost_per_piece,
-        'Costing By': c.costing_by,
-        Updated: (c.updated_at || '').slice(0, 10),
-      })),
-      'Costings',
-      'yindu-costing-history.xlsx',
-    )
+  const exportCostings = async () => {
+    try {
+      if (isOnline) {
+        await apiDownloadCostingsExport({
+          q: q.trim() || undefined,
+          status: statusFilter !== 'All' ? statusFilter : undefined,
+          method: methodFilter !== 'All' ? methodFilter : undefined,
+          from: fromDate || undefined,
+          to: toDate || undefined,
+          includeImages: true,
+        })
+        showToast('Exported Costing History with embedded images')
+        return
+      }
+      exportRowsToExcel(
+        filteredHistory.map((c) => ({
+          Code: c.costing_code,
+          'Model No': c.model_no,
+          Order: c.order_code,
+          Title: c.title,
+          Method: c.method,
+          Status: c.status,
+          Hours: c.hours,
+          Minutes: c.minutes || 0,
+          'Hourly Rate': c.hourly_rate,
+          'Labour Cost': c.labour_cost || 0,
+          'Material Cost': c.material_cost,
+          'Add. Charges': c.additional_charges || 0,
+          'Work Items': (c.work_items || []).map((w) => `${w.work_type || w.subcategory}: ₹${w.total_cost}`).join('; '),
+          Qty: c.quantity,
+          'Rate / Pc': c.rate_per_piece,
+          'Total Cost': c.total_cost,
+          'Cost / Piece': c.cost_per_piece,
+          'Costing By': c.costing_by,
+          Remarks: c.notes || '',
+          Updated: (c.updated_at || '').slice(0, 10),
+        })),
+        'Costings',
+        'yindu-costing-history.xlsx',
+      )
+    } catch (err) {
+      showToast(err?.message || 'Could not export costings.')
+    }
   }
 
   const activeModel = modelCtx?.model || db.models.find((m) => m.modelNo === form.model_no)
@@ -787,13 +819,13 @@ export default function Costing({ go, initialModelNo = '' }) {
                 placeholder="Person name"
               />
             </Field>
-            <Field label="Costing Notes" className="sm:col-span-2">
+            <Field label="Costing Remarks / Notes" className="sm:col-span-2">
               <textarea
                 className={inputCls}
                 rows={2}
                 value={form.notes}
                 onChange={(e) => updateForm({ notes: e.target.value })}
-                placeholder="Supplier quotes, stitch density assumptions, or buyer pricing notes…"
+                placeholder="Supplier quotes, stitch density assumptions, or buyer pricing remarks…"
               />
             </Field>
           </div>
@@ -1029,6 +1061,7 @@ export default function Costing({ go, initialModelNo = '' }) {
                     <td className="whitespace-nowrap text-[12px] text-slate-500">{fmtDate((c.updated_at || c.created_at || '').slice(0, 10))}</td>
                     <td className="!text-right">
                       <span className="inline-flex items-center gap-1.5">
+                        <RemarksButton count={remarkCounts[String(c.id)] || 0} onClick={() => setRemarkTarget(c)} />
                         {canWrite && (
                           <button type="button" className={btnSmall} onClick={() => loadIntoCalculator(c)}>
                             <Pencil size={12} /> Edit
@@ -1062,10 +1095,22 @@ export default function Costing({ go, initialModelNo = '' }) {
         onReload={loadCategories}
       />
 
+      <RemarksModal
+        open={Boolean(remarkTarget)}
+        entityType="costing"
+        entityId={remarkTarget?.id}
+        entityLabel={remarkTarget ? `${remarkTarget.costing_code} · ${remarkTarget.title}` : ''}
+        title={remarkTarget ? `Costing Remarks · ${remarkTarget.costing_code}` : 'Costing Remarks'}
+        onClose={() => {
+          setRemarkTarget(null)
+          loadRemarkCounts()
+        }}
+      />
+
       {confirmDelete && (
         <ConfirmDialog
-          title={`Delete costing ${confirmDelete.costing_code}?`}
-          message={`Remove "${confirmDelete.title}" permanently from costing history?`}
+          title={`Move costing ${confirmDelete.costing_code} to Recycle Bin?`}
+          message={`"${confirmDelete.title}" will be moved to Recently Deleted (Recycle Bin) and can be restored within 30 days.`}
           confirmLabel="Delete"
           onConfirm={async () => {
             await deleteCosting(confirmDelete.id)

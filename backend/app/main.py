@@ -53,6 +53,9 @@ from .db import (
 )
 from .erp_routes import configure_erp_routes, router as erp_router
 from .final_routes import configure_final_routes, router as final_router
+from .recycle_bin import configure_recycle_bin, move_to_recycle_bin, purge_expired_recycle_bin, router as recycle_bin_router
+from .remarks_routes import entity_ids_matching_remark, get_remarks_map, record_remark_note, router as remarks_router
+from .excel_export import build_workbook_bytes, format_remarks_history_lines
 from .excel_catalogue import parse_catalogue_xlsx
 from .security import sanitize_excel_cell
 from .storage import (
@@ -81,6 +84,7 @@ STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
 configure_auth(STORAGE_ROOT)
 configure_erp_routes(STORAGE_ROOT)
 configure_final_routes(STORAGE_ROOT)
+configure_recycle_bin(STORAGE_ROOT)
 
 _raw_origins = os.getenv("CORS_ORIGINS", "")
 CORS_ORIGINS = [
@@ -107,6 +111,16 @@ async def lifespan(_app: FastAPI):
     STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
     (STORAGE_ROOT / "photos").mkdir(parents=True, exist_ok=True)
     init_db()
+    try:
+        from .db import SessionLocal
+
+        _pdb = SessionLocal()
+        try:
+            purge_expired_recycle_bin(_pdb, STORAGE_ROOT, force=True)
+        finally:
+            _pdb.close()
+    except Exception:
+        pass
     if os.getenv("WARMUP_AI_ON_BOOT", "true").lower() not in {"0", "false", "no", "off"}:
         threading.Thread(target=rag.warmup_models, args=(STORAGE_ROOT,), daemon=True).start()
     else:
@@ -145,6 +159,8 @@ async def security_headers_middleware(request: Request, call_next):
 app.include_router(auth_router)
 app.include_router(erp_router)
 app.include_router(final_router)
+app.include_router(recycle_bin_router)
+app.include_router(remarks_router)
 
 
 @app.get("/storage/{file_path:path}")
@@ -219,6 +235,7 @@ def model_dict(model: Model, photos: list[Photo] | None = None) -> dict[str, Any
         "material": model.material or "",
         "cost": model.cost or 0,
         "description": model.description or "",
+        "remarks": getattr(model, "remarks", "") or "",
         "ai_metadata": ai_meta,
         "qr_id": model.qr_id,
         "qr_payload": qr_payload(model),
@@ -424,6 +441,7 @@ async def create_model(
     material: str = Form(""),
     cost: float = Form(0),
     description: str = Form(""),
+    remarks: str = Form(""),
     model_date: str = Form(""),
     ai_metadata_json: str = Form(""),
     qr_id: str | None = Form(None),
@@ -450,6 +468,7 @@ async def create_model(
         material=material.strip(),
         cost=cost,
         description=description.strip(),
+        remarks=remarks.strip(),
         ai_metadata_json=ai_metadata_json.strip(),
         qr_id=qr_value,
         model_date=cleaned_date,
@@ -471,6 +490,8 @@ async def create_model(
             if cvec:
                 client_items.append((model, ph, cvec))
             photo_idx += 1
+        if remarks.strip():
+            record_remark_note(db, "model", model.model_no, remarks.strip(), actor, remark_type="general", entity_label=model.model_no)
         write_audit_log(
             db,
             actor,
@@ -522,17 +543,20 @@ def _filter_models_query(
     query = db.query(Model)
     if q:
         pattern = f"%{q.strip()}%"
-        query = query.filter(
-            or_(
-                Model.model_no.ilike(pattern),
-                Model.name.ilike(pattern),
-                Model.category.ilike(pattern),
-                Model.maker.ilike(pattern),
-                Model.material.ilike(pattern),
-                Model.description.ilike(pattern),
-                Model.qr_id.ilike(pattern),
-            )
-        )
+        remark_model_nos = list(entity_ids_matching_remark(db, "model", q))
+        conds = [
+            Model.model_no.ilike(pattern),
+            Model.name.ilike(pattern),
+            Model.category.ilike(pattern),
+            Model.maker.ilike(pattern),
+            Model.material.ilike(pattern),
+            Model.description.ilike(pattern),
+            Model.remarks.ilike(pattern),
+            Model.qr_id.ilike(pattern),
+        ]
+        if remark_model_nos:
+            conds.append(Model.model_no.in_(remark_model_nos))
+        query = query.filter(or_(*conds))
     if category:
         query = query.filter(Model.category.ilike(f"%{category.strip()}%"))
     if maker:
@@ -697,95 +721,89 @@ def export_models_excel(
     q: str | None = Query(None),
     category: str | None = Query(None),
     maker: str | None = Query(None),
+    date_field: str = Query("model_date"),
+    from_date: str | None = Query(None, alias="from"),
+    to_date: str | None = Query(None, alias="to"),
+    month: int | None = Query(None),
+    year: int | None = Query(None),
     include_images: bool = Query(True),
     db: Session = Depends(get_db),
 ) -> Response:
-    from openpyxl import Workbook
-    from openpyxl.drawing.image import Image as XLImage
-    from openpyxl.styles import Font
-
     models = (
-        _filter_models_query(db, q, category, maker)
+        _filter_models_query(
+            db,
+            q,
+            category,
+            maker,
+            date_field=date_field,
+            from_date=from_date,
+            to_date=to_date,
+            month=month,
+            year=year,
+        )
         .order_by(Model.created_at.desc(), Model.id.desc())
         .all()
     )
     grouped = photos_for_models(db, models)
+    remarks_map = get_remarks_map(db, "model", [m.model_no for m in models])
+    max_photos = max((len(grouped.get(m.id, [])) for m in models), default=1) if include_images else 0
+    if include_images and max_photos == 0:
+        max_photos = 1
 
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Model Catalogue"
-    sheet.freeze_panes = "A2"
-
-    headers = [
-        "Model No",
-        "Design Name",
-        "Category",
-        "Maker",
-        "Material",
-        "Cost",
-        "Description",
-        "Photos",
-        "QR ID",
-        "Created At",
-    ]
+    columns: list[dict[str, Any]] = []
     if include_images:
-        headers = ["Image", *headers]
-    sheet.append(headers)
-    for cell in sheet[1]:
-        cell.font = Font(bold=True)
-
-    widths = (
-        [14, 14, 28, 18, 18, 22, 12, 34, 10, 20, 14]
-        if include_images
-        else [14, 28, 18, 18, 22, 12, 34, 10, 20, 14]
-    )
-    for idx, width in enumerate(widths, start=1):
-        col_letter = sheet.cell(row=1, column=idx).column_letter
-        sheet.column_dimensions[col_letter].width = width
-
-    image_buffers: list[io.BytesIO] = []
-    for row_idx, model in enumerate(models, start=2):
-        model_photos = grouped.get(model.id, [])
-        created_str = model.created_at.date().isoformat() if model.created_at else ""
-        row_values = [
-            sanitize_excel_cell(model.model_no),
-            sanitize_excel_cell(model.name),
-            sanitize_excel_cell(model.category or ""),
-            sanitize_excel_cell(model.maker or ""),
-            sanitize_excel_cell(model.material or ""),
-            float(model.cost or 0),
-            sanitize_excel_cell(model.description or ""),
-            len(model_photos),
-            sanitize_excel_cell(model.qr_id),
-            created_str,
+        for i in range(1, max_photos + 1):
+            label = "Image" if max_photos == 1 else f"Image {i}"
+            columns.append({"key": f"__img_{i}", "label": label, "type": "image"})
+    columns.extend(
+        [
+            {"key": "model_no", "label": "Model No", "type": "text", "width": 15},
+            {"key": "name", "label": "Design Name", "type": "text", "width": 26},
+            {"key": "category", "label": "Category", "type": "text", "width": 18},
+            {"key": "maker", "label": "Maker", "type": "text", "width": 18},
+            {"key": "material", "label": "Material", "type": "text", "width": 20},
+            {"key": "cost", "label": "Cost", "type": "currency", "width": 13},
+            {"key": "description", "label": "Description", "type": "multiline", "width": 30},
+            {"key": "remarks", "label": "Remarks", "type": "multiline", "width": 28},
+            {"key": "remarks_history", "label": "Remarks History", "type": "multiline", "width": 34},
+            {"key": "photos_count", "label": "Photos", "type": "number", "width": 10},
+            {"key": "qr_id", "label": "QR ID", "type": "text", "width": 20},
+            {"key": "model_date", "label": "Model Date", "type": "date", "width": 14},
+            {"key": "created_at", "label": "Created At", "type": "date", "width": 14},
         ]
+    )
+
+    export_rows: list[dict[str, Any]] = []
+    for model in models:
+        model_photos = grouped.get(model.id, [])
+        hist_list = remarks_map.get(model.model_no, [])
+        row_obj: dict[str, Any] = {
+            "model_no": model.model_no,
+            "name": model.name,
+            "category": model.category or "",
+            "maker": model.maker or "",
+            "material": model.material or "",
+            "cost": float(model.cost or 0),
+            "description": model.description or "",
+            "remarks": getattr(model, "remarks", "") or "",
+            "remarks_history": format_remarks_history_lines(hist_list),
+            "photos_count": len(model_photos),
+            "qr_id": model.qr_id,
+            "model_date": getattr(model, "model_date", "") or "",
+            "created_at": model.created_at.date().isoformat() if model.created_at else "",
+        }
         if include_images:
-            row_values = ["", *row_values]
-        sheet.append(row_values)
+            for i in range(1, max_photos + 1):
+                if i <= len(model_photos):
+                    ph = model_photos[i - 1]
+                    row_obj[f"__img_{i}"] = ph.thumb_path or ph.storage_path
+                else:
+                    row_obj[f"__img_{i}"] = ""
+        export_rows.append(row_obj)
 
-        if include_images and model_photos:
-            src_path = model_photos[0].thumb_path or model_photos[0].storage_path
-            if src_path:
-                try:
-                    with open_stored_image(src_path, STORAGE_ROOT) as img:
-                        thumb = img.convert("RGB")
-                        thumb.thumbnail((84, 84), Image.BILINEAR)
-                        buf = io.BytesIO()
-                        thumb.save(buf, format="JPEG", quality=72)
-                        buf.seek(0)
-                        image_buffers.append(buf)
-                        xl_img = XLImage(buf)
-                        xl_img.width = thumb.width
-                        xl_img.height = thumb.height
-                        sheet.add_image(xl_img, f"A{row_idx}")
-                        sheet.row_dimensions[row_idx].height = 68
-                except Exception:
-                    pass
-
-    out = io.BytesIO()
-    workbook.save(out)
+    xlsx_bytes = build_workbook_bytes("Model Catalogue", columns, export_rows, STORAGE_ROOT, thumb_px=88)
     return Response(
-        content=out.getvalue(),
+        content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": "attachment; filename=yindu-model-catalogue.xlsx"},
     )
@@ -873,6 +891,12 @@ def update_model(
     for field in ("name", "category", "maker", "material", "description"):
         if field in payload and payload[field] is not None:
             setattr(model, field, str(payload[field]).strip())
+    if "remarks" in payload and payload["remarks"] is not None:
+        new_rem = str(payload["remarks"]).strip()
+        old_rem = (getattr(model, "remarks", "") or "").strip()
+        model.remarks = new_rem
+        if new_rem and new_rem != old_rem:
+            record_remark_note(db, "model", model.model_no, new_rem, actor, remark_type="update", entity_label=model.model_no)
     if "model_date" in payload and payload["model_date"] is not None:
         raw_md = str(payload["model_date"]).strip()
         model.model_date = normalize_date(raw_md) or raw_md
@@ -926,34 +950,121 @@ def delete_model(
 ) -> dict[str, Any]:
     model = get_model_or_404(db, model_no)
     canonical_no = model.model_no
-    rows = db.query(Photo).filter(Photo.model_id == model.id).all()
-    for photo in rows:
-        delete_photo_files(photo)
+    rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
+    photos_snap = [
+        {
+            "sort_order": int(getattr(p, "sort_order", 0) or 0),
+            "storage_path": p.storage_path or "",
+            "thumb_path": p.thumb_path or "",
+            "cloudinary_public_id": getattr(p, "cloudinary_public_id", "") or "",
+            "image_sha256": getattr(p, "image_sha256", "") or "",
+            "embedding_json": p.embedding_json or "",
+            "embedding_engine": p.embedding_engine or "",
+        }
+        for p in rows
+    ]
+    asset_refs = [
+        {
+            "kind": "photo",
+            "storage_path": p.storage_path or "",
+            "thumb_path": p.thumb_path or "",
+            "cloudinary_public_id": getattr(p, "cloudinary_public_id", "") or "",
+        }
+        for p in rows
+    ]
+    preview_url = storage_url(rows[0].thumb_path or rows[0].storage_path) if rows else ""
+    m_date = (getattr(model, "model_date", "") or "").strip()
+    orig_yr = int(m_date[:4]) if len(m_date) >= 4 and m_date[:4].isdigit() else None
+    orig_mo = int(m_date[5:7]) if len(m_date) >= 7 and m_date[5:7].isdigit() else None
+    bin_item = move_to_recycle_bin(
+        db,
+        item_type="model",
+        original_id=canonical_no,
+        item_name=f"{canonical_no} · {model.name}",
+        section="Model Library",
+        original_year=orig_yr,
+        original_month=orig_mo,
+        original_location="Model Library",
+        image_preview_url=preview_url,
+        snapshot={
+            "model": {
+                "model_no": canonical_no,
+                "name": model.name,
+                "category": model.category or "",
+                "maker": model.maker or "",
+                "material": model.material or "",
+                "cost": float(model.cost or 0),
+                "description": model.description or "",
+                "remarks": getattr(model, "remarks", "") or "",
+                "ai_metadata_json": getattr(model, "ai_metadata_json", "") or "",
+                "qr_id": model.qr_id,
+                "model_date": m_date,
+                "version": int(getattr(model, "version", 1) or 1),
+            },
+            "photos": photos_snap,
+        },
+        asset_refs=asset_refs,
+        actor=actor,
+    )
     db.query(Photo).filter(Photo.model_id == model.id).delete(synchronize_session=False)
     db.delete(model)
-    write_audit_log(db, actor, "Model deleted", f"{canonical_no} · {model.name}", request.client.host if request.client else "")
+    write_audit_log(db, actor, "Model moved to Recycle Bin", f"{canonical_no} · {model.name} ({len(rows)} photo(s) preserved)", request.client.host if request.client else "")
     db.commit()
     invalidate_photo_matrix_cache()
     try:
         rag.delete_model_vectors(canonical_no, STORAGE_ROOT)
     except Exception:
         pass
-    return {"deleted": canonical_no}
+    return {"deleted": canonical_no, "recycle_bin_id": bin_item.id}
 
 
-@app.delete("/api/models/{model_no}/photos/{photo_id}", dependencies=[Depends(require_perm("catalogue:write"))])
+@app.delete("/api/models/{model_no}/photos/{photo_id}")
 def delete_model_photo(
     model_no: str,
     photo_id: int,
+    request: Request,
+    actor: User = Depends(require_perm("catalogue:write")),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     model = get_model_or_404(db, model_no)
     photo = db.query(Photo).filter(Photo.id == photo_id, Photo.model_id == model.id).one_or_none()
     if photo is None:
         raise HTTPException(status_code=404, detail="Photo not found")
-    delete_photo_files(photo)
+    move_to_recycle_bin(
+        db,
+        item_type="model_photo",
+        original_id=str(photo.id),
+        item_name=f"Photo #{int(getattr(photo, 'sort_order', 0) or 0) + 1} · {model.model_no}",
+        section="Model Photos",
+        original_parent_id=model.id,
+        original_location=f"Model {model.model_no}",
+        image_preview_url=storage_url(photo.thumb_path or photo.storage_path),
+        snapshot={
+            "model_no": model.model_no,
+            "photo": {
+                "model_id": model.id,
+                "sort_order": int(getattr(photo, "sort_order", 0) or 0),
+                "storage_path": photo.storage_path or "",
+                "thumb_path": photo.thumb_path or "",
+                "cloudinary_public_id": getattr(photo, "cloudinary_public_id", "") or "",
+                "image_sha256": getattr(photo, "image_sha256", "") or "",
+                "embedding_json": photo.embedding_json or "",
+                "embedding_engine": photo.embedding_engine or "",
+            },
+        },
+        asset_refs=[
+            {
+                "kind": "photo",
+                "storage_path": photo.storage_path or "",
+                "thumb_path": photo.thumb_path or "",
+                "cloudinary_public_id": getattr(photo, "cloudinary_public_id", "") or "",
+            }
+        ],
+        actor=actor,
+    )
     db.delete(photo)
     model.updated_at = datetime.now(timezone.utc)
+    write_audit_log(db, actor, "Photo moved to Recycle Bin", f"{model.model_no} · photo #{photo_id}", request.client.host if request.client else "")
     db.commit()
     invalidate_photo_matrix_cache()
     rows = db.query(Photo).filter(Photo.model_id == model.id).order_by(Photo.sort_order.asc(), Photo.id.asc()).all()
@@ -1991,6 +2102,7 @@ def excel_record_dict(record: ExcelRecord) -> dict[str, Any]:
         "status": getattr(record, "status", "") or _str_val(mapped_from_payload.get("status")),
         "order_date": record.order_date or "",
         "dispatch_date": record.dispatch_date or "",
+        "remarks": getattr(record, "remarks", "") or "",
         "dates": dates,
         "payload": payload,
         "created_at": record.created_at.isoformat() if record.created_at else None,
@@ -2413,19 +2525,22 @@ def query_excel_records(
     query = db.query(ExcelRecord)
     if q:
         pattern = f"%{q.strip()}%"
-        query = query.filter(
-            or_(
-                ExcelRecord.payload_json.ilike(pattern),
-                ExcelRecord.model_no.ilike(pattern),
-                ExcelRecord.design_name.ilike(pattern),
-                ExcelRecord.customer.ilike(pattern),
-                ExcelRecord.material.ilike(pattern),
-                ExcelRecord.maker.ilike(pattern),
-                ExcelRecord.status.ilike(pattern),
-                ExcelRecord.source_file.ilike(pattern),
-                ExcelRecord.sheet.ilike(pattern),
-            )
-        )
+        remark_rec_ids = [int(x) for x in entity_ids_matching_remark(db, "excel_record", q) if x.isdigit()]
+        conds = [
+            ExcelRecord.payload_json.ilike(pattern),
+            ExcelRecord.model_no.ilike(pattern),
+            ExcelRecord.design_name.ilike(pattern),
+            ExcelRecord.customer.ilike(pattern),
+            ExcelRecord.material.ilike(pattern),
+            ExcelRecord.maker.ilike(pattern),
+            ExcelRecord.status.ilike(pattern),
+            ExcelRecord.remarks.ilike(pattern),
+            ExcelRecord.source_file.ilike(pattern),
+            ExcelRecord.sheet.ilike(pattern),
+        ]
+        if remark_rec_ids:
+            conds.append(ExcelRecord.id.in_(remark_rec_ids))
+        query = query.filter(or_(*conds))
     if model_no:
         query = query.filter(ExcelRecord.model_no.ilike(f"%{model_no.strip()}%"))
     if source_file:
@@ -2610,6 +2725,31 @@ def list_excel_batches(db: Session = Depends(get_db)) -> dict[str, Any]:
     return {"items": items, "total_records": len(rows)}
 
 
+@app.patch("/api/excel/records/{record_id}")
+def update_excel_record(
+    record_id: int,
+    payload: dict[str, Any] = Body(...),
+    actor: User = Depends(require_perm("excel:import")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    rec = db.query(ExcelRecord).filter(ExcelRecord.id == record_id).one_or_none()
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Record not found")
+    if "remarks" in payload and payload["remarks"] is not None:
+        new_rem = str(payload["remarks"]).strip()
+        old_rem = (getattr(rec, "remarks", "") or "").strip()
+        rec.remarks = new_rem
+        if new_rem and new_rem != old_rem:
+            record_remark_note(db, "excel_record", rec.id, new_rem, actor, remark_type="update", entity_label=f"{rec.source_file} · row {rec.excel_row}")
+    if "payload" in payload and isinstance(payload["payload"], dict):
+        cur = _safe_json_obj(rec.payload_json)
+        cur.update(payload["payload"])
+        rec.payload_json = json.dumps(cur, ensure_ascii=False, default=str)
+    db.commit()
+    db.refresh(rec)
+    return {"record": excel_record_dict(rec)}
+
+
 @app.delete("/api/excel/batches/{batch_id}")
 def delete_excel_batch(
     batch_id: str,
@@ -2619,30 +2759,100 @@ def delete_excel_batch(
 ) -> dict[str, Any]:
     if batch_id.startswith("file:"):
         target_file = batch_id[5:]
-        deleted = db.query(ExcelRecord).filter(ExcelRecord.source_file == target_file).delete(synchronize_session=False)
+        rows = db.query(ExcelRecord).filter(ExcelRecord.source_file == target_file).all()
     else:
-        deleted = db.query(ExcelRecord).filter(ExcelRecord.batch_id == batch_id).delete(synchronize_session=False)
-    if not deleted:
-        db.commit()
+        rows = db.query(ExcelRecord).filter(ExcelRecord.batch_id == batch_id).all()
+    if not rows:
         raise HTTPException(status_code=404, detail="Batch not found")
+    recs_snap = [
+        {
+            "batch_id": r.batch_id or "",
+            "source_file": r.source_file,
+            "sheet": r.sheet,
+            "excel_row": r.excel_row,
+            "model_no": r.model_no or "",
+            "design_name": getattr(r, "design_name", "") or "",
+            "category": getattr(r, "category", "") or "",
+            "maker": getattr(r, "maker", "") or "",
+            "material": getattr(r, "material", "") or "",
+            "customer": getattr(r, "customer", "") or "",
+            "qty": getattr(r, "qty", "") or "",
+            "status": getattr(r, "status", "") or "",
+            "order_date": r.order_date or "",
+            "dispatch_date": r.dispatch_date or "",
+            "dates_json": getattr(r, "dates_json", "{}") or "{}",
+            "remarks": getattr(r, "remarks", "") or "",
+            "payload_json": r.payload_json or "{}",
+        }
+        for r in rows
+    ]
+    bin_item = move_to_recycle_bin(
+        db,
+        item_type="excel_batch",
+        original_id=batch_id,
+        item_name=f"{rows[0].source_file} ({len(rows)} row(s))",
+        section="Excel Manager",
+        original_location="Uploaded Workbooks",
+        snapshot={"batch_id": batch_id, "records": recs_snap},
+        actor=actor,
+    )
+    ids = [r.id for r in rows]
+    deleted = db.query(ExcelRecord).filter(ExcelRecord.id.in_(ids)).delete(synchronize_session=False)
     write_audit_log(
         db,
         actor,
-        "Excel batch deleted",
+        "Excel batch moved to Recycle Bin",
         f"{batch_id} · {deleted} row(s)",
         request.client.host if request.client else "",
     )
     db.commit()
-    return {"deleted": deleted, "batch_id": batch_id}
+    return {"deleted": deleted, "batch_id": batch_id, "recycle_bin_id": bin_item.id}
 
 
-@app.delete("/api/excel/records/{record_id}", dependencies=[Depends(require_perm("excel:import"))])
-def delete_excel_record(record_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
-    deleted = db.query(ExcelRecord).filter(ExcelRecord.id == record_id).delete(synchronize_session=False)
-    db.commit()
-    if not deleted:
+@app.delete("/api/excel/records/{record_id}")
+def delete_excel_record(
+    record_id: int,
+    request: Request,
+    actor: User = Depends(require_perm("excel:import")),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    r = db.query(ExcelRecord).filter(ExcelRecord.id == record_id).one_or_none()
+    if r is None:
         raise HTTPException(status_code=404, detail="Record not found")
-    return {"deleted": record_id}
+    bin_item = move_to_recycle_bin(
+        db,
+        item_type="excel_record",
+        original_id=str(r.id),
+        item_name=f"{r.model_no or 'Row ' + str(r.excel_row)} · {r.source_file}",
+        section="Excel Manager",
+        original_location=f"{r.source_file} / {r.sheet}",
+        snapshot={
+            "record": {
+                "batch_id": r.batch_id or "",
+                "source_file": r.source_file,
+                "sheet": r.sheet,
+                "excel_row": r.excel_row,
+                "model_no": r.model_no or "",
+                "design_name": getattr(r, "design_name", "") or "",
+                "category": getattr(r, "category", "") or "",
+                "maker": getattr(r, "maker", "") or "",
+                "material": getattr(r, "material", "") or "",
+                "customer": getattr(r, "customer", "") or "",
+                "qty": getattr(r, "qty", "") or "",
+                "status": getattr(r, "status", "") or "",
+                "order_date": r.order_date or "",
+                "dispatch_date": r.dispatch_date or "",
+                "dates_json": getattr(r, "dates_json", "{}") or "{}",
+                "remarks": getattr(r, "remarks", "") or "",
+                "payload_json": r.payload_json or "{}",
+            }
+        },
+        actor=actor,
+    )
+    db.delete(r)
+    write_audit_log(db, actor, "Excel record moved to Recycle Bin", f"#{record_id} · {r.source_file}", request.client.host if request.client else "")
+    db.commit()
+    return {"deleted": record_id, "recycle_bin_id": bin_item.id}
 
 
 @app.get("/api/excel/export", dependencies=[Depends(require_perm("reports:export"))])
@@ -2659,11 +2869,9 @@ def export_excel_records(
     from_date: str | None = Query(None, alias="from"),
     to_date: str | None = Query(None, alias="to"),
     exact: bool = Query(False),
+    include_images: bool = Query(True),
     db: Session = Depends(get_db),
 ) -> Response:
-    from openpyxl import Workbook
-    from openpyxl.styles import Font
-
     rows = query_excel_records(
         db,
         q,
@@ -2680,6 +2888,19 @@ def export_excel_records(
         batch_id=batch_id,
     )
     enriched = [excel_record_dict(r) for r in rows]
+    remarks_map = get_remarks_map(db, "excel_record", [r["id"] for r in enriched])
+
+    # Lookup matching model photos by model_no
+    mnos_lower = list({(r.get("model_no") or "").strip().lower() for r in enriched if (r.get("model_no") or "").strip()})
+    photos_by_mno: dict[str, list[Photo]] = {}
+    if include_images and mnos_lower:
+        matched_models = db.query(Model).filter(func.lower(Model.model_no).in_(mnos_lower)).all()
+        grouped = photos_for_models(db, matched_models)
+        for m in matched_models:
+            photos_by_mno[m.model_no.lower()] = grouped.get(m.id, [])
+    max_photos = max((len(photos_by_mno.get((r.get("model_no") or "").strip().lower(), [])) for r in enriched), default=0) if include_images else 0
+    if include_images and max_photos == 0 and mnos_lower:
+        max_photos = 1
 
     base_headers = [
         "Source Workbook",
@@ -2695,6 +2916,8 @@ def export_excel_records(
         "Order Date",
         "Material Dispatch Date",
         "Status",
+        "Remarks",
+        "Remarks History",
     ]
     base_norm = {normalize_header(h) for h in base_headers}
     extra_headers: list[str] = []
@@ -2706,43 +2929,121 @@ def export_excel_records(
             seen_extra.add(key)
             extra_headers.append(key)
 
-    all_headers = [*base_headers, *extra_headers]
-    workbook = Workbook()
-    ws = workbook.active
-    ws.title = "Excel Records"
-    ws.freeze_panes = "A2"
-    ws.append(all_headers)
-    for cell in ws[1]:
-        cell.font = Font(bold=True)
+    columns: list[dict[str, Any]] = []
+    if include_images and max_photos > 0:
+        for i in range(1, max_photos + 1):
+            columns.append({"key": f"__img_{i}", "label": "Model Image" if max_photos == 1 else f"Model Image {i}", "type": "image"})
+    columns.extend(
+        [
+            {"key": "source_file", "label": "Source Workbook", "type": "text"},
+            {"key": "sheet", "label": "Worksheet", "type": "text"},
+            {"key": "excel_row", "label": "Excel Row", "type": "number"},
+            {"key": "model_no", "label": "Model No", "type": "text"},
+            {"key": "design_name", "label": "Design Name", "type": "text"},
+            {"key": "category", "label": "Category", "type": "text"},
+            {"key": "maker", "label": "Maker", "type": "text"},
+            {"key": "material", "label": "Material", "type": "text"},
+            {"key": "customer", "label": "Customer", "type": "text"},
+            {"key": "qty", "label": "Qty", "type": "text"},
+            {"key": "order_date", "label": "Order Date", "type": "date"},
+            {"key": "dispatch_date", "label": "Material Dispatch Date", "type": "date"},
+            {"key": "status", "label": "Status", "type": "text"},
+            {"key": "remarks", "label": "Remarks", "type": "multiline"},
+            {"key": "remarks_history", "label": "Remarks History", "type": "multiline"},
+            *[{"key": f"__ext_{h}", "label": h, "type": "text"} for h in extra_headers],
+        ]
+    )
 
+    export_rows: list[dict[str, Any]] = []
     for rec in enriched:
         payload = rec.get("payload") or {}
-        row_values = [
-            sanitize_excel_cell(rec["source_file"]),
-            sanitize_excel_cell(rec["sheet"]),
-            rec["excel_row"],
-            sanitize_excel_cell(rec["model_no"]),
-            sanitize_excel_cell(rec["design_name"]),
-            sanitize_excel_cell(rec["category"]),
-            sanitize_excel_cell(rec["maker"]),
-            sanitize_excel_cell(rec["material"]),
-            sanitize_excel_cell(rec["customer"]),
-            sanitize_excel_cell(rec["qty"]),
-            rec["order_date"],
-            rec["dispatch_date"],
-            sanitize_excel_cell(rec["status"]),
-            *[sanitize_excel_cell(payload.get(h, "")) for h in extra_headers],
-        ]
-        ws.append(row_values)
+        row_obj: dict[str, Any] = {
+            "source_file": rec["source_file"],
+            "sheet": rec["sheet"],
+            "excel_row": rec["excel_row"],
+            "model_no": rec["model_no"],
+            "design_name": rec["design_name"],
+            "category": rec["category"],
+            "maker": rec["maker"],
+            "material": rec["material"],
+            "customer": rec["customer"],
+            "qty": rec["qty"],
+            "order_date": rec["order_date"],
+            "dispatch_date": rec["dispatch_date"],
+            "status": rec["status"],
+            "remarks": rec.get("remarks", ""),
+            "remarks_history": format_remarks_history_lines(remarks_map.get(str(rec["id"]), [])),
+        }
+        for h in extra_headers:
+            row_obj[f"__ext_{h}"] = payload.get(h, "")
+        if include_images and max_photos > 0:
+            phs = photos_by_mno.get((rec.get("model_no") or "").strip().lower(), [])
+            for i in range(1, max_photos + 1):
+                row_obj[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else ""
+        export_rows.append(row_obj)
 
-    for idx, header in enumerate(all_headers, start=1):
-        col_letter = ws.cell(row=1, column=idx).column_letter
-        ws.column_dimensions[col_letter].width = min(38, max(14, len(str(header)) + 4))
-
-    out = io.BytesIO()
-    workbook.save(out)
+    xlsx_bytes = build_workbook_bytes("Excel Records", columns, export_rows, STORAGE_ROOT, thumb_px=80)
     return Response(
-        content=out.getvalue(),
+        content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": "attachment; filename=yindu-excel-records.xlsx"},
+    )
+
+
+@app.post("/api/excel/export-similarity", dependencies=[Depends(require_perm("reports:export"))])
+def export_similarity_excel(
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+) -> Response:
+    raw_items = payload.get("items") or []
+    mnos = [str(it.get("model_no") or "").strip().lower() for it in raw_items if isinstance(it, dict) and it.get("model_no")]
+    models_by_lower: dict[str, Model] = {}
+    photos_by_mid: dict[int, list[Photo]] = {}
+    if mnos:
+        ms = db.query(Model).filter(func.lower(Model.model_no).in_(list(set(mnos)))).all()
+        photos_by_mid = photos_for_models(db, ms)
+        for m in ms:
+            models_by_lower[m.model_no.lower()] = m
+    max_photos = max((len(photos_by_mid.get(models_by_lower[m].id, [])) for m in models_by_lower), default=1) or 1
+    columns: list[dict[str, Any]] = [{"key": "rank", "label": "Rank", "type": "number", "width": 8}]
+    for i in range(1, max_photos + 1):
+        columns.append({"key": f"__img_{i}", "label": "Image" if max_photos == 1 else f"Image {i}", "type": "image"})
+    columns.extend(
+        [
+            {"key": "model_no", "label": "Model No", "type": "text"},
+            {"key": "name", "label": "Design Name", "type": "text"},
+            {"key": "category", "label": "Category", "type": "text"},
+            {"key": "maker", "label": "Maker", "type": "text"},
+            {"key": "cost", "label": "Cost", "type": "currency"},
+            {"key": "match_pct", "label": "Match %", "type": "number"},
+            {"key": "match_reason", "label": "AI Match Reason", "type": "multiline"},
+            {"key": "remarks", "label": "Remarks", "type": "multiline"},
+        ]
+    )
+    export_rows: list[dict[str, Any]] = []
+    for idx, it in enumerate(raw_items, start=1):
+        if not isinstance(it, dict):
+            continue
+        mno_l = str(it.get("model_no") or "").strip().lower()
+        m = models_by_lower.get(mno_l)
+        phs = photos_by_mid.get(m.id, []) if m else []
+        row_obj: dict[str, Any] = {
+            "rank": it.get("rank") or idx,
+            "model_no": m.model_no if m else str(it.get("model_no") or ""),
+            "name": it.get("name") or (m.name if m else ""),
+            "category": it.get("category") or (m.category if m else ""),
+            "maker": it.get("maker") or (m.maker if m else ""),
+            "cost": it.get("cost") if it.get("cost") is not None else (float(m.cost or 0) if m else 0),
+            "match_pct": it.get("match_pct") or 0,
+            "match_reason": it.get("match_reason") or "",
+            "remarks": getattr(m, "remarks", "") if m else "",
+        }
+        for i in range(1, max_photos + 1):
+            row_obj[f"__img_{i}"] = (phs[i - 1].thumb_path or phs[i - 1].storage_path) if i <= len(phs) else ""
+        export_rows.append(row_obj)
+    xlsx_bytes = build_workbook_bytes("AI Similarity Results", columns, export_rows, STORAGE_ROOT, thumb_px=84)
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=yindu-similarity-results.xlsx"},
     )

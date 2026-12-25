@@ -20,14 +20,16 @@ import {
   apiCreateOrder,
   apiDeleteFollowUp,
   apiDeleteOrder,
+  apiDownloadOrderTracingExport,
   apiFetchOrderTracing,
+  apiFetchRemarksBatch,
   apiUpdateFollowUp,
   apiUpdateOrder,
 } from '../lib/api.js'
-import { exportRowsToExcel } from '../lib/excel.js'
 import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { ORDER_UNITS, fmtDate, fmtINR, todayISO, useStore } from '../lib/store.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
+import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 
 export const ORDER_STATUSES = [
@@ -118,6 +120,9 @@ export default function OrderTracing({ go }) {
   const [dispatchOrder, setDispatchOrder] = useState(null)
   const [dispForm, setDispForm] = useState({ qty: '', date: todayISO(), note: '', status: '' })
   const [confirmDelete, setConfirmDelete] = useState(null)
+  const [remarkTarget, setRemarkTarget] = useState(null)
+  const [remarkCounts, setRemarkCounts] = useState({})
+  const [exporting, setExporting] = useState(false)
 
   useUnsavedChanges((orderModalOpen && orderDirty) || (Boolean(selectedOrder) && fuDirty), 'Order Tracing')
 
@@ -137,6 +142,13 @@ export default function OrderTracing({ go }) {
       const list = res.items || []
       setOrders(list)
       setSelectedOrder((prev) => (prev ? list.find((x) => x.id === prev.id) || null : null))
+      if (list.length) {
+        apiFetchRemarksBatch('order', list.map((x) => x.order_code))
+          .then((b) => setRemarkCounts(b.counts || {}))
+          .catch(() => {})
+      } else {
+        setRemarkCounts({})
+      }
     } catch (err) {
       showToast(err?.message || 'Could not load orders.')
     } finally {
@@ -233,31 +245,25 @@ export default function OrderTracing({ go }) {
     }
   }
 
-  const exportExcel = () => {
-    exportRowsToExcel(
-      orders.map((o) => ({
-        'Order Number': o.order_code,
-        'Model Number': o.model_no,
-        'Client / Party': o.customer,
-        'Factory Name': o.factory_name,
-        'Order Date': o.order_date,
-        Quantity: o.required_qty,
-        Unit: o.unit,
-        'Order Rate': o.order_rate,
-        'Total Value': o.total_value,
-        Dispatched: o.dispatched_qty,
-        Remaining: o.remaining_qty,
-        'Expected Completion': o.expected_completion_date,
-        'Expected Delivery': o.delivery_date,
-        'Order Placed By': o.order_placed_by,
-        'Assigned Employee': o.assigned_employee,
-        Status: o.status,
-        'Follow-Ups': o.follow_up_count,
-        Remarks: o.notes,
-      })),
-      'Order Tracing',
-      'yindu-order-tracing.xlsx',
-    )
+  const exportExcel = async () => {
+    setExporting(true)
+    try {
+      await apiDownloadOrderTracingExport({
+        q: q.trim() || undefined,
+        factoryName: factoryFilter.trim() || undefined,
+        customer: clientFilter.trim() || undefined,
+        employee: employeeFilter.trim() || undefined,
+        status: statusFilter !== 'All' ? statusFilter : undefined,
+        from: fromDate || undefined,
+        to: toDate || undefined,
+        includeImages: true,
+      })
+      showToast('Exported Order Tracing with embedded model images')
+    } catch (err) {
+      showToast(err?.message || 'Could not export order tracing.')
+    } finally {
+      setExporting(false)
+    }
   }
 
   return (
@@ -268,8 +274,8 @@ export default function OrderTracing({ go }) {
         sub="Place and track orders through all 14 statuses, add unlimited follow-up entries per order, and update client dispatches with remaining quantities."
         actions={
           <>
-            <button type="button" className={btnGhost} disabled={!orders.length} onClick={exportExcel}>
-              <Download size={14} /> Export Excel
+            <button type="button" className={btnGhost} disabled={!orders.length || exporting} onClick={exportExcel}>
+              {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Export Excel (with Images)
             </button>
             {canCreate && (
               <button
@@ -391,6 +397,19 @@ export default function OrderTracing({ go }) {
                     </td>
                     <td className="!text-right">
                       <span className="inline-flex items-center gap-1">
+                        <RemarksButton
+                          count={remarkCounts[String(o.order_code)] || 0}
+                          onClick={() =>
+                            setRemarkTarget({
+                              entityType: 'order',
+                              entityId: o.order_code,
+                              entityLabel: `${o.order_code} · ${o.model_no}`,
+                              defaultType: 'follow_up',
+                              allowedTypes: ['general', 'update', 'follow_up', 'dispatch'],
+                              title: `Order Remarks · ${o.order_code}`,
+                            })
+                          }
+                        />
                         {canDispatch && o.remaining_qty > 0 && (
                           <button
                             type="button"
@@ -604,6 +623,19 @@ export default function OrderTracing({ go }) {
                         </div>
                         <div className="flex items-center gap-1.5">
                           {fu.next_follow_up_date && <Badge tone="gold">Next: {fmtDate(fu.next_follow_up_date)}</Badge>}
+                          <RemarksButton
+                            count={fu.remarks ? 1 : 0}
+                            label="Remarks"
+                            onClick={() =>
+                              setRemarkTarget({
+                                entityType: 'order_follow_up',
+                                entityId: fu.id,
+                                entityLabel: `${selectedOrder.order_code} follow-up`,
+                                defaultType: 'follow_up',
+                                title: `Follow-up Remarks · ${fmtDate(fu.follow_up_date)}`,
+                              })
+                            }
+                          />
                           {canFollowUp && (
                             <button type="button" className={btnSmall} onClick={() => { setFuForm({ ...fu, status: '' }); setFuDirty(false) }}>
                               <Pencil size={11} />
@@ -663,16 +695,33 @@ export default function OrderTracing({ go }) {
         </Modal>
       )}
 
+      <RemarksModal
+        open={Boolean(remarkTarget)}
+        onClose={() => {
+          const prev = remarkTarget
+          setRemarkTarget(null)
+          if (prev?.entityType === 'order' && prev.entityId) {
+            apiFetchRemarksBatch('order', [prev.entityId]).then((b) => setRemarkCounts((p) => ({ ...p, ...(b.counts || {}) }))).catch(() => {})
+          }
+        }}
+        entityType={remarkTarget?.entityType}
+        entityId={remarkTarget?.entityId}
+        entityLabel={remarkTarget?.entityLabel}
+        defaultType={remarkTarget?.defaultType || 'general'}
+        allowedTypes={remarkTarget?.allowedTypes || null}
+        title={remarkTarget?.title}
+      />
+
       {confirmDelete && (
         <ConfirmDialog
-          title={`Delete order ${confirmDelete.order_code}?`}
-          message={`Permanently delete ${confirmDelete.order_code} (${confirmDelete.model_no}) and its follow-up logs?`}
-          confirmLabel="Delete"
+          title={`Move order ${confirmDelete.order_code} to Recycle Bin?`}
+          message={`Move ${confirmDelete.order_code} (${confirmDelete.model_no}) and its follow-up logs to Recently Deleted? You can restore them within 30 days.`}
+          confirmLabel="Move to Recycle Bin"
           onConfirm={async () => {
             await apiDeleteOrder(confirmDelete.order_code)
             setConfirmDelete(null)
             await Promise.all([loadData(), refreshOrders()])
-            showToast('Order deleted')
+            showToast('Order moved to Recently Deleted (Recycle Bin)')
           }}
           onClose={() => setConfirmDelete(null)}
         />

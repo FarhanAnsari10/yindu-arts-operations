@@ -1,8 +1,10 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ClipboardList, Download, Loader2, PackageCheck, Pencil, Plus, RotateCcw, Search, Shirt, Trash2, Truck, X } from 'lucide-react'
+import { apiDownloadDispatchesExport, apiDownloadOrdersExport, apiFetchRemarksBatch } from '../lib/api.js'
 import { exportRowsToExcel } from '../lib/excel.js'
 import { ORDER_UNITS, dispatchedQty, fmtDate, fmtINR, orderStatus, orderUnit, todayISO, useStore } from '../lib/store.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
+import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls, statusTone } from '../components/ui.jsx'
 
 const ORDER_STATUSES = ['All', 'Pending', 'Partially dispatched', 'Completed']
@@ -41,11 +43,14 @@ function fmtQty(value, unit = 'pcs') {
 }
 
 export default function Orders({ tab, setTab, go }) {
-  const { db, addOrder, updateOrder, deleteOrder, addDispatch, can, currentUser, showToast } = useStore()
+  const { db, backend, addOrder, updateOrder, deleteOrder, addDispatch, can, currentUser, showToast } = useStore()
   const [showOrder, setShowOrder] = useState(false)
   const [editingOrderId, setEditingOrderId] = useState('')
   const [dispatchFor, setDispatchFor] = useState(null)
   const [confirmDeleteId, setConfirmDeleteId] = useState('')
+  const [remarkTarget, setRemarkTarget] = useState(null)
+  const [remarkCounts, setRemarkCounts] = useState({})
+  const [exporting, setExporting] = useState(false)
   const [dForm, setDForm] = useState({ orderId: '', qty: '', date: todayISO(), note: '' })
   const [dError, setDError] = useState('')
   const [oForm, setOForm] = useState(emptyOrderForm)
@@ -93,6 +98,13 @@ export default function Orders({ tab, setTab, go }) {
       return true
     })
   }, [enriched, orderSearch, statusFilter])
+
+  useEffect(() => {
+    if (backend?.status !== 'online' || !db.orders.length) return
+    apiFetchRemarksBatch('order', db.orders.map((o) => o.id))
+      .then((b) => setRemarkCounts(b.counts || {}))
+      .catch(() => {})
+  }, [backend?.status, db.orders])
 
   const totals = useMemo(
     () => ({
@@ -239,42 +251,59 @@ export default function Orders({ tab, setTab, go }) {
     [db, filterOrder],
   )
 
-  const exportFiltered = () => {
-    if (tab === 'dispatch') {
-      exportRowsToExcel(
-        dispatchRows.map((d) => ({
-          'Dispatch Date': d.date,
-          Order: d.orderId,
-          'Model No': d.order?.modelNo || '',
-          Item: d.order?.item || '',
-          Qty: d.qty,
-          Unit: orderUnit(d.order),
-          'Recorded By': d.by || '',
-          Note: d.note || '',
-        })),
-        'Material Dispatches',
-        'yindu-dispatches.xlsx',
-      )
-    } else {
-      exportRowsToExcel(
-        filteredOrders.map((o) => ({
-          Order: o.id,
-          'Model No': o.modelNo,
-          Item: o.item,
-          Customer: o.customer,
-          Location: o.location,
-          'Order Date': o.orderDate,
-          'Delivery Date': o.deliveryDate || '',
-          Required: o.requiredQty,
-          Unit: o.unit,
-          Dispatched: o.done,
-          Pending: o.pending,
-          Status: o.status,
-          Notes: o.notes || '',
-        })),
-        'Orders',
-        'yindu-orders.xlsx',
-      )
+  const exportFiltered = async () => {
+    if (exporting) return
+    setExporting(true)
+    try {
+      if (backend?.status === 'online') {
+        if (tab === 'dispatch') {
+          await apiDownloadDispatchesExport({ orderCode: filterOrder, includeImages: true })
+        } else {
+          await apiDownloadOrdersExport({ q: orderSearch.trim() || undefined, status: statusFilter !== 'All' ? statusFilter : undefined, includeImages: true })
+        }
+        showToast('Exported with embedded model images')
+        return
+      }
+      if (tab === 'dispatch') {
+        exportRowsToExcel(
+          dispatchRows.map((d) => ({
+            'Dispatch Date': d.date,
+            Order: d.orderId,
+            'Model No': d.order?.modelNo || '',
+            Item: d.order?.item || '',
+            Qty: d.qty,
+            Unit: orderUnit(d.order),
+            'Recorded By': d.by || '',
+            Note: d.note || '',
+          })),
+          'Material Dispatches',
+          'yindu-dispatches.xlsx',
+        )
+      } else {
+        exportRowsToExcel(
+          filteredOrders.map((o) => ({
+            Order: o.id,
+            'Model No': o.modelNo,
+            Item: o.item,
+            Customer: o.customer,
+            Location: o.location,
+            'Order Date': o.orderDate,
+            'Delivery Date': o.deliveryDate || '',
+            Required: o.requiredQty,
+            Unit: o.unit,
+            Dispatched: o.done,
+            Pending: o.pending,
+            Status: o.status,
+            Remarks: o.remarks || o.notes || '',
+          })),
+          'Orders',
+          'yindu-orders.xlsx',
+        )
+      }
+    } catch (err) {
+      showToast(err?.message || 'Export failed.')
+    } finally {
+      setExporting(false)
     }
   }
 
@@ -457,6 +486,7 @@ export default function Orders({ tab, setTab, go }) {
                         </div>
 
                         <div className="mt-3 flex flex-wrap justify-end gap-1.5">
+                          <RemarksButton count={remarkCounts[String(o.id)] || 0} onClick={() => setRemarkTarget(o)} />
                           {o.model && (
                             <button type="button" className={btnSmall} onClick={() => go('model-detail', { modelNo: o.modelNo })}>
                               Model
@@ -562,6 +592,7 @@ export default function Orders({ tab, setTab, go }) {
                           </td>
                           <td className="sticky right-0 bg-white shadow-[-8px_0_12px_-10px_rgba(15,23,42,0.12)] group-hover:bg-slate-50">
                             <div className="flex justify-end gap-1.5">
+                              <RemarksButton count={remarkCounts[String(o.id)] || 0} onClick={() => setRemarkTarget(o)} />
                               {writable && (
                                 <button
                                   type="button"
@@ -877,8 +908,8 @@ export default function Orders({ tab, setTab, go }) {
                 )}
               </div>
             </Field>
-            <Field label="Notes">
-              <input className={inputCls} value={oForm.notes} onChange={(e) => setOForm((p) => ({ ...p, notes: e.target.value }))} />
+            <Field label="Remarks / Notes" hint="Saved to historical remarks trail without overwriting previous notes.">
+              <input className={inputCls} value={oForm.notes} onChange={(e) => setOForm((p) => ({ ...p, notes: e.target.value }))} placeholder="Enter order remarks…" />
             </Field>
             {oError && (
               <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-[12px] font-medium text-rose-700 sm:col-span-2">
@@ -973,7 +1004,7 @@ export default function Orders({ tab, setTab, go }) {
             <Field label="Dispatch date">
               <input type="date" className={inputCls} value={dForm.date} onChange={(e) => setDForm({ ...dForm, date: e.target.value })} />
             </Field>
-            <Field label="Note (courier, vehicle, carton…)" className="sm:col-span-2">
+            <Field label="Remarks / Note (courier, vehicle, carton…)" className="sm:col-span-2">
               <input className={inputCls} value={dForm.note} onChange={(e) => setDForm({ ...dForm, note: e.target.value })} />
             </Field>
             {dError && (
@@ -994,11 +1025,28 @@ export default function Orders({ tab, setTab, go }) {
         </Modal>
       )}
 
+      <RemarksModal
+        open={Boolean(remarkTarget)}
+        onClose={() => {
+          const prev = remarkTarget
+          setRemarkTarget(null)
+          if (prev?.id) {
+            apiFetchRemarksBatch('order', [prev.id]).then((b) => setRemarkCounts((p) => ({ ...p, ...(b.counts || {}) }))).catch(() => {})
+          }
+        }}
+        entityType="order"
+        entityId={remarkTarget?.id}
+        entityLabel={remarkTarget ? `${remarkTarget.id} · ${remarkTarget.modelNo}` : ''}
+        defaultType="update"
+        allowedTypes={['general', 'update', 'follow_up', 'dispatch']}
+        title={remarkTarget ? `Order Remarks · ${remarkTarget.id}` : ''}
+      />
+
       {confirmDeleteId && (
         <ConfirmDialog
-          title={`Delete order ${confirmDeleteId}?`}
-          message={`This will delete order ${confirmDeleteId} and all dispatch records associated with it. This action cannot be undone.`}
-          confirmLabel="Delete order"
+          title={`Move order ${confirmDeleteId} to Recycle Bin?`}
+          message={`Move order ${confirmDeleteId} and its dispatch records to Recently Deleted? You can restore them within 30 days.`}
+          confirmLabel="Move to Recycle Bin"
           onConfirm={() => deleteOrder(confirmDeleteId)}
           onClose={() => setConfirmDeleteId('')}
         />

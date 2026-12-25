@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Columns3, Download, History, IndianRupee, Loader2, Pencil, Plus, RotateCcw, Save, Search, Trash2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, Columns3, Download, History, IndianRupee, Loader2, Pencil, Plus, RotateCcw, Save, Search, Trash2 } from 'lucide-react'
 import {
   apiCreatePricing,
   apiDeletePricing,
+  apiDownloadPricingExport,
   apiFetchPricing,
+  apiFetchRemarksBatch,
   apiSaveCustomFields,
   apiUpdatePricing,
 } from '../lib/api.js'
-import { exportRowsToExcel } from '../lib/excel.js'
 import { useUnsavedChanges } from '../lib/navigation.jsx'
 import { fmtDate, fmtDateTime, fmtINR, todayISO, useStore } from '../lib/store.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
+import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import { Badge, ConfirmDialog, EmptyState, Field, Modal, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall, inputCls } from '../components/ui.jsx'
 
 export const PRICING_UNITS = [
@@ -66,10 +68,14 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
   const [toDate, setToDate] = useState('')
 
   const [historyTarget, setHistoryTarget] = useState(null)
+  const [remarkTarget, setRemarkTarget] = useState(null)
+  const [remarkCounts, setRemarkCounts] = useState({})
   const [confirmDelete, setConfirmDelete] = useState(null)
   const [colModalOpen, setColModalOpen] = useState(false)
+  const [colDrafts, setColDrafts] = useState([])
   const [newColLabel, setNewColLabel] = useState('')
   const [newColType, setNewColType] = useState('text')
+  const [exporting, setExporting] = useState(false)
 
   useUnsavedChanges(formOpen && dirty, 'Pricing Management')
 
@@ -85,8 +91,16 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
         from: fromDate || undefined,
         to: toDate || undefined,
       })
-      setItems(res.items || [])
+      const list = res.items || []
+      setItems(list)
       setCustomCols(res.custom_columns || [])
+      if (list.length) {
+        apiFetchRemarksBatch('pricing', list.map((x) => x.id))
+          .then((b) => setRemarkCounts(b.counts || {}))
+          .catch(() => {})
+      } else {
+        setRemarkCounts({})
+      }
     } catch (err) {
       showToast(err?.message || 'Could not load pricing records.')
     } finally {
@@ -148,29 +162,24 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
     }
   }
 
-  const exportExcel = () => {
-    exportRowsToExcel(
-      items.map((r) => {
-        const out = {
-          Code: r.pricing_code,
-          'Model Number': r.model_no,
-          'Rate / Price': r.rate,
-          Quantity: r.quantity,
-          Total: r.total_amount,
-          Unit: r.effective_unit,
-          'Factory Name': r.factory_name,
-          'Work Type': r.work_type,
-          Date: r.price_date,
-          Remarks: r.remarks,
-        }
-        customCols.forEach((c) => {
-          out[c.label] = r.extra_cols?.[c.key] ?? ''
-        })
-        return out
-      }),
-      'Pricing',
-      'yindu-pricing-management.xlsx',
-    )
+  const exportExcel = async () => {
+    setExporting(true)
+    try {
+      await apiDownloadPricingExport({
+        q: q.trim() || undefined,
+        factoryName: factoryFilter.trim() || undefined,
+        workType: workTypeFilter.trim() || undefined,
+        unit: unitFilter !== 'All' ? unitFilter : undefined,
+        from: fromDate || undefined,
+        to: toDate || undefined,
+        includeImages: true,
+      })
+      showToast('Exported Pricing Management with embedded images')
+    } catch (err) {
+      showToast(err?.message || 'Could not export pricing.')
+    } finally {
+      setExporting(false)
+    }
   }
 
   if (!canRead) {
@@ -190,11 +199,11 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
         sub="Manage multiple prices per model, factory-wise and work-type rates, measurement units, custom fields, automatic totals, and price change history."
         actions={
           <>
-            <button type="button" className={btnGhost} disabled={!items.length} onClick={exportExcel}>
-              <Download size={14} /> Export Excel
+            <button type="button" className={btnGhost} disabled={!items.length || exporting} onClick={exportExcel}>
+              {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Export Excel (with Images)
             </button>
             {canWrite && (
-              <button type="button" className={btnGhost} onClick={() => setColModalOpen(true)}>
+              <button type="button" className={btnGhost} onClick={() => { setColDrafts(customCols.map((c) => ({ ...c }))); setColModalOpen(true) }}>
                 <Columns3 size={14} /> Custom Fields
               </button>
             )}
@@ -292,6 +301,7 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
                     ))}
                     <td className="!text-right">
                       <span className="inline-flex items-center gap-1">
+                        <RemarksButton count={remarkCounts[String(r.id)] || 0} onClick={() => setRemarkTarget(r)} />
                         <button type="button" className={btnSmall} onClick={() => setHistoryTarget(r)} title="Price History">
                           <History size={12} />
                         </button>
@@ -453,15 +463,32 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
         </Modal>
       )}
 
+      <RemarksModal
+        open={Boolean(remarkTarget)}
+        onClose={() => {
+          const prev = remarkTarget
+          setRemarkTarget(null)
+          if (prev?.id) {
+            apiFetchRemarksBatch('pricing', [prev.id]).then((b) => setRemarkCounts((p) => ({ ...p, ...(b.counts || {}) }))).catch(() => {})
+          }
+        }}
+        entityType="pricing"
+        entityId={remarkTarget?.id}
+        entityLabel={remarkTarget ? `${remarkTarget.pricing_code} · ${remarkTarget.model_no}` : ''}
+        title={remarkTarget ? `Pricing Remarks · ${remarkTarget.pricing_code}` : ''}
+      />
+
       {colModalOpen && (
-        <Modal title="Custom Columns · Pricing Management" onClose={() => setColModalOpen(false)}>
+        <Modal title="Custom Columns · Pricing Management" sub="Add, rename, reorder, change types, or remove columns (removed columns move to Recycle Bin)." onClose={() => setColModalOpen(false)}>
           <div className="space-y-4">
             <form
               onSubmit={async (e) => {
                 e.preventDefault()
                 if (!newColLabel.trim()) return
                 const key = newColLabel.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || `col_${Date.now()}`
-                await handleSaveCols([...customCols, { key, label: newColLabel.trim(), type: newColType }])
+                const next = [...colDrafts, { key, label: newColLabel.trim(), type: newColType }]
+                setColDrafts(next)
+                await handleSaveCols(next)
                 setNewColLabel('')
               }}
               className="flex flex-wrap items-end gap-2"
@@ -474,20 +501,37 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
                   <option value="text">Text</option>
                   <option value="number">Number</option>
                   <option value="date">Date</option>
+                  <option value="currency">Currency</option>
+                  <option value="multiline">Multi-line</option>
                 </select>
               </Field>
               <button type="submit" className={btnPrimary}><Plus size={14} /> Add</button>
             </form>
             <div className="space-y-2 border-t border-slate-100 pt-3">
-              {customCols.map((c) => (
-                <div key={c.key} className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[12px]">
-                  <span><strong>{c.label}</strong> <span className="font-mono text-slate-500">({c.type})</span></span>
-                  <button type="button" className={btnSmall} onClick={() => handleSaveCols(customCols.filter((x) => x.key !== c.key))}>
-                    <Trash2 size={12} /> Remove
+              {colDrafts.map((c, idx) => (
+                <div key={c.key} className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[12px]">
+                  <div className="flex gap-1">
+                    <button type="button" disabled={idx === 0} onClick={() => { const n = [...colDrafts]; [n[idx - 1], n[idx]] = [n[idx], n[idx - 1]]; setColDrafts(n) }} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white disabled:opacity-35"><ArrowUp size={12} /></button>
+                    <button type="button" disabled={idx === colDrafts.length - 1} onClick={() => { const n = [...colDrafts]; [n[idx + 1], n[idx]] = [n[idx], n[idx + 1]]; setColDrafts(n) }} className="flex h-7 w-7 items-center justify-center rounded border border-slate-200 bg-white disabled:opacity-35"><ArrowDown size={12} /></button>
+                  </div>
+                  <input className="inp !h-8 min-w-[120px] flex-1 !bg-white !text-[12px]" value={c.label} onChange={(e) => setColDrafts((p) => p.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))} />
+                  <select className="inp !h-8 !w-auto !bg-white !text-[12px]" value={c.type || 'text'} onChange={(e) => setColDrafts((p) => p.map((x, i) => (i === idx ? { ...x, type: e.target.value } : x)))}>
+                    <option value="text">Text</option>
+                    <option value="number">Number</option>
+                    <option value="date">Date</option>
+                    <option value="currency">Currency</option>
+                    <option value="multiline">Multi-line</option>
+                  </select>
+                  <button type="button" className={btnSmall} onClick={() => setColDrafts((p) => p.filter((_, i) => i !== idx))}>
+                    <Trash2 size={12} />
                   </button>
                 </div>
               ))}
-              {!customCols.length && <p className="text-[12px] text-slate-500">No custom columns added yet.</p>}
+              {!colDrafts.length && <p className="text-[12px] text-slate-500">No custom columns added yet.</p>}
+            </div>
+            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+              <button type="button" className={btnGhost} onClick={() => setColModalOpen(false)}>Close</button>
+              <button type="button" className={btnPrimary} onClick={async () => { await handleSaveCols(colDrafts); setColModalOpen(false) }}>Save Columns</button>
             </div>
           </div>
         </Modal>
@@ -495,14 +539,14 @@ export default function PricingManagement({ go, initialModelNo = '' }) {
 
       {confirmDelete && (
         <ConfirmDialog
-          title={`Delete pricing ${confirmDelete.pricing_code}?`}
-          message={`Remove this price entry for ${confirmDelete.model_no || 'this model'} permanently?`}
-          confirmLabel="Delete"
+          title={`Move pricing ${confirmDelete.pricing_code} to Recycle Bin?`}
+          message={`Move this price entry for ${confirmDelete.model_no || 'this model'} to Recently Deleted? You can restore it within 30 days.`}
+          confirmLabel="Move to Recycle Bin"
           onConfirm={async () => {
             await apiDeletePricing(confirmDelete.id)
             setConfirmDelete(null)
             await loadData()
-            showToast('Pricing entry deleted')
+            showToast('Pricing entry moved to Recently Deleted (Recycle Bin)')
           }}
           onClose={() => setConfirmDelete(null)}
         />

@@ -185,14 +185,20 @@ export default function Catalogue({ go, query, setQuery }) {
   const handleExportExcel = async () => {
     if (!totalCount || exporting) return
     setExporting(true)
+    const [yrStr, moStr] = monthYear ? monthYear.split('-') : ['', '']
     try {
       await exportModelsExcel({
         models: localFiltered.length ? localFiltered : pageItems,
         q: query,
         category: category === 'All Models' ? '' : category,
         maker: maker === 'All' ? '' : maker,
+        dateField: fromDate || toDate || monthYear ? dateField : '',
+        from: fromDate,
+        to: toDate,
+        year: yrStr,
+        month: moStr,
       })
-      showToast(`Exported ${totalCount} model(s) to Excel`)
+      showToast(`Exported ${totalCount} model(s) with embedded photographs`)
     } catch (err) {
       showToast(err?.message || 'Could not export models to Excel.')
     } finally {
@@ -472,6 +478,11 @@ export default function Catalogue({ go, query, setQuery }) {
                         {(m.photoCount ?? m.photos.length)} photo{(m.photoCount ?? m.photos.length) === 1 ? '' : 's'}
                       </span>
                     </div>
+                    {m.remarks && (
+                      <div className="mt-1 truncate text-[11px] text-amber-800/90" title={m.remarks}>
+                        Note: {m.remarks}
+                      </div>
+                    )}
                     <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 pt-2.5 text-[11.5px]">
                       <span className="min-w-0 truncate text-slate-500">{m.maker || fmtDate(m.modelDate || m.createdAt)}</span>
                       <span className="flex shrink-0 items-center gap-1.5">
@@ -542,6 +553,7 @@ export default function Catalogue({ go, query, setQuery }) {
                     <th scope="col">Category</th>
                     <th scope="col">Maker</th>
                     <th scope="col">Material</th>
+                    <th scope="col">Remarks</th>
                     <th scope="col">Photos</th>
                     <th scope="col">Cost</th>
                     <th scope="col" className="!text-right">Action</th>
@@ -562,6 +574,7 @@ export default function Catalogue({ go, query, setQuery }) {
                       <td>{m.category}</td>
                       <td>{m.maker || '—'}</td>
                       <td className="max-w-[160px] truncate text-slate-600">{m.material || '—'}</td>
+                      <td className="max-w-[180px] truncate text-[12px] text-slate-600">{m.remarks || '—'}</td>
                       <td className="font-mono tabular-nums">{m.photoCount ?? m.photos.length}</td>
                       <td className="font-mono font-bold text-slate-900 tabular-nums">{fmtINR(m.cost)}</td>
                       <td className="!text-right">

@@ -411,9 +411,13 @@ class ErpFeaturesTests(unittest.TestCase):
         out_wb = load_workbook(io.BytesIO(r_exp.content))
         out_ws = out_wb.active
         exported_headers = [c.value for c in out_ws[1]]
+        self.assertIn("Entry Date", exported_headers)
         self.assertIn("Model Number", exported_headers)
         self.assertIn("Buyer PO", exported_headers)
-        self.assertEqual(out_ws.cell(row=2, column=1).value, "M-RENAMED-99")
+        entry_col = exported_headers.index("Entry Date") + 1
+        model_col = exported_headers.index("Model Number") + 1
+        self.assertEqual(out_ws.cell(row=2, column=entry_col).value, "2026-12-03")
+        self.assertEqual(out_ws.cell(row=2, column=model_col).value, "M-RENAMED-99")
 
     def test_06_model_date_filters_and_pagination(self) -> None:
         r = self.client.get("/api/models?date_field=model_date&from=2026-11-18&to=2026-11-22&limit=1", headers=self.emp_headers)
@@ -638,77 +642,85 @@ class ErpFeaturesTests(unittest.TestCase):
         self.assertGreaterEqual(len(r_hist.json()["items"]), 1)
 
     def test_10_hierarchical_year_month_daily_sheets_and_unlimited_columns(self) -> None:
-        # Auto-create daily sheet for 2026-12-04 (also ensures 2026 -> December folder exists)
+        # Year -> Month organization only: ensure-daily resolves to the monthly folder without creating daily sheets
         r_d4 = self.client.post(
             "/api/monthly-sheets/ensure-daily",
             headers=self.owner_headers,
             json={"date": "2026-12-04"},
         )
-        self.assertEqual(r_d4.status_code, 201, r_d4.text)
+        self.assertEqual(r_d4.status_code, 200, r_d4.text)
         d4 = r_d4.json()["sheet"]
         parent_id = r_d4.json()["parent"]["id"]
-        self.assertEqual(d4["record_type"], "daily")
-        self.assertEqual(d4["day"], 4)
-        self.assertEqual(d4["record_date"], "2026-12-04")
+        self.assertEqual(d4["id"], parent_id)
+        self.assertEqual(d4["record_type"], "monthly")
+        self.assertTrue(r_d4.json().get("daily_folders_disabled"))
 
-        # Generate ALL 31 days for December 2026
-        r_all = self.client.post(
+        # Explicit separate daily folder creation is disabled
+        r_no_daily = self.client.post(
             f"/api/monthly-sheets/{parent_id}/daily",
             headers=self.owner_headers,
             json={"generate_all_days": True},
         )
-        self.assertEqual(r_all.status_code, 201, r_all.text)
-        self.assertEqual(len(r_all.json()["daily_sheets"]), 31)
+        self.assertEqual(r_no_daily.status_code, 400, r_no_daily.text)
 
-        # Add 12 custom columns (> 8-column limit removed! Total = 11 standard + 12 custom = 23 cols)
+        # Add 12 custom columns (> 8-column limit removed!)
         custom_cols = [{"key": f"custom_field_{i}", "label": f"Custom Col {i}", "type": "text"} for i in range(1, 13)]
         r_cols = self.client.patch(
-            f"/api/monthly-sheets/{d4['id']}",
+            f"/api/monthly-sheets/{parent_id}",
             headers=self.owner_headers,
             json={"custom_columns": custom_cols},
         )
         self.assertEqual(r_cols.status_code, 200, r_cols.text)
         self.assertEqual(len(r_cols.json()["sheet"]["custom_columns"]), 12)
 
-        # Add row with values in all 12 custom columns
+        # Add row retaining its actual entry_date (2026-12-04) inside the monthly folder
         extra_vals = {f"custom_field_{i}": f"Val {i}" for i in range(1, 13)}
         r_row = self.client.post(
-            f"/api/monthly-sheets/{d4['id']}/rows",
+            f"/api/monthly-sheets/{parent_id}/rows",
             headers=self.owner_headers,
-            json={"model_no": "M-RENAMED-99", "quantity": "40", "remarks": "Day 4 entry", "extra_cols": extra_vals},
+            json={
+                "model_no": "M-RENAMED-99",
+                "entry_date": "2026-12-04",
+                "quantity": "40",
+                "remarks": "Day 4 entry",
+                "extra_cols": extra_vals,
+            },
         )
         self.assertEqual(r_row.status_code, 201, r_row.text)
         row_obj = r_row.json()["row"]
+        self.assertEqual(row_obj["entry_date"], "2026-12-04")
         self.assertEqual(row_obj["extra_cols"]["custom_field_12"], "Val 12")
 
         # Optimistic concurrency on row edit
         r_row_stale = self.client.patch(
-            f"/api/monthly-sheets/{d4['id']}/rows/{row_obj['id']}",
+            f"/api/monthly-sheets/{parent_id}/rows/{row_obj['id']}",
             headers=self.owner_headers,
             json={"remarks": "Conflict", "expected_version": row_obj["version"] - 1},
         )
         self.assertEqual(r_row_stale.status_code, 409)
 
-        # Folder tree endpoint returns Year -> Month -> Daily Files
+        # Folder tree returns strictly Year -> Month (no separate daily_sheets)
         r_tree = self.client.get("/api/monthly-sheets/tree?year=2026", headers=self.emp_headers)
         self.assertEqual(r_tree.status_code, 200)
         yr_2026 = r_tree.json()["years"][0]
         self.assertEqual(yr_2026["year"], 2026)
         dec_node = next((m for m in yr_2026["months"] if m["id"] == parent_id), None)
         self.assertIsNotNone(dec_node)
-        self.assertEqual(len(dec_node["daily_sheets"]), 31)
+        self.assertEqual(dec_node.get("daily_sheets", []), [])
 
-        # Cross-month/day search finds Day 4 entry
+        # Cross-month search finds the entry inside December 2026
         r_srch = self.client.get("/api/monthly-sheets/search?q=Val+12&year=2026&month=12", headers=self.emp_headers)
         self.assertEqual(r_srch.status_code, 200)
         self.assertEqual(r_srch.json()["total"], 1)
-        self.assertEqual(r_srch.json()["items"][0]["day"], 4)
+        self.assertEqual(r_srch.json()["items"][0]["entry_date"], "2026-12-04")
 
-        # Multi-tab Excel export of the Monthly folder includes daily tabs
-        r_exp = self.client.get(f"/api/monthly-sheets/{parent_id}/export?include_daily=true&include_images=false", headers=self.owner_headers)
+        # Single-sheet Excel export contains all 12 custom columns + row data
+        r_exp = self.client.get(f"/api/monthly-sheets/{parent_id}/export?include_images=false", headers=self.owner_headers)
         self.assertEqual(r_exp.status_code, 200)
         out_wb = load_workbook(io.BytesIO(r_exp.content))
-        self.assertGreater(len(out_wb.sheetnames), 10)
+        self.assertEqual(len(out_wb.sheetnames), 1)
+        exported_headers = [c.value for c in out_wb.active[1]]
+        self.assertIn("Custom Col 12", exported_headers)
 
     def test_11_fast_numpy_cached_image_search_with_costing_and_pagination(self) -> None:
         r_s = self.client.post(

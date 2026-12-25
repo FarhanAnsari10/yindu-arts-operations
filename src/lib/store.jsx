@@ -75,12 +75,13 @@ export const PERMISSIONS = {
   owner: [
     'catalogue:write', 'catalogue:delete', 'orders:write', 'orders:followup', 'dispatch:write',
     'samples:write', 'pricing:read', 'pricing:write', 'costing_papers:read', 'costing_papers:write',
-    'excel:import', 'allocations:approve', 'users:manage', 'settings:manage', 'reports:export',
+    'excel:import', 'allocations:approve', 'recycle_bin:read', 'recycle_bin:restore', 'recycle_bin:delete_permanent',
+    'users:manage', 'settings:manage', 'reports:export',
   ],
   admin: [
     'catalogue:write', 'orders:write', 'orders:followup', 'dispatch:write',
     'samples:write', 'pricing:read', 'pricing:write', 'costing_papers:read', 'costing_papers:write',
-    'excel:import', 'reports:export',
+    'excel:import', 'recycle_bin:read', 'recycle_bin:restore', 'reports:export',
   ],
   sample_head: ['catalogue:write', 'samples:write', 'orders:followup', 'costing_papers:read'],
   order_manager: ['catalogue:write', 'orders:write', 'orders:followup', 'costing_papers:read', 'reports:export'],
@@ -152,6 +153,7 @@ function normalizeApiOrder(o) {
     dispatchDate: o.dispatch_date || '',
     deliveryDate: o.delivery_date || '',
     notes: o.notes || '',
+    remarks: o.remarks || o.notes || '',
     createdByName: o.created_by_name || '',
     fromBackend: true,
   }
@@ -186,6 +188,7 @@ function normalizeApiAllocation(a) {
     shortageQty: a.shortage_qty,
     availabilityStatus: a.availability_status || 'Unregistered',
     note: a.note || '',
+    remarks: a.remarks || a.note || '',
     status: a.status || 'Pending',
     requestedBy: a.requested_by_uid || '',
     requestedByName: a.requested_by_name || '',
@@ -759,6 +762,7 @@ export function StoreProvider({ children }) {
           dispatch_date: fields.dispatchDate || '',
           delivery_date: fields.deliveryDate || '',
           notes: fields.notes || '',
+          remarks: fields.remarks || fields.notes || '',
         })
         const created = normalizeApiOrder(res.order)
         patch((d) => {
@@ -794,6 +798,7 @@ export function StoreProvider({ children }) {
         dispatchDate: 'dispatch_date',
         deliveryDate: 'delivery_date',
         notes: 'notes',
+        remarks: 'remarks',
       }
       for (const [k, v] of Object.entries(fields || {})) {
         if (v === undefined) continue
@@ -868,6 +873,7 @@ export function StoreProvider({ children }) {
           qty_label: fields.qty || '',
           model_no: fields.modelNo || '',
           note: fields.note || '',
+          remarks: fields.remarks || fields.note || '',
         })
         const created = normalizeApiAllocation(res.allocation)
         patch((d) => {
@@ -1054,7 +1060,7 @@ export function StoreProvider({ children }) {
     updateSettings(fields) {
       patch((d) => { Object.assign(d.settings, fields); log(d, currentUser, 'Settings updated', d.settings.company) }, 'Settings saved')
     },
-    async exportModelsExcel({ models = db.models, q = '', category = '', maker = '', filename = 'yindu-model-catalogue.xlsx' } = {}) {
+    async exportModelsExcel({ models = db.models, q = '', category = '', maker = '', dateField = '', from = '', to = '', year = '', month = '', filename = 'yindu-model-catalogue.xlsx' } = {}) {
       let isOnline = backend.status === 'online'
       if (!isOnline) {
         const h = await apiHealth()
@@ -1070,7 +1076,7 @@ export function StoreProvider({ children }) {
         }
       }
       if (isOnline) {
-        await apiDownloadModelsExcel({ q, category, maker, filename })
+        await apiDownloadModelsExcel({ q, category, maker, dateField, from, to, year, month, includeImages: true, filename })
       } else {
         exportModelsToExcel(models, filename)
       }

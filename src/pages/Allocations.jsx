@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ArrowDownUp, Boxes, Check, Clock, History, ImagePlus, Loader2, PackageCheck, Plus, Save, ShieldAlert, Sparkles, X } from 'lucide-react'
-import { apiGetModelMaterials, apiSaveModelMaterials } from '../lib/api.js'
+import { AlertTriangle, ArrowDownUp, Boxes, Check, Clock, Download, History, ImagePlus, Loader2, PackageCheck, Plus, Save, ShieldAlert, Sparkles, X } from 'lucide-react'
+import { apiDownloadAllocationsExport, apiFetchRemarksBatch, apiGetModelMaterials, apiSaveModelMaterials } from '../lib/api.js'
 import { filesToDataURLs } from '../lib/clip.js'
 import { CATEGORIES } from '../lib/seed.js'
 import { fmtDateTime, fmtINR, todayISO, useStore } from '../lib/store.jsx'
 import { ModelSelector } from '../components/ModelPicker.jsx'
+import { RemarksButton, RemarksModal } from '../components/RemarksPanel.jsx'
 import { Badge, EmptyState, Field, PageHeader, StatCard, avatarCls, btnGhost, btnPrimary, btnSmall, inputCls, statusTone } from '../components/ui.jsx'
 
 const FILTERS = ['All', 'Pending', 'Approved', 'Rejected']
@@ -70,6 +71,9 @@ export default function Allocations() {
   const [restockTarget, setRestockTarget] = useState(null)
   const [restockDelta, setRestockDelta] = useState('')
   const [restockNote, setRestockNote] = useState('')
+  const [remarkTarget, setRemarkTarget] = useState(null)
+  const [allocRemarkCounts, setAllocRemarkCounts] = useState({})
+  const [matRemarkCounts, setMatRemarkCounts] = useState({})
 
   const canManageStock = can('orders:write')
   const isOnline = backend?.status === 'online'
@@ -77,6 +81,20 @@ export default function Allocations() {
   useEffect(() => {
     if (isOnline) refreshMaterials()
   }, [isOnline, refreshMaterials])
+
+  useEffect(() => {
+    if (!isOnline) return
+    if (db.allocations.length) {
+      apiFetchRemarksBatch('allocation', db.allocations.map((a) => a.id))
+        .then((b) => setAllocRemarkCounts(b.counts || {}))
+        .catch(() => {})
+    }
+    if (materials.length) {
+      apiFetchRemarksBatch('material', materials.map((m) => m.id))
+        .then((b) => setMatRemarkCounts(b.counts || {}))
+        .catch(() => {})
+    }
+  }, [isOnline, db.allocations, materials])
 
   const loadBomForModel = async (modelNo) => {
     if (!modelNo || !isOnline) {
@@ -577,13 +595,13 @@ export default function Allocations() {
                   </div>
                 )}
 
-                <Field label="Note for Owner">
+                <Field label="Remarks / Note for Owner">
                   <textarea
                     className={inputCls}
                     rows={2}
                     value={form.note}
                     onChange={(e) => setForm({ ...form, note: e.target.value })}
-                    placeholder="Urgency, order reference, or Karigar issue note…"
+                    placeholder="Urgency, order reference, remarks (preserved in history)…"
                   />
                 </Field>
                 <button type="submit" disabled={submittingReq} className={`${btnPrimary} justify-center`}>
@@ -618,9 +636,16 @@ export default function Allocations() {
                   </button>
                 ))}
               </div>
-              <label className="flex cursor-pointer items-center gap-2 text-[12px] font-medium text-slate-600">
-                <input type="checkbox" className="inp-check" checked={mineOnly} onChange={(e) => setMineOnly(e.target.checked)} /> Only mine
-              </label>
+              <div className="flex items-center gap-2">
+                {can('reports:export') && isOnline && (
+                  <button type="button" className={btnSmall} onClick={() => apiDownloadAllocationsExport().catch((e) => showToast(e?.message || 'Export failed'))}>
+                    <Download size={12} /> Export Excel
+                  </button>
+                )}
+                <label className="flex cursor-pointer items-center gap-2 text-[12px] font-medium text-slate-600">
+                  <input type="checkbox" className="inp-check" checked={mineOnly} onChange={(e) => setMineOnly(e.target.checked)} /> Only mine
+                </label>
+              </div>
             </div>
 
             {visible.length ? (
@@ -666,6 +691,20 @@ export default function Allocations() {
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
+                          <RemarksButton
+                            label="Remarks"
+                            count={allocRemarkCounts[String(a.id)] || 0}
+                            onClick={() =>
+                              setRemarkTarget({
+                                entityType: 'allocation',
+                                entityId: a.id,
+                                entityLabel: `${a.id} · ${a.material}`,
+                                defaultType: 'approval',
+                                allowedTypes: ['general', 'approval', 'rejection', 'update'],
+                                title: `Allocation Remarks · ${a.id}`,
+                              })
+                            }
+                          />
                           <button
                             type="button"
                             className={btnSmall}
@@ -854,7 +893,7 @@ export default function Allocations() {
                   <th scope="col">Reorder At</th>
                   <th scope="col">Unit Cost</th>
                   <th scope="col">Status</th>
-                  {canManageStock && <th scope="col" className="!text-right">Action</th>}
+                  <th scope="col" className="!text-right">Remarks / Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -868,13 +907,26 @@ export default function Allocations() {
                     <td className="font-mono text-slate-500 tabular-nums">{m.reorder_level} {m.unit}</td>
                     <td className="font-mono tabular-nums">{fmtINR(m.unit_cost)}</td>
                     <td><Badge tone={availTone(m.status)} dot>{m.status}</Badge></td>
-                    {canManageStock && (
-                      <td className="!text-right">
-                        <button type="button" className={btnSmall} onClick={() => setRestockTarget(m)}>
-                          <ArrowDownUp size={12} /> Restock / Adjust
-                        </button>
-                      </td>
-                    )}
+                    <td className="!text-right">
+                      <span className="inline-flex items-center gap-1.5">
+                        <RemarksButton
+                          count={matRemarkCounts[String(m.id)] || 0}
+                          onClick={() =>
+                            setRemarkTarget({
+                              entityType: 'material',
+                              entityId: m.id,
+                              entityLabel: `${m.code} · ${m.name}`,
+                              title: `Material Remarks · ${m.name}`,
+                            })
+                          }
+                        />
+                        {canManageStock && (
+                          <button type="button" className={btnSmall} onClick={() => setRestockTarget(m)}>
+                            <ArrowDownUp size={12} /> Restock / Adjust
+                          </button>
+                        )}
+                      </span>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -927,6 +979,26 @@ export default function Allocations() {
           )}
         </section>
       )}
+
+      <RemarksModal
+        open={Boolean(remarkTarget)}
+        onClose={() => {
+          const prev = remarkTarget
+          setRemarkTarget(null)
+          if (prev?.entityType === 'allocation' && prev.entityId) {
+            apiFetchRemarksBatch('allocation', [prev.entityId]).then((b) => setAllocRemarkCounts((p) => ({ ...p, ...(b.counts || {}) }))).catch(() => {})
+          }
+          if (prev?.entityType === 'material' && prev.entityId) {
+            apiFetchRemarksBatch('material', [prev.entityId]).then((b) => setMatRemarkCounts((p) => ({ ...p, ...(b.counts || {}) }))).catch(() => {})
+          }
+        }}
+        entityType={remarkTarget?.entityType}
+        entityId={remarkTarget?.entityId}
+        entityLabel={remarkTarget?.entityLabel}
+        defaultType={remarkTarget?.defaultType || 'general'}
+        allowedTypes={remarkTarget?.allowedTypes || null}
+        title={remarkTarget?.title}
+      />
     </>
   )
 }

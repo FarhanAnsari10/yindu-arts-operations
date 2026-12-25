@@ -19,10 +19,10 @@ export default function AddModel({ go }) {
       const raw = sessionStorage.getItem(DRAFT_KEY)
       if (raw) {
         const parsed = JSON.parse(raw)
-        if (parsed && typeof parsed === 'object') return { modelNo: '', name: '', category: CATEGORIES[0], maker: '', material: '', cost: '', modelDate: todayISO(), description: '', ...parsed }
+        if (parsed && typeof parsed === 'object') return { modelNo: '', name: '', category: CATEGORIES[0], maker: '', material: '', cost: '', modelDate: todayISO(), description: '', remarks: '', ...parsed }
       }
     } catch { /* ignore */ }
-    return { modelNo: '', name: '', category: CATEGORIES[0], maker: '', material: '', cost: '', modelDate: todayISO(), description: '' }
+    return { modelNo: '', name: '', category: CATEGORIES[0], maker: '', material: '', cost: '', modelDate: todayISO(), description: '', remarks: '' }
   })
   const [backgroundEmbed, setBackgroundEmbed] = useState(false)
   const [photos, setPhotos] = useState([])
@@ -41,7 +41,7 @@ export default function AddModel({ go }) {
   const cameraRef = useRef(null)
 
   const isDirty = Boolean(
-    form.modelNo.trim() || form.name.trim() || form.maker.trim() || form.material.trim() || form.description.trim() || photos.length || workItems.length || pendingPapers.length,
+    form.modelNo.trim() || form.name.trim() || form.maker.trim() || form.material.trim() || form.description.trim() || form.remarks.trim() || photos.length || workItems.length || pendingPapers.length,
   )
   useUnsavedChanges(isDirty && !saving, 'Add New Model')
 
@@ -371,6 +371,15 @@ export default function AddModel({ go }) {
                   value={form.description}
                   onChange={(e) => setForm({ ...form, description: e.target.value })}
                   placeholder="Stitch notes, color variations, or customer notes…"
+                />
+              </Field>
+              <Field label="Remarks" hint="Saved to this model's historical remarks timeline (employee name, date & time tracked automatically)." className="sm:col-span-2">
+                <textarea
+                  className={inputCls}
+                  rows={2}
+                  value={form.remarks}
+                  onChange={(e) => setForm({ ...form, remarks: e.target.value })}
+                  placeholder="Add initial remarks, client preference, finishing instructions…"
                 />
               </Field>
             </div>

@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { Activity, BarChart3, Download, FileSpreadsheet, Search } from 'lucide-react'
+import { apiDownloadAllocationsExport, apiDownloadOrdersExport } from '../lib/api.js'
 import { exportRowsToExcel } from '../lib/excel.js'
 import { dispatchedQty, fmtDate, fmtDateTime, orderStatus, useStore } from '../lib/store.jsx'
 import { Badge, EmptyState, PageHeader, StatCard, btnPrimary, btnSmall } from '../components/ui.jsx'
@@ -51,7 +52,7 @@ function ReportTable({ title, sub, rows, cols, onExport, canExport, max = 10 }) 
 }
 
 export default function Reports() {
-  const { db, exportModelsExcel, can, showToast } = useStore()
+  const { db, backend, exportModelsExcel, can, showToast } = useStore()
   const [logQuery, setLogQuery] = useState('')
   const [logPage, setLogPage] = useState(1)
   const canExport = can('reports:export')
@@ -88,25 +89,26 @@ export default function Reports() {
             <button
               type="button"
               className={btnPrimary}
-              onClick={() =>
-                exp(
-                  db.orders.map((o) => [
-                    o.id,
-                    o.modelNo,
-                    o.item,
-                    o.customer,
-                    o.orderDate,
-                    o.requiredQty,
-                    o.unit || 'pcs',
-                    dispatchedQty(o.id, db.dispatches),
-                    Math.max(0, o.requiredQty - dispatchedQty(o.id, db.dispatches)),
-                    orderStatus(o, db.dispatches),
-                  ]),
-                  'Orders',
-                  'yindu-orders-report.xlsx',
-                  ['Order', 'Model No', 'Item', 'Customer', 'Order Date', 'Required', 'Unit', 'Dispatched', 'Pending', 'Status'],
-                )
-              }
+              onClick={async () => {
+                try {
+                  if (backend?.status === 'online') {
+                    await apiDownloadOrdersExport({ includeImages: true }, 'yindu-orders-report.xlsx')
+                    showToast('Orders report exported with embedded model images')
+                    return
+                  }
+                  exp(
+                    db.orders.map((o) => [
+                      o.id, o.modelNo, o.item, o.customer, o.orderDate, o.requiredQty, o.unit || 'pcs',
+                      dispatchedQty(o.id, db.dispatches), Math.max(0, o.requiredQty - dispatchedQty(o.id, db.dispatches)), orderStatus(o, db.dispatches),
+                    ]),
+                    'Orders',
+                    'yindu-orders-report.xlsx',
+                    ['Order', 'Model No', 'Item', 'Customer', 'Order Date', 'Required', 'Unit', 'Dispatched', 'Pending', 'Status'],
+                  )
+                } catch (err) {
+                  showToast(err?.message || 'Could not export orders report.')
+                }
+              }}
             >
               <Download size={14} /> Export orders report
             </button>
@@ -142,45 +144,45 @@ export default function Reports() {
             },
             {
               title: 'Orders & Dispatches',
-              sub: `${db.orders.length} orders · ${db.dispatches.length} dispatches`,
-              fn: () =>
-                exp(
-                  db.orders.map((o) => [
-                    o.id,
-                    o.modelNo,
-                    o.item,
-                    o.customer,
-                    o.orderDate,
-                    o.requiredQty,
-                    o.unit || 'pcs',
-                    dispatchedQty(o.id, db.dispatches),
-                    orderStatus(o, db.dispatches),
-                  ]),
-                  'Orders & Dispatches',
-                  'yindu-report-orders-dispatches.xlsx',
-                  ['Order', 'Model No', 'Item', 'Customer', 'Order Date', 'Required', 'Unit', 'Dispatched', 'Status'],
-                ),
+              sub: `${db.orders.length} orders · ${db.dispatches.length} dispatches (includes embedded photos)`,
+              fn: async () => {
+                try {
+                  if (backend?.status === 'online') {
+                    await apiDownloadOrdersExport({ includeImages: true }, 'yindu-report-orders-dispatches.xlsx')
+                    showToast('Orders & Dispatches exported with embedded model images')
+                    return
+                  }
+                  exp(
+                    db.orders.map((o) => [o.id, o.modelNo, o.item, o.customer, o.orderDate, o.requiredQty, o.unit || 'pcs', dispatchedQty(o.id, db.dispatches), orderStatus(o, db.dispatches)]),
+                    'Orders & Dispatches',
+                    'yindu-report-orders-dispatches.xlsx',
+                    ['Order', 'Model No', 'Item', 'Customer', 'Order Date', 'Required', 'Unit', 'Dispatched', 'Status'],
+                  )
+                } catch (err) {
+                  showToast(err?.message || 'Could not export orders.')
+                }
+              },
             },
             {
               title: 'Material Allocations',
               sub: `${db.allocations.length} requests · ${db.allocations.filter((a) => a.status === 'Pending').length} pending`,
-              fn: () =>
-                exp(
-                  db.allocations.map((a) => [
-                    a.id,
-                    a.material,
-                    a.qty,
-                    a.modelNo,
-                    a.requestedByName,
-                    fmtDateTime(a.createdAt),
-                    a.status,
-                    a.decidedByName,
-                    fmtDateTime(a.decidedAt),
-                  ]),
-                  'Material Allocations',
-                  'yindu-report-allocations-list.xlsx',
-                  ['ID', 'Material', 'Qty', 'Model No', 'Requested By', 'Submitted', 'Status', 'Decided By', 'Decided At'],
-                ),
+              fn: async () => {
+                try {
+                  if (backend?.status === 'online') {
+                    await apiDownloadAllocationsExport('yindu-report-allocations-list.xlsx')
+                    showToast('Material Allocations exported with embedded images & remarks')
+                    return
+                  }
+                  exp(
+                    db.allocations.map((a) => [a.id, a.material, a.qty, a.modelNo, a.requestedByName, fmtDateTime(a.createdAt), a.status, a.decidedByName, fmtDateTime(a.decidedAt)]),
+                    'Material Allocations',
+                    'yindu-report-allocations-list.xlsx',
+                    ['ID', 'Material', 'Qty', 'Model No', 'Requested By', 'Submitted', 'Status', 'Decided By', 'Decided At'],
+                  )
+                } catch (err) {
+                  showToast(err?.message || 'Could not export allocations.')
+                }
+              },
             },
           ].map((r) => (
             <li key={r.title} className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 transition hover:bg-slate-50 sm:flex-nowrap sm:px-6">

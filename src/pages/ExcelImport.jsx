@@ -1,9 +1,10 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { CalendarDays, CalendarRange, Copy, Database, Download, FileSpreadsheet, FileUp, ImagePlus, Loader2, Search, Trash2, TriangleAlert, Upload, X } from 'lucide-react'
-import { apiDownloadExcelExport, apiImportCatalogueExcel } from '../lib/api.js'
+import { apiDownloadExcelExport, apiFetchRecycleBin, apiImportCatalogueExcel } from '../lib/api.js'
 import { TARGET_FIELDS, autoMapHeaders, buildRecords, downloadTemplate, exportRecordsToExcel, findDuplicates, parseWorkbook, recognizedDateFields } from '../lib/excel.js'
 import { fmtDateTime, useStore } from '../lib/store.jsx'
 import MonthlyOrderManager from '../components/MonthlyOrderManager.jsx'
+import RecycleBinPanel from '../components/RecycleBinPanel.jsx'
 import { Badge, ConfirmDialog, PageHeader, StatCard, btnGhost, btnPrimary, btnSmall } from '../components/ui.jsx'
 
 export default function ExcelImport({ go }) {
@@ -41,7 +42,17 @@ export default function ExcelImport({ go }) {
   const [dragOver, setDragOver] = useState(false)
   const [lastImport, setLastImport] = useState('')
   const [confirmBatch, setConfirmBatch] = useState(null)
-  const [modeTab, setModeTab] = useState('monthly') // monthly | bulk
+  const [modeTab, setModeTab] = useState('monthly') // monthly | bulk | recycle
+  const [binCount, setBinCount] = useState(null)
+  const [sheetRefreshToken, setSheetRefreshToken] = useState(0)
+
+  const canReadBin = can('recycle_bin:read')
+  useEffect(() => {
+    if (backend?.status !== 'online' || !canReadBin) return
+    apiFetchRecycleBin({ status: 'deleted', limit: 1 })
+      .then((res) => setBinCount(res?.stats?.deleted_count ?? 0))
+      .catch(() => {})
+  }, [backend?.status, canReadBin])
 
   const headers = useMemo(() => (parsed ? [...new Set(parsed.sheets.flatMap((s) => s.headers))] : []), [parsed])
   const built = useMemo(() => {
@@ -333,7 +344,7 @@ export default function ExcelImport({ go }) {
             modeTab === 'monthly' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
           }`}
         >
-          <CalendarDays size={14} /> Monthly &amp; Daily Order Folders
+          <CalendarDays size={14} /> Monthly Order Folders (Year → Month)
         </button>
         <button
           type="button"
@@ -346,10 +357,40 @@ export default function ExcelImport({ go }) {
         >
           <FileSpreadsheet size={14} /> Bulk Workbook &amp; Catalogue Import
         </button>
+        {can('recycle_bin:read') && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={modeTab === 'recycle'}
+            onClick={() => setModeTab('recycle')}
+            className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[12.5px] font-semibold transition ${
+              modeTab === 'recycle' ? 'bg-rose-600 text-white shadow-sm' : 'text-slate-600 hover:text-rose-700'
+            }`}
+          >
+            <Trash2 size={14} /> Recently Deleted (Recycle Bin)
+            {binCount > 0 && (
+              <span className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold ${modeTab === 'recycle' ? 'bg-white/25 text-white' : 'bg-rose-100 text-rose-700'}`}>
+                {binCount}
+              </span>
+            )}
+          </button>
+        )}
       </div>
 
       {modeTab === 'monthly' ? (
-        <MonthlyOrderManager go={go} />
+        <MonthlyOrderManager
+          go={go}
+          refreshToken={sheetRefreshToken}
+          onMovedToBin={() => setBinCount((c) => (c == null ? 1 : c + 1))}
+        />
+      ) : modeTab === 'recycle' ? (
+        <RecycleBinPanel
+          onCountChange={setBinCount}
+          onRestored={() => {
+            setSheetRefreshToken((t) => t + 1)
+            refreshBackend()
+          }}
+        />
       ) : (
         <>
 
@@ -797,10 +838,13 @@ export default function ExcelImport({ go }) {
 
       {confirmBatch && (
         <ConfirmDialog
-          title={`Delete "${confirmBatch.source_file}"?`}
-          message={`This will permanently remove ${Number(confirmBatch.row_count || 0).toLocaleString('en-IN')} imported record(s) from this batch.`}
-          confirmLabel="Delete Batch"
-          onConfirm={() => deleteExcelBatch(confirmBatch.batch_id, confirmBatch.source_file)}
+          title={`Move "${confirmBatch.source_file}" to Recycle Bin?`}
+          message={`This moves ${Number(confirmBatch.row_count || 0).toLocaleString('en-IN')} imported record(s) from this batch to Recently Deleted. You can restore them within 30 days.`}
+          confirmLabel="Move to Recycle Bin"
+          onConfirm={async () => {
+            await deleteExcelBatch(confirmBatch.batch_id, confirmBatch.source_file)
+            setBinCount((c) => (c == null ? 1 : c + 1))
+          }}
           onClose={() => setConfirmBatch(null)}
         />
       )}
